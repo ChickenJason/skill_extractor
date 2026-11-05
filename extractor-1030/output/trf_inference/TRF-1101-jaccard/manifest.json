@@ -1,0 +1,87 @@
+{
+  "schema_version": 2,
+  "run_id": "TRF-1101-jaccard",
+  "created_at": "2026-11-01T09:15:52+00:00",
+  "status": "completed",
+  "compatibility": {
+    "prompt_version": "skill-trf-three-stage-v2-inline",
+    "inputs": {
+      "demo_input": {
+        "path": "E:\\research\\extractor\\extractor-1030\\data\\raw\\skill_sentences.json",
+        "sha256": "0c426247d64c23db7228edb20400565161e671f715abe1351fe609ed813d27a8"
+      },
+      "decisions": {
+        "path": "E:\\research\\extractor\\extractor-1030\\output\\self_annotator\\extractor-1031\\selected\\decisions.jsonl",
+        "sha256": "28a5d233aecf30b30e0c0d99d2e49fc56d81e0e2634e0de72250f97c2e46060f"
+      },
+      "demo_embeddings": {
+        "path": "E:\\research\\extractor\\extractor-1030\\output\\context_embeddings\\skill_sentences.pkl",
+        "sha256": "86740ff31c208cd1ba83b35d0f88655fde906eda1683c570e2886b52496f5580"
+      },
+      "query_input": {
+        "path": "E:\\research\\extractor\\extractor-1030\\data\\raw\\synthetic_jd_sentences_100_subtle.json",
+        "sha256": "bb215846e993bb933f1bd256f162957e1fd842bd498eb2e97ec63a25ca5550a6"
+      },
+      "query_embeddings": {
+        "path": "E:\\research\\extractor\\extractor-1030\\output\\context_embeddings\\synthetic_jd_sentences_100_subtle.pkl",
+        "sha256": "ae5ad6d6a5b947e6da6f5e65b1c1d83e8fe6d42e890b82750f82b973c155c530"
+      },
+      "trf_input": {
+        "path": "E:\\research\\extractor\\extractor-1030\\output\\TRF\\extractor-1031\\trf.json",
+        "sha256": "441365c583f9b340de56a23b2523a91d49e0c88710b7db20b92fc6b667ee4a5f"
+      },
+      "trf_embeddings": {
+        "path": "E:\\research\\extractor\\extractor-1030\\output\\context_embeddings\\extractor-1031_trf.pkl",
+        "sha256": "eaa876fa46ee4bbb83673ac51ed02c5dcb4ee95e566b2314814ba9eaead32725"
+      },
+      "uncertainty_audit": {
+        "path": "E:\\research\\extractor\\extractor-1030\\output\\self_annotator\\extractor-1031\\aggregated\\uncertainty_audit.jsonl",
+        "sha256": "9d223910d120b0faaeb3c4debcf88d8b03ac3e2ab10625a85f2e9d4eb1d7976a"
+      }
+    },
+    "config_path": "E:\\research\\extractor\\extractor-1030\\config\\self_annotator.json",
+    "model": {
+      "name": "qwen3.7-plus-2026-05-26",
+      "enable_thinking": false,
+      "structured_output": true
+    },
+    "generation": {
+      "temperature": 0.0,
+      "max_tokens": 1024,
+      "timeout_seconds": 120.0,
+      "max_retries": 5
+    },
+    "retrieval": {
+      "neighbors": 50,
+      "examples": 16,
+      "trf_top_k": 5,
+      "ranking_version": "skill-trf-ranking-v2",
+      "ranking_rule": "span_jaccard",
+      "tie_break": "score_desc, similarity_desc, idx_asc"
+    },
+    "limit": null
+  },
+  "prompt_sha256": "286571807824d8d20fe02d88db260b7b254ce819ab6ca38780e5faa3918b34f2",
+  "provider": {
+    "name": "aliyun-model-studio",
+    "base_url": "https://llm-7had44qhlmuu69df.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    "api_key": "<redacted>"
+  },
+  "vector_dimension": 1536,
+  "eligible_examples": 314,
+  "summary": {
+    "updated_at": "2026-11-01T09:24:04+00:00",
+    "expected_queries": 100,
+    "statuses": {
+      "complete": 100
+    },
+    "attempt_records": 100,
+    "successful_stage_calls": 300,
+    "usage_all_attempts": {
+      "prompt_tokens": 238097,
+      "completion_tokens": 8943,
+      "total_tokens": 247040
+    }
+  },
+  "completed_at": "2026-11-01T09:24:04+00:00"
+}

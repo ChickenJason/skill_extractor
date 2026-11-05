@@ -1,0 +1,16 @@
+{
+  "updated_at": "2026-09-20T20:31:59+00:00",
+  "consensus_schema": "span-xmlc-majority-anchor-overlap-v2",
+  "records": 326,
+  "statuses": {
+    "accepted": 230,
+    "unsolved": 8,
+    "abstained": 0,
+    "negative": 88
+  },
+  "accepted_spans": 505,
+  "acceptance_sources": {
+    "exact_vote": 504,
+    "family_hard_match": 1
+  }
+}

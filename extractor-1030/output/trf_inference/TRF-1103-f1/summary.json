@@ -1,0 +1,15 @@
+{
+  "updated_at": "2026-11-03T07:57:59+00:00",
+  "expected_queries": 326,
+  "statuses": {
+    "complete": 325,
+    "format_error": 1
+  },
+  "attempt_records": 326,
+  "successful_stage_calls": 978,
+  "usage_all_attempts": {
+    "prompt_tokens": 807166,
+    "completion_tokens": 40153,
+    "total_tokens": 847319
+  }
+}

@@ -1,0 +1,100 @@
+{"idx":1,"sentence":"On weeks when the numbers disagree, you'll use SQL to trace the gap between orders and invoices before the review meeting.","prediction":{"has_skill":true,"spans":[{"text":"SQL","start":47,"end":50}]}}
+{"idx":2,"sentence":"A small Python script should turn yesterday's support logs into a report the morning team can actually read.","prediction":{"has_skill":true,"spans":[{"text":"Python","start":8,"end":14}]}}
+{"idx":3,"sentence":"Before a release goes live, the team expects a careful code review that catches unclear changes as well as broken behavior.","prediction":{"has_skill":true,"spans":[{"text":"code review","start":55,"end":66}]}}
+{"idx":4,"sentence":"The service has grown quickly, so API design decisions need to make future integrations less painful.","prediction":{"has_skill":true,"spans":[{"text":"API design","start":34,"end":44}]}}
+{"idx":5,"sentence":"When a dashboard raises more questions than it answers, good data visualization helps the operations team spot the real pattern.","prediction":{"has_skill":true,"spans":[{"text":"data visualization","start":61,"end":79}]}}
+{"idx":6,"sentence":"We keep our deployment notes in Git, and each change should be easy for the next shift to trace.","prediction":{"has_skill":true,"spans":[{"text":"Git","start":32,"end":35}]}}
+{"idx":7,"sentence":"The reporting pipeline is still partly manual; a bit of shell scripting could take the repeated checks off the team's plate.","prediction":{"has_skill":true,"spans":[{"text":"shell scripting","start":56,"end":71}]}}
+{"idx":8,"sentence":"As records arrive from several partners, data cleaning matters more than adding another chart.","prediction":{"has_skill":true,"spans":[{"text":"data cleaning","start":41,"end":54}]}}
+{"idx":9,"sentence":"A slow overnight job often needs SQL query optimization rather than a larger server.","prediction":{"has_skill":true,"spans":[{"text":"SQL query optimization","start":33,"end":55}]}}
+{"idx":10,"sentence":"You'll work through flaky endpoints with integration testing before customers see another failed update.","prediction":{"has_skill":true,"spans":[{"text":"integration testing","start":41,"end":60}]}}
+{"idx":11,"sentence":"The product team has questions that call for A/B testing, though the answer may be that neither version helps.","prediction":{"has_skill":true,"spans":[{"text":"A/B testing","start":45,"end":56}]}}
+{"idx":12,"sentence":"Several teams depend on the same service, making version control habits essential when changes overlap.","prediction":{"has_skill":true,"spans":[{"text":"version control","start":49,"end":64}]}}
+{"idx":13,"sentence":"For recurring incidents, log analysis should reveal what happened before anyone proposes a fix.","prediction":{"has_skill":true,"spans":[{"text":"log analysis","start":25,"end":37}]}}
+{"idx":14,"sentence":"Clear technical documentation keeps the handover from depending on who happened to be in the room.","prediction":{"has_skill":true,"spans":[{"text":"technical documentation","start":6,"end":29}]}}
+{"idx":15,"sentence":"The first draft of a model is rarely the last, and careful feature engineering can make a modest dataset useful.","prediction":{"has_skill":true,"spans":[{"text":"feature engineering","start":59,"end":78}]}}
+{"idx":16,"sentence":"Our planners revisit demand forecasting whenever seasonal assumptions stop matching what stores actually order.","prediction":{"has_skill":true,"spans":[{"text":"demand forecasting","start":21,"end":39}]}}
+{"idx":17,"sentence":"At month-end, bank reconciliation often reveals small timing differences that otherwise look like missing cash.","prediction":{"has_skill":true,"spans":[{"text":"bank reconciliation","start":14,"end":33}]}}
+{"idx":18,"sentence":"Budgeting happens alongside project leads, who need to understand why a forecast has changed.","prediction":{"has_skill":true,"spans":[{"text":"Budgeting","start":0,"end":9},{"text":"forecast","start":72,"end":80}]}}
+{"idx":19,"sentence":"When an invoice does not match the agreement, contract analysis helps settle the discrepancy before payment.","prediction":{"has_skill":true,"spans":[{"text":"contract analysis","start":46,"end":63}]}}
+{"idx":20,"sentence":"The finance team wants variance analysis that explains the story behind a number, not just a red cell.","prediction":{"has_skill":true,"spans":[{"text":"variance analysis","start":23,"end":40}]}}
+{"idx":21,"sentence":"At quarter-end, financial reporting has to explain revisions made after the first numbers went out.","prediction":{"has_skill":true,"spans":[{"text":"financial reporting","start":16,"end":35}]}}
+{"idx":22,"sentence":"As supplier terms shift, negotiation should leave enough room for a relationship that lasts beyond this quarter.","prediction":{"has_skill":true,"spans":[{"text":"negotiation","start":25,"end":36}]}}
+{"idx":23,"sentence":"Our warehouse calendar changes daily, so inventory planning must account for late arrivals and sudden demand.","prediction":{"has_skill":true,"spans":[{"text":"inventory planning","start":41,"end":59}]}}
+{"idx":24,"sentence":"Each delayed shipment tests the value of route planning across city streets, roadworks, and tight delivery windows.","prediction":{"has_skill":true,"spans":[{"text":"route planning","start":41,"end":55}]}}
+{"idx":25,"sentence":"Before new vendors are approved, risk assessment should look beyond the lowest quoted price.","prediction":{"has_skill":true,"spans":[{"text":"risk assessment","start":33,"end":48}]}}
+{"idx":26,"sentence":"The monthly schedule benefits from capacity planning that reflects actual staff availability.","prediction":{"has_skill":true,"spans":[{"text":"capacity planning","start":35,"end":52}]}}
+{"idx":27,"sentence":"A quiet handover often depends on accurate record keeping across teams that use different systems.","prediction":{"has_skill":true,"spans":[{"text":"record keeping","start":43,"end":57}]}}
+{"idx":28,"sentence":"When a batch fails inspection, root cause analysis should start at the process rather than the last person on shift.","prediction":{"has_skill":true,"spans":[{"text":"root cause analysis","start":31,"end":50}]}}
+{"idx":29,"sentence":"Preventive maintenance is easier to schedule before machines begin showing faults on a busy production day.","prediction":{"has_skill":true,"spans":[{"text":"Preventive maintenance","start":0,"end":22}]}}
+{"idx":30,"sentence":"For the new line, process mapping will help operators see where handoffs slow the work.","prediction":{"has_skill":true,"spans":[{"text":"process mapping","start":18,"end":33}]}}
+{"idx":31,"sentence":"Patient triage can change within minutes when several people arrive at once and symptoms evolve.","prediction":{"has_skill":true,"spans":[{"text":"Patient triage","start":0,"end":14}]}}
+{"idx":32,"sentence":"Care planning should survive a handover between clinicians with very different workloads.","prediction":{"has_skill":true,"spans":[{"text":"Care planning","start":0,"end":13}]}}
+{"idx":33,"sentence":"When a patient is unsure about treatment, active listening matters before the clinical explanation begins.","prediction":{"has_skill":true,"spans":[{"text":"active listening","start":42,"end":58}]}}
+{"idx":34,"sentence":"In the clinic, wound care often has to fit what the patient can manage at home.","prediction":{"has_skill":true,"spans":[{"text":"wound care","start":15,"end":25}]}}
+{"idx":35,"sentence":"Medication reconciliation becomes critical when discharge notes and the patient's own list do not agree.","prediction":{"has_skill":true,"spans":[{"text":"Medication reconciliation","start":0,"end":25}]}}
+{"idx":36,"sentence":"Small changes in a specimen can be missed without careful microscopy and consistent notes.","prediction":{"has_skill":true,"spans":[{"text":"microscopy","start":58,"end":68},{"text":"notes","start":84,"end":89}]}}
+{"idx":37,"sentence":"A weak signal on the gel may call for troubleshooting the PCR setup before another sample is used.","prediction":{"has_skill":true,"spans":[{"text":"troubleshooting","start":38,"end":53},{"text":"PCR","start":58,"end":61}]}}
+{"idx":38,"sentence":"We rely on sterile technique whenever samples move between the bench and shared equipment.","prediction":{"has_skill":true,"spans":[{"text":"sterile technique","start":11,"end":28}]}}
+{"idx":39,"sentence":"Before enrollment opens, protocol review should catch instructions that staff may interpret differently.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":40,"sentence":"Clear patient education can make a complicated follow-up plan realistic outside the hospital.","prediction":{"has_skill":true,"spans":[{"text":"patient education","start":6,"end":23}]}}
+{"idx":41,"sentence":"Technical drawing helps the fabrication team catch clearance problems before metal is cut.","prediction":{"has_skill":true,"spans":[{"text":"Technical drawing","start":0,"end":17}]}}
+{"idx":42,"sentence":"When a sensor drifts over a shift, calibration should be checked before production settings are changed.","prediction":{"has_skill":true,"spans":[{"text":"calibration","start":35,"end":46}]}}
+{"idx":43,"sentence":"Electrical fault finding often begins with a simple reading that contradicts the expected circuit behavior.","prediction":{"has_skill":true,"spans":[{"text":"Electrical fault finding","start":0,"end":24}]}}
+{"idx":44,"sentence":"A small change to the fixture can improve welding quality more than another inspection step.","prediction":{"has_skill":true,"spans":[{"text":"welding","start":42,"end":49}]}}
+{"idx":45,"sentence":"Environmental monitoring should help the site team notice a trend before it becomes a permit issue.","prediction":{"has_skill":true,"spans":[{"text":"Environmental monitoring","start":0,"end":24}]}}
+{"idx":46,"sentence":"The project brief is still evolving, so stakeholder interviews should surface the assumptions nobody has written down.","prediction":{"has_skill":true,"spans":[{"text":"stakeholder interviews","start":40,"end":62}]}}
+{"idx":47,"sentence":"A rough prototype in Figma may reveal where the proposed journey confuses first-time users.","prediction":{"has_skill":true,"spans":[{"text":"Figma","start":21,"end":26}]}}
+{"idx":48,"sentence":"Good information architecture will let visitors find support without guessing which department owns their question.","prediction":{"has_skill":true,"spans":[{"text":"information architecture","start":5,"end":29}]}}
+{"idx":49,"sentence":"The release note needs copywriting that sounds clear to customers without hiding a genuine limitation.","prediction":{"has_skill":true,"spans":[{"text":"copywriting","start":23,"end":34}]}}
+{"idx":50,"sentence":"Search optimization matters most on pages that answer a real question rather than repeat the same phrase.","prediction":{"has_skill":true,"spans":[{"text":"Search optimization","start":0,"end":19}]}}
+{"idx":51,"sentence":"The weekly campaign review looks at audience segmentation before anyone spends more on the same message.","prediction":{"has_skill":true,"spans":[{"text":"audience segmentation","start":36,"end":57}]}}
+{"idx":52,"sentence":"A quiet classroom can still hide confusion, so formative assessment should happen well before the final exam.","prediction":{"has_skill":true,"spans":[{"text":"formative assessment","start":47,"end":67}]}}
+{"idx":53,"sentence":"Lesson planning is shared across the team to leave space for pupils who move at different speeds.","prediction":{"has_skill":true,"spans":[{"text":"Lesson planning","start":0,"end":15}]}}
+{"idx":54,"sentence":"When a complaint becomes heated, de-escalation can protect the relationship without promising what we cannot deliver.","prediction":{"has_skill":true,"spans":[{"text":"de-escalation","start":33,"end":46}]}}
+{"idx":55,"sentence":"Case management helps families avoid telling the same difficult story to every new contact.","prediction":{"has_skill":true,"spans":[{"text":"Case management","start":0,"end":15}]}}
+{"idx":56,"sentence":"For a complex event, vendor coordination matters as much as the schedule guests eventually see.","prediction":{"has_skill":true,"spans":[{"text":"vendor coordination","start":21,"end":40}]}}
+{"idx":57,"sentence":"The support team uses ticket triage to keep a minor question from delaying an urgent outage.","prediction":{"has_skill":true,"spans":[{"text":"ticket triage","start":22,"end":35}]}}
+{"idx":58,"sentence":"When a donor asks how funds were used, clear financial communication should connect the figures to real work.","prediction":{"has_skill":true,"spans":[{"text":"financial communication","start":45,"end":68}]}}
+{"idx":59,"sentence":"A busy kitchen still depends on food safety routines that are easy for new staff to follow.","prediction":{"has_skill":true,"spans":[{"text":"food safety","start":32,"end":43}]}}
+{"idx":60,"sentence":"Shift handover works best when incident reporting captures what changed, not just that a problem occurred.","prediction":{"has_skill":true,"spans":[{"text":"Shift handover","start":0,"end":14},{"text":"incident reporting","start":31,"end":49}]}}
+{"idx":61,"sentence":"A customer may describe the same problem three different ways; the person on duty needs to find what changed between their calls.","prediction":{"has_skill":true,"spans":[{"text":"find what changed","start":91,"end":108}]}}
+{"idx":62,"sentence":"By opening time, yesterday's scattered notes should become a short briefing that tells the team where to focus.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":63,"sentence":"When two departments report different totals, someone will need to follow each number back to its source.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":64,"sentence":"The first response to a production alarm is rarely the repair; it is working out which part of the line stopped first.","prediction":{"has_skill":true,"spans":[{"text":"working out which part of the line stopped first","start":69,"end":117}]}}
+{"idx":65,"sentence":"Several deliveries arrive together at dawn, and the team must decide what leaves the dock before noon.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":66,"sentence":"A family may not remember the order of recent events, so the conversation needs patience and careful questions.","prediction":{"has_skill":true,"spans":[{"text":"patience","start":80,"end":88},{"text":"careful questions","start":93,"end":110}]}}
+{"idx":67,"sentence":"When an appointment runs late, the next visitor still needs to know what is happening without hearing another person's details.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":68,"sentence":"A new colleague should be able to follow the closing routine without having to ask who wrote the last note.","prediction":{"has_skill":true,"spans":[{"text":"follow the closing routine","start":34,"end":60}]}}
+{"idx":69,"sentence":"Sometimes a request sounds simple until three teams describe different outcomes; the role keeps them working toward one agreed result.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":70,"sentence":"If a supplier changes the date twice, the schedule must be adjusted before the warehouse starts the wrong shift.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":71,"sentence":"A crowded waiting room changes quickly, and not everyone who arrived first should necessarily be seen first.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":72,"sentence":"When a figure moves sharply overnight, the morning report should explain what changed before it reaches leadership.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":73,"sentence":"Visitors often arrive with an incomplete picture of their issue; the first conversation should make the next step clear.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":74,"sentence":"A classroom activity may work for most pupils and still leave a few behind, so the next session needs to change.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":75,"sentence":"One faulty measurement can hold up an entire batch, and the team needs to know whether the instrument or sample is at fault.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":76,"sentence":"When the site receives a complaint about noise, a clear account of the previous shift helps everyone respond fairly.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":77,"sentence":"The team may have to shorten a launch by two weeks while keeping the commitments made to customers.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":78,"sentence":"A store can appear fully stocked while the items people actually ask for remain in the back room.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":79,"sentence":"After a service interruption, the most useful account is the one that shows what happened before and after the first alert.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":80,"sentence":"A visitor can be upset for reasons the team cannot change, but the conversation still has to move toward a practical next step.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":81,"sentence":"Every Thursday, staff gather at the riverside building before moving to whichever site is hosting the week's work.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":82,"sentence":"Most shifts begin at seven in the morning, although the rota changes during the winter period.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":83,"sentence":"The contract runs for twelve months and may be extended if funding continues.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":84,"sentence":"Applicants must be available to start after the annual stocktake in early January.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":85,"sentence":"This role reports to the regional operations manager.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":86,"sentence":"The team meets in person on Mondays and works from separate locations for the rest of the week.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":87,"sentence":"A company laptop and standard office equipment will be provided on the first day.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":88,"sentence":"The workplace is accessible by public transport and has limited on-site parking.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":89,"sentence":"Occasional overnight travel is planned several weeks in advance.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":90,"sentence":"The salary is paid monthly, with pension contributions under the standard company scheme.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":91,"sentence":"The office closes on public holidays observed in the local area.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":92,"sentence":"Successful applicants will receive the full shift schedule before signing the contract.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":93,"sentence":"Before an offer is finalized, the hiring team will verify the documents listed in the application pack.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":94,"sentence":"This post is part of a team of eight people spread across two buildings.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":95,"sentence":"The role includes a probationary period of three months.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":96,"sentence":"Uniforms are supplied for days spent at the visitor centre.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":97,"sentence":"The position is open to applicants living within the normal commuting area.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":98,"sentence":"The interview process includes a short meeting with the hiring manager and a tour of the site.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":99,"sentence":"Annual leave is arranged through the standard team calendar.","prediction":{"has_skill":false,"spans":[]}}
+{"idx":100,"sentence":"The next induction group is expected to begin in the second week of March.","prediction":{"has_skill":false,"spans":[]}}

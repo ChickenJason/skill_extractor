@@ -1,0 +1,15 @@
+{
+  "updated_at": "2026-10-31T17:17:57+00:00",
+  "annotation_schema": "skill-inline-span-v1",
+  "parser_version": "inline-parser-v5.0",
+  "records": 1630,
+  "statuses": {
+    "ok": 1619,
+    "recovered": 11,
+    "failed": 0
+  },
+  "recovery_methods": {
+    "exact_tag_payload_projection": 11
+  },
+  "failure_reasons": {}
+}
