@@ -1,0 +1,67 @@
+# Python bytecode and native extensions
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+*.so
+
+# Packaging and build artifacts
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments and local package managers
+.venv/
+.venv-*/
+venv/
+env/
+ENV/
+.conda/
+
+# Test, coverage, lint, and type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyre/
+.tox/
+.nox/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local credentials and machine-specific environment files
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+
+# Notebook checkpoints
+.ipynb_checkpoints/
+
+# Local model and download caches
+/.cache/
+/cache/
+/models/
+/huggingface/
+
+# Future self-annotation runs can be large. The copied historical run is
+# intentionally kept in this directory and can be tracked if Git is initialized.
+
+# Editors and operating-system metadata
+.idea/
+.vscode/
+*.code-workspace
+.DS_Store
+Thumbs.db
+Desktop.ini

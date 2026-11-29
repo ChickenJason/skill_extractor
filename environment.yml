@@ -1,0 +1,8 @@
+name: extractor-self-annotator
+channels:
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - openai>=2,<3
