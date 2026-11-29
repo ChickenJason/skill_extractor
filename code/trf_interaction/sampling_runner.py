@@ -2,8 +2,10 @@
 
 from copy import deepcopy
 from pathlib import Path
+import sys
 
-from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, resolve_project_path, validate_run_id
+from common import sampling_lifecycle
+from common.io_utils import atomic_write_json, load_json, resolve_project_path, validate_run_id
 from common.qwen_runtime import create_client, require_credentials
 from common.skill_spans import PARSER_VERSION
 from common.skill_prompts import ensure_trf_stage3_boundary_guidance
@@ -15,6 +17,7 @@ from trf_interaction.voting import (
 
 SAMPLING_VERSION = "skill-trf-multi-sample-v2-stage3-boundaries"
 GROUP = "multi_sample_all"
+REPORT_SAMPLING_PROGRESS = False
 
 
 def _validate_settings(settings, version):
@@ -54,37 +57,13 @@ def _source_inputs(source, limit):
 
 
 def _empty_checkpoints(records, count):
-    return {r["idx"]: [{"idx": r["idx"], "sample_id": i, "status": "pending", "prediction": None, "error": None}
-                      for i in range(1, count + 1)] for r in records}
+    return sampling_lifecycle.empty_checkpoints(records, count)
 
 
 def _load_checkpoints(root, records, count):
-    states = _empty_checkpoints(records, count)
-    by_id = {r["idx"]: r for r in records}
-    path = root / GROUP / "checkpoints.jsonl"
-    require(path.is_file(), "Missing sampling checkpoints")
-    seen = set()
-    for row in read_jsonl(path):
-        idx, number = row.get("idx"), row.get("sample_id")
-        require(type(idx) is int and idx in states and type(number) is int and 1 <= number <= count,
-                "Invalid checkpoint idx/sample_id")
-        key = (idx, number)
-        require(key not in seen, "Duplicate sampling checkpoint")
-        seen.add(key)
-        status = row.get("status")
-        require(status in ("complete", "request_error", "format_error", "pending"), "Invalid checkpoint status")
-        prediction = row.get("prediction")
-        if status == "complete":
-            prediction = validated_prediction(prediction, by_id[idx]["sentence"], idx)
-            require(prediction is not None, "Invalid saved sample prediction")
-        else:
-            require(prediction is None, "Unsuccessful sample has a prediction")
-        error = row.get("error")
-        error = {k: error[k] for k in ("stage", "type", "message") if k in error} if isinstance(error, dict) else None
-        states[idx][number - 1] = {"idx": idx, "sample_id": number, "status": status,
-                                 "prediction": prediction, "error": error if status.endswith("_error") else None}
-    require(len(seen) == len(records) * count, "Missing sampling checkpoint slots")
-    return states
+    return sampling_lifecycle.load_checkpoints(
+        root, records, count, group=GROUP, validated_prediction=validated_prediction,
+    )
 
 
 def _load_run(root):
@@ -100,26 +79,15 @@ def _load_run(root):
 
 
 def _save_checkpoints(root, states):
-    atomic_write_jsonl(root / GROUP / "checkpoints.jsonl", (row for rows in states.values() for row in rows))
+    return sampling_lifecycle.save_checkpoints(root, states, group=GROUP)
 
 
 def _project(record, rows, manifest):
-    pending = any(row["status"] == "pending" for row in rows)
-    prediction = None
-    if not pending:
-        count = manifest["settings"]["samples"]
-        prediction = vote_samples(rows, count, sentence=record["sentence"], idx=record["idx"],
-                                  baseline=record["baseline_prediction"] if record["baseline_status"] == "complete" else None,
-                                  configuration=manifest["settings"]["voting"])
-    status = "pending" if pending else "complete" if prediction is not None else "technical_error"
-    return ({"idx": record["idx"], "sentence": record["sentence"], "prediction": prediction},
-            {"idx": record["idx"], "status": status,
-             "has_errors": any(row["status"] in ("request_error", "format_error") for row in rows)})
+    return sampling_lifecycle.project(record, rows, manifest, vote_samples=vote_samples)
 
 
 def _write_outputs(root, outputs):
-    atomic_write_jsonl(root / GROUP / "predictions.jsonl", (pair[0] for pair in outputs.values()))
-    atomic_write_jsonl(root / GROUP / "statuses.jsonl", (pair[1] for pair in outputs.values()))
+    return sampling_lifecycle.write_outputs(root, outputs, group=GROUP)
 
 
 def _new_manifest(run_id, settings, source, *, preview=False):
@@ -177,45 +145,15 @@ def _prepare(args, project_root, preview):
 
 
 def _finish(root, manifest, states, outputs):
-    failed = any(row["status"] != "complete" for rows in states.values() for row in rows)
-    failed = failed or any(pair[1]["status"] != "complete" for pair in outputs.values())
-    manifest["status"] = "completed_with_errors" if failed else "completed"
-    atomic_write_json(root / "manifest.json", manifest)
-    return {"run_root": str(root), "status": manifest["status"], "has_errors": failed}
+    return sampling_lifecycle.finish(root, manifest, states, outputs)
 
 
 def run(args, *, project_root: Path, client_factory=None, progress=None, preview=False):
     root, manifest, records, states = _prepare(args, project_root, preview)
-    settings = manifest["settings"]
-    outputs = {r["idx"]: _project(r, states[r["idx"]], manifest) for r in records}
-    _save_checkpoints(root, states)
-    _write_outputs(root, outputs)
-    if preview:
-        return {"preview_root": str(root), "status": "preview"}
-    pending = [r for r in records if any(s["status"] != "complete" for s in states[r["idx"]])]
-    if pending:
-        api_key, base_url = require_credentials()
-        client = create_client(api_key=api_key, base_url=base_url, model=settings["model"],
-                               generation=settings["generation"], client_factory=client_factory)
-        manifest["status"] = "running"
-        atomic_write_json(root / "manifest.json", manifest)
-        for record in pending:
-            idx = record["idx"]
-            outputs[idx] = ({"idx": idx, "sentence": record["sentence"], "prediction": None},
-                            {"idx": idx, "status": "pending", "has_errors": False})
-            _write_outputs(root, outputs)
-            for position, sample in enumerate(states[idx]):
-                if sample["status"] == "complete":
-                    continue
-                label = f"idx={idx} sample={sample['sample_id']}/{settings['samples']}"
-                result = run_conversation(client, record, settings["generation"], secrets=[api_key],
-                                          include_audit=False,
-                                          on_stage=(lambda stage: progress(f"{label} {stage}")) if progress else None)
-                states[idx][position] = {"idx": idx, "sample_id": sample["sample_id"], **result}
-                _save_checkpoints(root, states)
-            outputs[idx] = _project(record, states[idx], manifest)
-            _write_outputs(root, outputs)
-    return _finish(root, manifest, states, outputs)
+    return sampling_lifecycle.execute_sampling(
+        sys.modules[__name__], root, manifest, records, states, preview=preview,
+        client_factory=client_factory, progress=progress, save_checkpoints_at_start=True,
+    )
 
 
 def reaggregate(args, *, project_root: Path, progress=None, preview=False):
@@ -236,12 +174,6 @@ def reaggregate(args, *, project_root: Path, progress=None, preview=False):
     manifest = _new_manifest(args.run_id, settings, old["sources"]["trf"]["path"])
     manifest["offline_reaggregation"] = True
     manifest["reaggregation_source"] = str(source)
-    outputs = {r["idx"]: _project(r, states[r["idx"]], manifest) for r in records}
-    root.mkdir(parents=True, exist_ok=False)
-    atomic_write_json(root / "input_snapshot.json", {"records": records})
-    _save_checkpoints(root, states)
-    _write_outputs(root, outputs)
-    if progress:
-        progress(f"Offline reaggregation finished; output={root}")
-    return _finish(root, manifest, states, outputs)
-
+    return sampling_lifecycle.write_reaggregated_run(
+        sys.modules[__name__], root, manifest, records, states, progress=progress,
+    )

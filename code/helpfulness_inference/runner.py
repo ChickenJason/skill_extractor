@@ -15,12 +15,21 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from common.inference_outputs import (  # noqa: E402
+    GENERATED_FILE_NAMES,
+    RESULT_FILE_NAMES,
+    RESUME_COMPATIBILITY_FIELDS,
+    clear_generated_files,
+    latest_attempts,
+    same_resume_settings,
+    split_result_records as _split_result_records,
+    write_result_artifacts,
+    write_split_result_files as _write_split_result_files,
+)
 from common.io_utils import (  # noqa: E402
     append_jsonl,
     atomic_write_json,
-    atomic_write_jsonl,
     load_json,
-    read_jsonl,
     resolve_project_path,
     utc_now,
     validate_run_id,
@@ -40,15 +49,16 @@ from helpfulness_inference.core import (  # noqa: E402
 from demo_retrieval.ranking import RANKING_RULES, RANKING_VERSION  # noqa: E402
 
 
-RESULT_FILE_NAMES = (
-    "predictions.jsonl", "prompts.jsonl", "statuses.jsonl", "process.jsonl"
-)
-GENERATED_FILE_NAMES = (
-    "manifest.json", "prompts/records.json", "attempts.jsonl", "summary.json",
-    "results.jsonl", *RESULT_FILE_NAMES,
-)
-RESUME_COMPATIBILITY_FIELDS = (
-    "parser_version", "prompt_version", "model", "generation", "retrieval", "limit",
+_latest_attempts = latest_attempts
+_clear_generated_files = clear_generated_files
+_same_resume_settings = same_resume_settings
+_RESULT_REQUIRED_FIELDS = {
+    "idx", "sentence", "prediction", "prompts", "status", "error",
+    "prompt_version", "retrieval", "responses", "parsed", "example_id_map",
+    "retrieval_source", "ranking_version",
+}
+_PROCESS_EXTRA_FIELDS = (
+    "example_id_map", "retrieval_source", "ranking_version",
 )
 ProgressCallback = Callable[[str], None]
 DEFAULT_MAX_TOKENS = 4096
@@ -131,14 +141,6 @@ def _compatibility(
     }
 
 
-def _same_resume_settings(saved: Any, current: dict[str, Any]) -> bool:
-    return (
-        isinstance(saved, dict)
-        and all(field in saved for field in RESUME_COMPATIBILITY_FIELDS)
-        and all(saved[field] == current[field] for field in RESUME_COMPATIBILITY_FIELDS)
-    )
-
-
 def _same_prompt_snapshot(saved: Any, generated: Any) -> bool:
     """Allow harmless floating-point drift in retrieval metadata on resume."""
     if type(saved) is not type(generated):
@@ -154,14 +156,6 @@ def _same_prompt_snapshot(saved: Any, generated: Any) -> bool:
     if isinstance(saved, float):
         return math.isclose(saved, generated, rel_tol=0.0, abs_tol=1e-12)
     return saved == generated
-
-
-def _clear_generated_files(root: Path) -> None:
-    root.mkdir(parents=True, exist_ok=True)
-    for name in GENERATED_FILE_NAMES:
-        path = root / name
-        if path.exists():
-            path.unlink()
 
 
 def _prompt_records(
@@ -190,70 +184,16 @@ def _prompt_records(
     return records
 
 
-def _latest_attempts(
-    attempt_path: Path, expected: set[int]
-) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
-    attempts = read_jsonl(attempt_path)
-    latest: dict[int, dict[str, Any]] = {}
-    for attempt in attempts:
-        idx = attempt.get("idx")
-        if type(idx) is not int or idx not in expected:
-            raise ValueError(f"Attempt record has unexpected idx: {idx!r}")
-        latest[idx] = attempt
-    return latest, attempts
-
-
 def split_result_records(
     records: list[dict[str, Any]], *,
     created_at_by_idx: dict[int, str | None] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Partition current query results into four idx-aligned JSONL datasets."""
 
-    split: dict[str, list[dict[str, Any]]] = {
-        name: [] for name in RESULT_FILE_NAMES
-    }
-    seen: set[int] = set()
-    required = {
-        "idx", "sentence", "prediction", "prompts", "status", "error",
-        "prompt_version", "retrieval", "responses", "parsed", "example_id_map",
-        "retrieval_source", "ranking_version",
-    }
-    for record in records:
-        if not isinstance(record, dict):
-            raise TypeError("Result record must be an object")
-        missing = required - set(record)
-        if missing:
-            raise ValueError(f"Result record is missing fields: {sorted(missing)}")
-        idx = record["idx"]
-        if type(idx) is not int:
-            raise ValueError(f"Result record has invalid idx: {idx!r}")
-        if idx in seen:
-            raise ValueError(f"Result records contain duplicate idx: {idx}")
-        seen.add(idx)
-    for record in sorted(records, key=lambda item: item["idx"]):
-        idx = record["idx"]
-        created_at = record.get("created_at")
-        if created_at_by_idx is not None and idx in created_at_by_idx:
-            created_at = created_at_by_idx[idx]
-        split["predictions.jsonl"].append({
-            "idx": idx, "sentence": record["sentence"],
-            "prediction": record["prediction"],
-        })
-        split["prompts.jsonl"].append({
-            "idx": idx, "prompts": record["prompts"],
-        })
-        split["statuses.jsonl"].append({
-            "idx": idx, "status": record["status"], "error": record["error"],
-        })
-        split["process.jsonl"].append({
-            "idx": idx, "prompt_version": record["prompt_version"],
-            "retrieval": record["retrieval"], "responses": record["responses"],
-            "parsed": record["parsed"], "created_at": created_at,
-            "example_id_map": record["example_id_map"],
-            "retrieval_source": record["retrieval_source"],
-            "ranking_version": record["ranking_version"],
-        })
-    return split
+    return _split_result_records(
+        records, created_at_by_idx=created_at_by_idx,
+        required_fields=_RESULT_REQUIRED_FIELDS, process_extra_fields=_PROCESS_EXTRA_FIELDS,
+    )
 
 
 def write_split_result_files(
@@ -261,16 +201,10 @@ def write_split_result_files(
     created_at_by_idx: dict[int, str | None] | None = None,
     refuse_mismatch: bool = False,
 ) -> None:
-    split = split_result_records(records, created_at_by_idx=created_at_by_idx)
-    if refuse_mismatch:
-        for name, rows in split.items():
-            path = root / name
-            if path.exists() and read_jsonl(path) != rows:
-                raise FileExistsError(f"Existing split output differs: {path}")
-    for name, rows in split.items():
-        path = root / name
-        if not refuse_mismatch or not path.exists():
-            atomic_write_jsonl(path, rows)
+    _write_split_result_files(
+        root, records, created_at_by_idx=created_at_by_idx, refuse_mismatch=refuse_mismatch,
+        required_fields=_RESULT_REQUIRED_FIELDS, process_extra_fields=_PROCESS_EXTRA_FIELDS,
+    )
 
 
 def _write_outputs(
@@ -278,11 +212,9 @@ def _write_outputs(
     latest: dict[int, dict[str, Any]], *, write_legacy_results: bool = False,
 ) -> dict[str, Any]:
     results = []
-    statuses: dict[str, int] = {}
     for prompt in prompts:
         attempt = latest.get(prompt["idx"])
         status = attempt["status"] if attempt else "pending"
-        statuses[status] = statuses.get(status, 0) + 1
         results.append({
             **prompt,
             "prompts": {
@@ -295,32 +227,10 @@ def _write_outputs(
             "prediction": attempt["prediction"] if attempt else None,
             "error": attempt["error"] if attempt else None,
         })
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    successful_calls = 0
-    for attempt in attempts:
-        for response in attempt.get("responses", {}).values():
-            if response is None:
-                continue
-            successful_calls += 1
-            for field in usage:
-                usage[field] += int(response.get("usage", {}).get(field, 0) or 0)
-    summary = {
-        "updated_at": utc_now(),
-        "expected_queries": len(prompts),
-        "statuses": statuses,
-        "attempt_records": len(attempts),
-        "successful_stage_calls": successful_calls,
-        "usage_all_attempts": usage,
-    }
-    write_split_result_files(
-        root, results,
-        created_at_by_idx={idx: attempt.get("created_at")
-                           for idx, attempt in latest.items()},
+    return write_result_artifacts(
+        root, results, attempts, latest, write_legacy_results=write_legacy_results,
+        required_fields=_RESULT_REQUIRED_FIELDS, process_extra_fields=_PROCESS_EXTRA_FIELDS,
     )
-    if write_legacy_results:
-        atomic_write_jsonl(root / "results.jsonl", results)
-    atomic_write_json(root / "summary.json", summary)
-    return summary
 
 
 def run(
