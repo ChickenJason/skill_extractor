@@ -117,7 +117,7 @@ def source_fixture(root):
 def fixture(tmp_path, monkeypatch):
     roots = source_fixture(tmp_path / "sources")
     monkeypatch.setattr(runner, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(runner, "require_credentials", lambda: ("fake-secret", "https://invalid.local"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: ("fake-secret", "https://invalid.local"))
     return tmp_path, roots
 
 
@@ -284,7 +284,7 @@ def test_skip_failure_resume_frozen_sources_and_changed_spans(fixture):
 
 def test_preview_no_credentials_and_new_run_collision(fixture, monkeypatch):
     _, roots = fixture
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("offline credential access"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("offline credential access"))
     result = runner.run(args(roots), preview=True)
     assert result["logical_calls_all_attempts"] == 0
     assert result["cohort"]["planned_logical_calls"] == 16
@@ -420,7 +420,7 @@ def test_all_pending_sources_need_no_credentials(fixture, monkeypatch):
     _, roots = fixture
     for directory in roots.values():
         mark_source_pending(directory, set(range(1, 8)))
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("No source query is ready"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("No source query is ready"))
     result = runner.run(args(roots))
     assert result["cohort"]["N"] == result["cohort"]["D"] == 0
     assert result["logical_calls_all_attempts"] == result["cohort"]["planned_logical_calls"] == 0
@@ -811,7 +811,7 @@ def test_prediction_span_order_is_not_disagreement(fixture):
 
 def test_all_skipped_requires_no_client_or_credentials(fixture, monkeypatch):
     _, roots = fixture
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("No scheduled calls"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("No scheduled calls"))
     result = runner.run(args(roots, "--limit", "1", "--scope", "disagree"))
     assert result["logical_calls_all_attempts"] == 0
     assert result["statuses"] == {"skipped_agreement": 2}

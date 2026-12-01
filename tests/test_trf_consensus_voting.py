@@ -220,7 +220,7 @@ def test_old_runs_are_rejected_without_modifying_files(sampling_fixture, monkeyp
                 value["settings"]["voting"]["version"] = old
         mutate_json(root / "manifest.json", old_manifest)
     before = file_hashes(root)
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Reject before calls"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Reject before calls"))
     command = resume_args() if entry == "resume" else runner.parse_args([
         "--run-id", "revoted", "--reaggregate-from", str(root)])
     with pytest.raises(ValueError, match="Incompatible|Unsupported voting version"):
@@ -237,7 +237,7 @@ def test_missing_checkpoints_never_falls_back_to_attempt_log(sampling_fixture, m
     path = output(result) / "checkpoints.jsonl"
     path.rename(path.with_name("attempts.jsonl"))
     before = file_hashes(root)
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Reject before calls"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Reject before calls"))
     command = resume_args() if entry == "resume" else runner.parse_args([
         "--run-id", "revoted", "--reaggregate-from", str(root)])
     with pytest.raises(ValueError, match="Missing sampling checkpoints"):
@@ -257,7 +257,7 @@ def test_offline_reaggregation_of_current_run_preserves_source(sampling_fixture,
     assert expected[0]["prediction"]["spans"][0]["text"] == "Use SQL"
     before = file_hashes(source)
     (roots["trf"] / "manifest.json").unlink()
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Offline"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     result = runner.run(runner.parse_args(["--run-id", "revoted", "--reaggregate-from", str(source)]))
     target = Path(result["run_root"])
     assert read_jsonl(output(result) / "predictions.jsonl") == expected
@@ -276,7 +276,7 @@ def test_offline_reaggregation_of_failed_run_uses_baseline(sampling_fixture, mon
     result = runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: SamplingClient({
         1: QwenRequestError("failed", attempts=1, retriable=True)}))
     source = Path(result["run_root"])
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Offline"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     result = runner.run(runner.parse_args(["--run-id", "revoted", "--reaggregate-from", str(source)]))
     assert read_jsonl(output(result) / "predictions.jsonl")[0]["prediction"] == POSITIVE
     assert result["has_errors"]
@@ -295,7 +295,7 @@ def test_frozen_voting_configuration_is_validated_before_resume(sampling_fixture
         mutate_json(root / "manifest.json", lambda x: x["settings"]["voting"].update(version="unknown"))
     else:
         mutate_json(root / "manifest.json", lambda x: x["settings"]["voting"].update(old_metadata=True))
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Reject before calling"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Reject before calling"))
     before = file_hashes(root)
     with pytest.raises(ValueError):
         runner.run(resume_args())

@@ -9,7 +9,7 @@ from common.io_utils import (
     atomic_write_json, load_json,
     resolve_project_path, validate_run_id,
 )
-from common.qwen_runtime import create_client, require_credentials
+from common.qwen_runtime import apply_resolved_provider, create_client, require_credentials, require_resume_provider
 from common.skill_spans import PARSER_VERSION
 from helpfulness_inference.AskQwen_helpfulness import run_conversation
 from helpfulness_inference.core import PROMPT_VERSION
@@ -113,12 +113,19 @@ def _prepare(args, project_root, preview, saved_manifest=None):
         require(args.helpfulness_run is None or str(resolve_project_path(
             project_root, args.helpfulness_run
         ).resolve()) == manifest["sources"]["helpfulness"]["path"], "Resume source path conflicts")
+
+        source_path = Path(manifest["sources"]["helpfulness"]["path"])
+        if (source_path / "manifest.json").is_file():
+            require_resume_provider(
+                manifest, settings["model"], load_json(source_path / "manifest.json"),
+            )
         return root, manifest, records, states
     if root.exists():
         raise FileExistsError(f"Run ID already exists: {root}. Use --resume or a new run-id.")
     require(args.helpfulness_run is not None, "New runs require --helpfulness-run")
     source = resolve_project_path(project_root, args.helpfulness_run).resolve()
-    inherited = load_json(source / "manifest.json")["compatibility"]
+    source_manifest = load_json(source / "manifest.json")
+    inherited = source_manifest["compatibility"]
     require(inherited.get("prompt_version") == PROMPT_VERSION,
             "Unsupported Helpfulness source prompt version; use a current v7 source")
     model, generation = deepcopy(inherited["model"]), deepcopy(inherited["generation"])
@@ -138,6 +145,7 @@ def _prepare(args, project_root, preview, saved_manifest=None):
     records = source_inputs(source, args.limit)
     states = _empty_checkpoints(records, count)
     manifest = _new_manifest(args.run_id, settings, source, preview=preview)
+    apply_resolved_provider(manifest, model, source_manifest)
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", {"records": records})
     _save_checkpoints(root, states)

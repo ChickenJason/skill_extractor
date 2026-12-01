@@ -18,7 +18,10 @@ from common.io_utils import (  # noqa: E402
     append_jsonl, atomic_write_json, atomic_write_jsonl, load_json, read_jsonl,
     resolve_project_path, utc_now, validate_run_id,
 )
-from common.qwen_runtime import create_client, require_credentials  # noqa: E402
+from common.qwen_runtime import (  # noqa: E402
+    apply_resolved_provider, create_client, require_credentials,
+    require_resume_provider, resolve_provider,
+)
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction  # noqa: E402
 from trf_interaction.AskQwen_interaction import run_stage4, run_reflection_step  # noqa: E402
 from trf_interaction.core import (  # noqa: E402
@@ -142,6 +145,9 @@ def _prepare(args: argparse.Namespace, *, preview: bool = False):
             require(load_json(root / group / "prompts" / "records.json") == expected,
                     f"Frozen prompts differ for {group}")
             require((root / group / "attempts.jsonl").is_file(), f"Missing attempt log for {group}")
+        require_resume_provider(
+            manifest, settings["model"], snapshot["sources"]["trf"].get("manifest"),
+        )
         return root, snapshot, manifest
     if root.exists():
         raise FileExistsError(f"Run ID already exists: {root}. Use --resume or a new run-id.")
@@ -166,6 +172,9 @@ def _prepare(args: argparse.Namespace, *, preview: bool = False):
                 "status": "preview" if preview else "prepared", "settings": settings,
                 "groups": selected_groups, "sources": snapshot["sources"],
                 "retrieval": snapshot["parameters"], "provider": {"api_key": "<redacted>", "base_url": None}}
+    apply_resolved_provider(
+        manifest, model, snapshot["sources"]["trf"].get("manifest"),
+    )
     evidence_groups = [g for g in selected_groups if not g.startswith("self_reflection_")]
     reflection_groups = [g for g in selected_groups if g.startswith("self_reflection_")]
     if reflection_groups:
@@ -356,8 +365,12 @@ def run(args: argparse.Namespace, *, client_factory: Callable[..., Any] | None =
                (reflection_states[g][r["idx"]].next_prompt() is not None if g.startswith("self_reflection_")
                 else states[g][1].get(r["idx"], {}).get("status") != "complete")]
     if pending:
-        api_key, base_url = require_credentials()
-        client = create_client(api_key=api_key, base_url=base_url, model=manifest["settings"]["model"],
+        client_model = {
+            **manifest["settings"]["model"],
+            "provider": resolve_provider(manifest["settings"]["model"], manifest),
+        }
+        api_key, base_url = require_credentials(client_model)
+        client = create_client(api_key=api_key, base_url=base_url, model=client_model,
                                generation=manifest["settings"]["generation"], client_factory=client_factory)
         manifest["provider"]["base_url"] = base_url
         manifest["status"] = "running"

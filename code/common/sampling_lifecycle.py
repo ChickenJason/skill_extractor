@@ -1,6 +1,7 @@
 """Shared checkpoint, sampling, and reaggregation lifecycle."""
 
 from common.io_utils import atomic_write_json, atomic_write_jsonl, read_jsonl
+from common.qwen_runtime import resolve_provider
 
 
 def _require(condition, message):
@@ -101,8 +102,9 @@ def execute_sampling(module, root, manifest, records, states, *, preview, client
         progress(f"Helpfulness sampling: queries={len(records)}, pending={len(pending)}, "
                  f"samples={settings['samples']}; output={root}")
     if pending:
-        api_key, base_url = module.require_credentials()
-        client = module.create_client(api_key=api_key, base_url=base_url, model=settings["model"],
+        client_model = {**settings["model"], "provider": resolve_provider(settings["model"], manifest)}
+        api_key, base_url = module.require_credentials(client_model)
+        client = module.create_client(api_key=api_key, base_url=base_url, model=client_model,
                                       generation=settings["generation"], client_factory=client_factory)
         manifest["status"] = "running"
         atomic_write_json(root / "manifest.json", manifest)

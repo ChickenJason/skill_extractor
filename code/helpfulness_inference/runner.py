@@ -35,10 +35,15 @@ from common.io_utils import (  # noqa: E402
     validate_run_id,
 )
 from demo_retrieval.runtime import resolve_retrieval  # noqa: E402
+from common.qwen_runtime import (  # noqa: E402
+    apply_resolved_provider,
+    require_resume_provider,
+)
 from helpfulness_inference.AskQwen_helpfulness import (  # noqa: E402
     STAGES,
     create_client,
     require_credentials,
+    resolve_provider,
     run_conversation,
 )
 from helpfulness_inference.core import (  # noqa: E402
@@ -242,13 +247,6 @@ def run(
         raise ValueError("--limit must be positive")
     if args.max_tokens is not None and args.max_tokens < 1:
         raise ValueError("--max-tokens must be positive")
-    credentials = require_credentials() if not args.resume else None
-    retrieval_view = resolve_retrieval(PROJECT_ROOT, args)
-    for field in ("neighbors", "examples", "ranking_rule"):
-        setattr(args, field, retrieval_view["parameters"][field])
-    paths = retrieval_view["paths"]
-    if "decisions" in paths:
-        _report(progress, f"Using self-annotation decisions: {paths['decisions']}")
     config_path = resolve_project_path(PROJECT_ROOT, args.config).resolve()
     config = load_json(config_path)
     model = {
@@ -268,6 +266,14 @@ def run(
     }
     if not isinstance(model["name"], str) or not model["name"].strip():
         raise ValueError("Model name must be non-empty")
+    client_model = {**model, "provider": resolve_provider(model, config)}
+    credentials = require_credentials(client_model) if not args.resume else None
+    retrieval_view = resolve_retrieval(PROJECT_ROOT, args)
+    for field in ("neighbors", "examples", "ranking_rule"):
+        setattr(args, field, retrieval_view["parameters"][field])
+    paths = retrieval_view["paths"]
+    if "decisions" in paths:
+        _report(progress, f"Using self-annotation decisions: {paths['decisions']}")
     _report(progress, "Loading and validating sentences, decisions, and vectors...")
     inputs = retrieval_view
     _report(
@@ -301,6 +307,7 @@ def run(
         if (manifest.get("run_id") != args.run_id
                 or not _same_resume_settings(manifest.get("compatibility"), compatibility)):
             raise ValueError("Resume settings differ; omit --resume to rerun this run-id")
+        require_resume_provider(manifest, client_model, config)
         prompts = load_json(snapshot_path)
         if not _same_prompt_snapshot(prompts, generated):
             raise ValueError("Resume prompts differ; omit --resume to rerun this run-id")
@@ -323,6 +330,9 @@ def run(
             "vector_dimension": inputs["dimension"],
             "eligible_examples": inputs["eligible_examples"],
         }
+        apply_resolved_provider(
+            manifest, client_model, config, name=config["provider"]["name"],
+        )
     atomic_write_json(manifest_path, manifest)
     write_legacy_results = manifest.get("schema_version") == 1
     attempt_path = root / "attempts.jsonl"
@@ -347,9 +357,9 @@ def run(
         _report(progress, f"All queries already complete; output={root}")
         return {"run_root": str(root), **summary}
 
-    api_key, base_url = credentials if credentials is not None else require_credentials()
+    api_key, base_url = credentials if credentials is not None else require_credentials(client_model)
     client = create_client(
-        api_key=api_key, base_url=base_url, model=model,
+        api_key=api_key, base_url=base_url, model=client_model,
         generation=generation, client_factory=client_factory,
     )
     manifest["provider"]["base_url"] = base_url

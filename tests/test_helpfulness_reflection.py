@@ -45,7 +45,7 @@ def setup(sampling_setup, monkeypatch):
     project, source = sampling_setup
     add_conversations(source)
     monkeypatch.setattr(reflection_runner, "require_credentials",
-                        lambda: ("fake-secret", "https://invalid.local"))
+                        lambda *_args, **_kwargs: ("fake-secret", "https://invalid.local"))
     return project, source
 
 
@@ -94,7 +94,7 @@ def test_full_history_dynamic_scores_last_round_and_minimal_outputs(setup, monke
     _, source = setup
     client = ReflectionClient({3: '{"annotated_sentence":"Use SQL ."}'})
     if rounds == 0:
-        monkeypatch.setattr(reflection_runner, "require_credentials", lambda: pytest.fail("Zero rounds"))
+        monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Zero rounds"))
     result = runner.run(args(source, "--reflection-rounds", str(rounds)), client_factory=lambda **_: client)
     output = group(result)
     assert not result["has_errors"]
@@ -127,7 +127,7 @@ def test_full_history_dynamic_scores_last_round_and_minimal_outputs(setup, monke
             assert 'Pseudo-label: ["SQL", "SQL"]' in new
             assert json.dumps(f'Round {number}: "example 1".\nUseful.') in new
     assert all(p == {"temperature": 0.0, "max_tokens": 4096} for p in client.parameters)
-    monkeypatch.setattr(reflection_runner, "require_credentials", lambda: pytest.fail("Completed resume"))
+    monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Completed resume"))
     assert not runner.run(resume_args())["has_errors"]
 
 
@@ -219,7 +219,7 @@ def test_only_required_parsing_and_no_replay_parsing(setup, monkeypatch):
     assert counts == {"stage2": 2, "stage3": 2}
     monkeypatch.setattr(reflection, "parse_stage2", lambda *a: pytest.fail("Replay Stage 2"))
     monkeypatch.setattr(calls, "parse_response_with_reconstruction", lambda *a: pytest.fail("Replay Stage 3"))
-    monkeypatch.setattr(reflection_runner, "require_credentials", lambda: pytest.fail("Offline"))
+    monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     assert not runner.run(resume_args())["has_errors"]
 
 
@@ -228,7 +228,7 @@ def test_zero_rounds_needs_only_baseline_and_no_credentials(setup, monkeypatch):
     (source / "process.jsonl").unlink()
     (source / "prompts.jsonl").unlink()
     (source / "prompts/records.json").unlink()
-    monkeypatch.setattr(reflection_runner, "require_credentials", lambda: pytest.fail("Offline"))
+    monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     result = runner.run(args(source, "--reflection-rounds", "0"))
     record = load_json(group(result).parent / "input_snapshot.json")["records"][0]
     assert record["history"] == record["examples"] == record["reflection_prompts"] == []
@@ -278,7 +278,7 @@ def test_incomplete_sources_are_skipped_without_loading_their_conversations(setu
         else:
             atomic_write_jsonl(source / name, [r for r in read_jsonl(source / name) if r["idx"] not in invalid])
     if all_invalid:
-        monkeypatch.setattr(reflection_runner, "require_credentials", lambda: pytest.fail("Nothing to reflect"))
+        monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Nothing to reflect"))
     result = runner.run(args(source, "--limit", "2"), client_factory=lambda **_: ReflectionClient())
     assert not result["has_errors"]
     rows = read_jsonl(group(result) / "checkpoints.jsonl")
@@ -328,7 +328,7 @@ def test_source_version_restriction_only_applies_to_sampling(setup, version):
 @pytest.mark.parametrize("rounds", [0, 2])
 def test_preview_is_offline_and_freezes_static_prompts(setup, monkeypatch, rounds):
     _, source = setup
-    monkeypatch.setattr(reflection_runner, "require_credentials", lambda: pytest.fail("Preview"))
+    monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Preview"))
     result = runner.run(args(source, "--reflection-rounds", str(rounds)), preview=True)
     output = group(result)
     record = load_json(output.parent / "input_snapshot.json")["records"][0]
@@ -355,13 +355,13 @@ def test_formal_resume_uses_checkpoints_without_preview_status_gate(setup):
 def test_missing_credentials_leaves_prepared_run_and_model_overrides(setup, monkeypatch):
     _, source = setup
 
-    def missing():
+    def missing(*_args, **_kwargs):
         raise ValueError("missing credentials")
 
     monkeypatch.setattr(reflection_runner, "require_credentials", missing)
     with pytest.raises(ValueError, match="credentials"):
         runner.run(args(source, "--model", "custom", "--max-tokens", "8192"))
-    monkeypatch.setattr(reflection_runner, "require_credentials", lambda: ("fake", "https://invalid.local"))
+    monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: ("fake", "https://invalid.local"))
     client = ReflectionClient()
     result = runner.run(resume_args(), client_factory=lambda **_: client)
     settings = load_json(group(result).parent / "manifest.json")["settings"]
@@ -401,7 +401,7 @@ def test_unusable_checkpoints_fail_before_credentials(setup, monkeypatch, damage
     else:
         rows[0]["prediction"] = None
     atomic_write_jsonl(path, rows)
-    monkeypatch.setattr(reflection_runner, "require_credentials", lambda: pytest.fail("Before credentials"))
+    monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Before credentials"))
     with pytest.raises(ValueError):
         runner.run(resume_args())
 
@@ -419,7 +419,7 @@ def test_resume_ignores_version_labels_and_preserves_committed_stages(setup, mon
     retry = ReflectionClient()
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
     assert retry.messages == [client.messages[-1]]
-    monkeypatch.setattr(reflection_runner, "require_credentials", lambda: pytest.fail("Completed resume"))
+    monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Completed resume"))
     assert not runner.run(resume_args())["has_errors"]
 
 

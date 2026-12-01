@@ -80,7 +80,7 @@ class Client:
 def setup(tmp_path, monkeypatch):
     roots = make_sources(tmp_path / "sources")
     monkeypatch.setattr(runner, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(runner, "require_credentials", lambda: ("fake-secret", "https://invalid.local"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: ("fake-secret", "https://invalid.local"))
     clients = {branch: Client(branch) for branch in BRANCHES}
     factory_calls = []
     def factory(**kwargs):
@@ -139,7 +139,7 @@ def test_synchronous_answers_private_cumulative_histories_and_mainline(setup, mo
     assert len(factories) == 2
     assert len(read_jsonl(root / "rounds.jsonl")) == 3
     assert "actual-stage3" in clients["helpfulness"].messages[0][4]["content"]
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("Completed resume calls credentials"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Completed resume calls credentials"))
     assert runner.run(args(None, "--resume"))["status"] == "completed"
 
 
@@ -224,19 +224,19 @@ def test_agreement_does_not_stop_early(setup):
 
 def test_preview_default_round_count_and_prepared_run_without_credentials(setup, monkeypatch):
     roots, _, factory, _ = setup
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("Preview credentials"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Preview credentials"))
     preview = runner.run(args(roots), preview=True)
     assert preview["interaction_rounds"] == 1 and preview["planned_logical_calls"] == 2
     assert not preview["has_errors"]
     assert ".previews" in root_of(preview).parts
     steps = read_jsonl(root_of(preview) / "checkpoints.jsonl")[0]["rounds"]
     assert all(MAINLINE in steps[0][branch]["prompt"] for branch in BRANCHES)
-    def missing():
+    def missing(*_args, **_kwargs):
         raise ValueError("Missing credentials")
     monkeypatch.setattr(runner, "require_credentials", missing)
     with pytest.raises(ValueError, match="Missing credentials"):
         runner.run(args(roots), client_factory=factory)
-    monkeypatch.setattr(runner, "require_credentials", lambda: ("fake-secret", "https://invalid.local"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: ("fake-secret", "https://invalid.local"))
     assert not runner.run(args(None, "--resume"), client_factory=factory)["has_errors"]
 
 
@@ -244,7 +244,7 @@ def test_all_invalid_sources_need_no_credentials_or_client(setup, monkeypatch):
     roots, clients, factory, _ = setup
     change_rows(roots["trf"] / "statuses.jsonl",
                 lambda rows: rows[0].update(status="pending"))
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("No eligible queries"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("No eligible queries"))
     result = runner.run(args(roots), client_factory=factory)
     assert result["statuses"] == {"skipped_source_invalid": 1}
     assert result["has_errors"] and result["planned_logical_calls"] == 0

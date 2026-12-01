@@ -1,4 +1,4 @@
-"""Retrying Alibaba Cloud Model Studio client using OpenAI-compatible APIs."""
+"""Retrying Qwen and OpenAI chat client using OpenAI-compatible APIs."""
 
 from __future__ import annotations
 
@@ -12,6 +12,18 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
+def normalize_provider(provider: str) -> str:
+    if isinstance(provider, str):
+        name = provider.strip().lower()
+        if name in {"qwen", "aliyun-model-studio", "dashscope"}:
+            return "qwen"
+        if name in {"openai", "chatgpt"}:
+            return "openai"
+    raise ValueError(
+        "Unknown provider; expected qwen, aliyun-model-studio, dashscope, openai, or chatgpt"
+    )
+
+
 @dataclass(frozen=True)
 class QwenSettings:
     chat_model: str
@@ -21,6 +33,10 @@ class QwenSettings:
     timeout_seconds: float = 120.0
     max_retries: int = 5
     retry_initial_seconds: float = 1.0
+    provider: str = "qwen"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "provider", normalize_provider(self.provider))
 
 
 class QwenRequestError(RuntimeError):
@@ -139,8 +155,9 @@ class QwenClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": False,
-            "extra_body": {"enable_thinking": self.settings.enable_thinking},
         }
+        if self.settings.provider == "qwen":
+            request["extra_body"] = {"enable_thinking": self.settings.enable_thinking}
         if self.settings.structured_output:
             request["response_format"] = {"type": "json_object"}
 

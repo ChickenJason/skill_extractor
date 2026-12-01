@@ -86,6 +86,72 @@ class QwenTests(unittest.TestCase):
         self.assertEqual(len(result["samples"]), 5)
         self.assertEqual(fake.completions.calls, 5)
         self.assertEqual(fake.completions.kwargs["response_format"], {"type": "json_object"})
+        self.assertEqual(fake.completions.kwargs["extra_body"], {"enable_thinking": False})
+        self.assertEqual(fake.completions.kwargs["model"], "qwen-test")
+        self.assertEqual(fake.completions.kwargs["temperature"], 0.7)
+        self.assertEqual(fake.completions.kwargs["max_tokens"], 128)
+
+    def test_provider_specific_chat_requests(self) -> None:
+        providers = {
+            "qwen": "qwen",
+            "aliyun-model-studio": "qwen",
+            "dashscope": "qwen",
+            " QWEN ": "qwen",
+            "openai": "openai",
+            "chatgpt": "openai",
+            " ChatGPT ": "openai",
+        }
+        messages = [{"role": "user", "content": "Return a JSON object."}]
+        for provider, expected in providers.items():
+            for structured_output in (True, False):
+                for model_override in (None, "override-model"):
+                    with self.subTest(
+                        provider=provider, structured_output=structured_output,
+                        model_override=model_override,
+                    ):
+                        fake = FakeSDK()
+                        settings = QwenSettings(
+                            chat_model="configured-model",
+                            base_url="https://example.invalid/v1",
+                            enable_thinking=True,
+                            structured_output=structured_output,
+                            provider=provider,
+                        )
+                        client = QwenClient(api_key="sk-test", settings=settings, client=fake)
+                        client.chat(
+                            messages, temperature=0.4, max_tokens=256, model=model_override,
+                        )
+                        request = fake.completions.kwargs
+                        self.assertEqual(settings.provider, expected)
+                        self.assertEqual(request["model"], model_override or "configured-model")
+                        self.assertEqual(request["messages"], messages)
+                        self.assertEqual(request["temperature"], 0.4)
+                        self.assertEqual(request["max_tokens"], 256)
+                        self.assertFalse(request["stream"])
+                        self.assertNotIn("enable_thinking", request)
+                        if expected == "qwen":
+                            self.assertEqual(request["extra_body"], {"enable_thinking": True})
+                        else:
+                            self.assertNotIn("extra_body", request)
+                        if structured_output:
+                            self.assertEqual(request["response_format"], {"type": "json_object"})
+                        else:
+                            self.assertNotIn("response_format", request)
+
+    def test_settings_preserve_positional_arguments_and_default_provider(self) -> None:
+        settings = QwenSettings("qwen-test", "https://example.invalid/v1", True, False, 30, 2, 0.5)
+        self.assertEqual(settings.provider, "qwen")
+        self.assertTrue(settings.enable_thinking)
+        self.assertFalse(settings.structured_output)
+        self.assertEqual(settings.timeout_seconds, 30)
+        self.assertEqual(settings.max_retries, 2)
+        self.assertEqual(settings.retry_initial_seconds, 0.5)
+
+    def test_settings_reject_unknown_provider(self) -> None:
+        for provider in ("unsupported", "", None):
+            with self.subTest(provider=provider):
+                with self.assertRaisesRegex(ValueError, "Unknown provider"):
+                    QwenSettings("test-model", "https://example.invalid/v1", provider=provider)
 
     def test_missing_credentials_fail_before_any_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -181,6 +247,61 @@ class QwenTests(unittest.TestCase):
         config["aggregation"]["hard_match"]["overlap_metric"] = "char_iou"
         with self.assertRaisesRegex(ValueError, "anchor_character_coverage"):
             ASK.validate_config(config)
+
+    def test_runtime_config_and_client_follow_resolved_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            config = json.loads(
+                (PROJECT_ROOT / "config" / "self_annotator.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            config["provider"]["name"] = "chatgpt"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(MissingEnvironmentVariable) as ctx:
+                    ASK.load_runtime_config(path)
+                self.assertIn("OPENAI_API_KEY", str(ctx.exception))
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}, clear=True):
+                loaded = ASK.load_runtime_config(path)
+                client = ASK.build_client(loaded, client=FakeSDK())
+            self.assertEqual(loaded["provider"]["api_key"], "sk-test")
+            self.assertEqual(loaded["provider"]["base_url"], "https://api.openai.com/v1")
+            self.assertEqual(client.settings.provider, "openai")
+            self.assertEqual(client.settings.base_url, "https://api.openai.com/v1")
+
+    def test_self_annotator_manifest_records_resolved_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = json.loads(
+                (PROJECT_ROOT / "config" / "self_annotator.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            config["provider"]["name"] = "openai"
+            config["output"]["runs_root"] = str(Path(directory) / "runs")
+            paths = ASK.build_run_paths(config, "annotator-test")
+            compatibility = {"model": {"name": config["model"]["name"]}}
+            manifest = ASK.create_or_validate_manifest(
+                paths,
+                run_id="annotator-test",
+                compatibility=compatibility,
+                config=config,
+                base_url="https://api.openai.com/v1",
+                resume=False,
+            )
+            self.assertEqual(manifest["provider"]["name"], "openai")
+            self.assertEqual(manifest["provider"]["resolved"], "openai")
+            self.assertNotIn("provider", manifest["compatibility"])
+            config["provider"]["name"] = "aliyun-model-studio"
+            with self.assertRaisesRegex(ValueError, "Cannot resume with chat provider"):
+                ASK.create_or_validate_manifest(
+                    paths,
+                    run_id="annotator-test",
+                    compatibility=compatibility,
+                    config=config,
+                    base_url="https://dashscope.example/v1",
+                    resume=True,
+                )
 
 
 if __name__ == "__main__":

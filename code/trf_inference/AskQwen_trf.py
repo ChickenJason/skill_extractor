@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from common.io_utils import redact_secrets, utc_now
 from common.qwen_client import QwenClient  # backward-compatible import
-from common.qwen_runtime import create_client, require_credentials
+from common.qwen_runtime import create_client, require_credentials, resolve_provider
 from trf_inference.core import parse_response_with_reconstruction
 
 

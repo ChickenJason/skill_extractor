@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from common.io_utils import redact_secrets, utc_now
-from common.qwen_runtime import create_client, require_credentials
+from common.qwen_runtime import create_client, require_credentials, resolve_provider
 from common.skill_spans import parse_response_with_reconstruction
 from helpfulness_inference.core import (
     PROMPT_VERSION, build_stage3_prompt, parse_stage1, parse_stage2,

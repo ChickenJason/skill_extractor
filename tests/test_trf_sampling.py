@@ -21,7 +21,7 @@ EMPTY = {"has_skill": False, "spans": []}
 
 @pytest.fixture
 def sampling_fixture(fixture, monkeypatch):
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: ("fake-secret", "https://invalid.local"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: ("fake-secret", "https://invalid.local"))
     return fixture
 
 
@@ -73,7 +73,7 @@ def test_independent_histories_and_minimal_files(sampling_fixture, monkeypatch, 
     assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error"} for r in rows)
     assert all(r["prediction"] == POSITIVE for r in rows)
     assert read_jsonl(group / "predictions.jsonl") == [{"idx": 1, "sentence": "Use SQL .", "prediction": POSITIVE}]
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Completed"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Completed"))
     assert not runner.run(resume_args())["has_errors"]
 
 
@@ -180,14 +180,14 @@ def test_all_failed_uses_baseline_or_technical_failure(sampling_fixture, baselin
 
 def test_preview_and_missing_credentials(sampling_fixture, monkeypatch):
     _, roots = sampling_fixture
-    def missing():
+    def missing(*_args, **_kwargs):
         raise ValueError("missing credentials")
     monkeypatch.setattr(sampling_runner, "require_credentials", missing)
     result = runner.run(args(roots, "--samples", "2"), preview=True)
     assert read_jsonl(output(result) / "predictions.jsonl")[0]["prediction"] is None
     with pytest.raises(ValueError, match="credentials"):
         runner.run(args(roots, "--samples", "2"))
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: ("fake-secret", "https://invalid.local"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: ("fake-secret", "https://invalid.local"))
     assert not runner.run(resume_args(), client_factory=lambda **_: SamplingClient())["has_errors"]
 
 
@@ -216,7 +216,7 @@ def test_checkpoint_integrity_before_model_calls(sampling_fixture, monkeypatch, 
     atomic_write_jsonl(path, rows)
     if damage == "truncated":
         path.write_text('{"idx":',encoding="utf-8")
-    monkeypatch.setattr(sampling_runner,"require_credentials",lambda: pytest.fail("Before model calls"))
+    monkeypatch.setattr(sampling_runner,"require_credentials",lambda *_args, **_kwargs: pytest.fail("Before model calls"))
     with pytest.raises(ValueError):
         runner.run(resume_args())
 
@@ -280,7 +280,7 @@ def test_custom_iou_threshold_is_frozen_for_resume_and_reaggregation(sampling_fi
     result = runner.run(args(roots, "--samples", "1", "--iou-threshold", "0.65"),
                         client_factory=lambda **_: SamplingClient())
     root = Path(result["run_root"])
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Offline"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     assert not runner.run(resume_args("--iou-threshold", "0.65"))["has_errors"]
     reaggregated = runner.run(runner.parse_args(["--run-id", "revoted", "--reaggregate-from", str(root)]))
     for saved_root in (root, Path(reaggregated["run_root"])):

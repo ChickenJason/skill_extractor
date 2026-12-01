@@ -36,6 +36,12 @@ from common.qwen_client import (  # noqa: E402
     QwenRequestError,
     QwenSettings,
 )
+from common.qwen_runtime import (  # noqa: E402
+    apply_resolved_provider,
+    require_credentials,
+    require_resume_provider,
+    resolve_provider,
+)
 
 
 logger = logging.getLogger("skill_sentence.ask_qwen")
@@ -214,28 +220,48 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ValueError("output.runs_root must be non-empty")
 
 
+def bind_provider_credential_refs(config: dict[str, Any]) -> dict[str, Any]:
+    """Point provider credential fields at the env vars selected by resolve_provider."""
+
+    provider = config.get("provider")
+    if not isinstance(provider, dict):
+        return config
+    if resolve_provider(config) == "openai":
+        provider["api_key"] = "${OPENAI_API_KEY}"
+        provider.pop("base_url", None)
+    else:
+        provider["api_key"] = "${DASHSCOPE_API_KEY}"
+        provider["base_url"] = "${DASHSCOPE_BASE_URL}"
+    return config
+
+
 def load_runtime_config(path: Path) -> dict[str, Any]:
     value = load_json(path)
     if not isinstance(value, dict):
         raise TypeError("Qwen config root must be a JSON object")
+    bind_provider_credential_refs(value)
     expanded = expand_environment_references(value)
+    if resolve_provider(expanded) == "openai":
+        expanded.setdefault("provider", {})
+        expanded["provider"].setdefault("base_url", "https://api.openai.com/v1")
     validate_config(expanded)
     return expanded
 
 
 def build_client(config: dict[str, Any], *, client: Any | None = None) -> QwenClient:
-    provider = config["provider"]
+    api_key, base_url = require_credentials(config)
     model = config["model"]
     generation = config["generation"]
     settings = QwenSettings(
         chat_model=model["name"],
-        base_url=provider["base_url"],
+        base_url=base_url,
         enable_thinking=bool(model.get("enable_thinking", False)),
         structured_output=bool(model.get("structured_output", True)),
         timeout_seconds=float(generation["timeout_seconds"]),
         max_retries=int(generation["max_retries"]),
+        provider=resolve_provider(config),
     )
-    return QwenClient(api_key=provider["api_key"], settings=settings, client=client)
+    return QwenClient(api_key=api_key, settings=settings, client=client)
 
 
 def build_run_paths(config: dict[str, Any], run_id: str) -> SelfAnnotationRunPaths:
@@ -301,6 +327,7 @@ def create_or_validate_manifest(
     *,
     run_id: str,
     compatibility: dict[str, Any],
+    config: dict[str, Any],
     base_url: str,
     resume: bool,
 ) -> dict[str, Any]:
@@ -310,6 +337,7 @@ def create_or_validate_manifest(
         manifest = load_json(paths.manifest)
         if manifest.get("compatibility") != compatibility:
             raise ValueError("Resume configuration does not match the existing run manifest")
+        require_resume_provider(manifest, config)
         manifest["status"] = "running"
         manifest["resumed_at"] = utc_now()
         atomic_write_json(paths.manifest, manifest)
@@ -329,12 +357,13 @@ def create_or_validate_manifest(
         "status": "running",
         "created_at": utc_now(),
         "provider": {
-            "name": "aliyun-model-studio",
+            "name": config["provider"]["name"],
             "base_url": base_url,
             "api_key": "<configured>",
         },
         "compatibility": compatibility,
     }
+    apply_resolved_provider(manifest, config, name=config["provider"]["name"])
     atomic_write_json(paths.manifest, manifest)
     return manifest
 
@@ -545,11 +574,13 @@ def main() -> None:
         )
         return
 
+    api_key, base_url = require_credentials(config)
     manifest = create_or_validate_manifest(
         paths,
         run_id=run_id,
         compatibility=compatibility,
-        base_url=config["provider"]["base_url"],
+        config=config,
+        base_url=base_url,
         resume=args.resume,
     )
     configure_logging(paths.log)
@@ -576,7 +607,7 @@ def main() -> None:
     except Exception as error:
         manifest["status"] = "failed"
         manifest["failed_at"] = utc_now()
-        safe_message = redact_secrets(str(error), [config["provider"]["api_key"]])
+        safe_message = redact_secrets(str(error), [api_key])
         manifest["error"] = {
             "type": error.__class__.__name__,
             "message": safe_message,

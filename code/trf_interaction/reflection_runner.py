@@ -1,9 +1,10 @@
 """Standalone reflection inputs and execution, without experiment audit outputs."""
 
 from copy import deepcopy
+from pathlib import Path
 
 from common.io_utils import atomic_write_json, load_json, resolve_project_path
-from common.qwen_runtime import create_client
+from common.qwen_runtime import apply_resolved_provider, create_client, require_credentials, require_resume_provider, resolve_provider
 from trf_interaction.AskQwen_interaction import run_reflection_step
 from trf_interaction.core import PROMPT_VERSION, STAGES, groups, span_keys
 from trf_interaction.reflection import (
@@ -76,6 +77,16 @@ def prepare(args, project_root, preview):
             requested = getattr(args, name)
             require(requested is None or str(path(requested)) == manifest["sources"].get(branch, {}).get("path"),
                     "Resume source path conflicts")
+        source_manifests = []
+        for branch in ("trf", "helpfulness"):
+            raw = manifest["sources"].get(branch, {}).get("path")
+            if not raw:
+                continue
+            source_manifest = Path(raw) / "manifest.json"
+            if source_manifest.is_file():
+                source_manifests.append(load_json(source_manifest))
+        if source_manifests:
+            require_resume_provider(manifest, settings["model"], *source_manifests)
         records = snapshot["records"]
         return root, manifest, records
     require(args.trf_run is not None, "New runs require --trf-run")
@@ -105,6 +116,7 @@ def prepare(args, project_root, preview):
                 "sources": {"trf": {"path": str(trf_root)}}}
     if peer_root:
         manifest["sources"]["helpfulness"] = {"path": str(peer_root)}
+    apply_resolved_provider(manifest, model, load_json(trf_root / "manifest.json"))
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", {"records": records})
     for group in selected:
@@ -124,8 +136,9 @@ def run(args, *, project_root, credentials, client_factory=None, progress=None, 
         return {"preview_root": str(root), "status": "preview"}
     pending = [(g, s) for g, rows in states.items() for s in rows.values() if s.next_prompt() is not None]
     if pending:
-        api_key, base_url = credentials()
-        client = create_client(api_key=api_key, base_url=base_url, model=settings["model"],
+        client_model = {**settings["model"], "provider": resolve_provider(settings["model"], manifest)}
+        api_key, base_url = credentials(client_model) if credentials is not None else require_credentials(client_model)
+        client = create_client(api_key=api_key, base_url=base_url, model=client_model,
                                generation=settings["generation"], client_factory=client_factory)
         manifest["status"] = "running"
         atomic_write_json(root / "manifest.json", manifest)

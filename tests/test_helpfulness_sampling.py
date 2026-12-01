@@ -68,7 +68,7 @@ def setup(tmp_path, monkeypatch):
     save_source(source)
     monkeypatch.setattr(runner, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(sampling_runner, "require_credentials",
-                        lambda: ("fake-secret", "https://invalid.local"))
+                        lambda *_args, **_kwargs: ("fake-secret", "https://invalid.local"))
     return tmp_path, source
 
 
@@ -151,7 +151,7 @@ def test_independent_dynamic_prompts_and_minimal_outputs(setup, monkeypatch, cou
     assert read_jsonl(output / "predictions.jsonl") == [
         {"idx": 1, "sentence": "Use SQL .", "prediction": POSITIVE},
     ]
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Completed"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Completed"))
     assert not runner.run(resume_args())["has_errors"]
 
 
@@ -412,7 +412,7 @@ def test_parse_once_no_audit_and_offline_reaggregate(setup, monkeypatch):
     assert len(calls) == 2
     monkeypatch.setattr(AskQwen_helpfulness, "parse_response_with_reconstruction",
                         lambda *a: pytest.fail("Reparse"))
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Offline"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     assert not runner.run(resume_args())["has_errors"]
     revoted = runner.run(runner.parse_args([
         "--run-id", "revoted", "--reaggregate-from", result["run_root"],
@@ -427,7 +427,7 @@ def test_parse_once_no_audit_and_offline_reaggregate(setup, monkeypatch):
 def test_preview_and_prepared_resume_without_source(setup, monkeypatch):
     _, source = setup
 
-    def missing():
+    def missing(*_args, **_kwargs):
         raise ValueError("missing credentials")
 
     monkeypatch.setattr(sampling_runner, "require_credentials", missing)
@@ -449,7 +449,7 @@ def test_preview_and_prepared_resume_without_source(setup, monkeypatch):
         runner.run(runner.parse_args(["--run-id", "revoted", "--reaggregate-from",
                                       str(group(preview).parent.parent.parent / "sampling")]))
     (source / "manifest.json").unlink()
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: ("fake", "https://invalid.local"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: ("fake", "https://invalid.local"))
     assert not runner.run(resume_args(), client_factory=lambda **_: FakeClient())["has_errors"]
 
 
@@ -481,7 +481,7 @@ def test_checkpoint_integrity_before_credentials(setup, monkeypatch, damage):
     atomic_write_jsonl(path, rows)
     if damage == "truncated":
         path.write_text('{"idx":', encoding="utf-8")
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Before credentials"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Before credentials"))
     with pytest.raises(ValueError):
         runner.run(resume_args())
 
@@ -594,7 +594,7 @@ def test_resume_rejects_incompatible_manifest(setup, monkeypatch, field):
     result = runner.run(args(source, "--samples", "1"), client_factory=lambda **_: FakeClient())
     path = group(result).parent / "manifest.json"
     change_json(path, lambda x: x.update({field: "changed"}))
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda: pytest.fail("Before credentials"))
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Before credentials"))
     with pytest.raises(ValueError):
         runner.run(resume_args())
 

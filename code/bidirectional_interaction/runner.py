@@ -18,7 +18,10 @@ from common.io_utils import (  # noqa: E402
     atomic_write_json, atomic_write_jsonl, load_json, redact_secrets,
     resolve_project_path, utc_now, validate_run_id,
 )
-from common.qwen_runtime import create_client, require_credentials  # noqa: E402
+from common.qwen_runtime import (  # noqa: E402
+    apply_resolved_provider, create_client, require_credentials,
+    require_resume_provider, resolve_provider,
+)
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction  # noqa: E402
 from bidirectional_interaction.prompts import BRANCHES, PROMPT_VERSION, require  # noqa: E402
 from bidirectional_interaction.sources import (  # noqa: E402
@@ -92,6 +95,21 @@ def _prepare(args, preview):
         manifest = load_json(root / "manifest.json")
         _validate_manifest(manifest)
         require(manifest["run_id"] == args.run_id, "Run ID differs")
+        source_providers = {}
+        for branch in BRANCHES:
+            source_manifest = Path(manifest["sources"][branch]["path"]) / "manifest.json"
+            if source_manifest.is_file():
+                source_providers[branch] = resolve_provider(
+                    manifest["settings"]["branches"][branch]["model"],
+                    load_json(source_manifest),
+                )
+        if source_providers:
+            if len(set(source_providers.values())) != 1:
+                raise ValueError(
+                    "Bidirectional branches must use the same chat provider; "
+                    f"got {source_providers}"
+                )
+            require_resume_provider(manifest, next(iter(source_providers.values())))
         for key in ("interaction_rounds", "limit"):
             require(getattr(args, key) is None or getattr(args, key) == manifest["settings"][key],
                     f"Resume {key} conflicts with frozen configuration")
@@ -114,15 +132,25 @@ def _prepare(args, preview):
         raise FileExistsError(f"Run ID already exists: {root}. Use --resume or a new run-id.")
     require(args.trf_run and args.helpfulness_run, "New runs require both inference sources")
     rounds = 1 if args.interaction_rounds is None else args.interaction_rounds
-    snapshot, branches, sources = freeze_sources(
-        resolve_project_path(PROJECT_ROOT, args.trf_run),
-        resolve_project_path(PROJECT_ROOT, args.helpfulness_run), args.limit)
+    trf_root = resolve_project_path(PROJECT_ROOT, args.trf_run)
+    helpfulness_root = resolve_project_path(PROJECT_ROOT, args.helpfulness_run)
+    snapshot, branches, sources = freeze_sources(trf_root, helpfulness_root, args.limit)
     manifest = {
         "schema_version": SCHEMA_VERSION, "mode": "bidirectional", "run_id": args.run_id,
         "prompt_version": PROMPT_VERSION, "parser_version": PARSER_VERSION,
         "settings": {"interaction_rounds": rounds, "limit": args.limit, "branches": branches},
         "sources": sources, "created_at": utc_now(), "status": "preview" if preview else "prepared",
     }
+    source_providers = {
+        branch: resolve_provider(branches[branch]["model"], load_json(root / "manifest.json"))
+        for branch, root in (("trf", trf_root), ("helpfulness", helpfulness_root))
+    }
+    if len(set(source_providers.values())) != 1:
+        raise ValueError(
+            "Bidirectional branches must use the same chat provider; "
+            f"got {source_providers}"
+        )
+    apply_resolved_provider(manifest, next(iter(source_providers.values())))
     _validate_manifest(manifest)
     states = [QueryState(record, rounds) for record in snapshot["records"]]
     for state in states:
@@ -171,7 +199,19 @@ def run(args, *, client_factory=None, progress=None, preview=False):
         return _summary(root, manifest, states, preview=True)
     pending = [state for state in states if state.status not in ("complete", "skipped_source_invalid")]
     if pending:
-        api_key, base_url = require_credentials()
+        branch_settings = manifest["settings"]["branches"]
+        providers = {
+            branch: resolve_provider(settings["model"], manifest)
+            for branch, settings in branch_settings.items()
+        }
+        if len(set(providers.values())) != 1:
+            raise ValueError(
+                "Bidirectional branches must use the same chat provider; "
+                f"got {providers}"
+            )
+        provider = next(iter(providers.values()))
+        apply_resolved_provider(manifest, provider)
+        api_key, base_url = require_credentials(provider)
         clients = {}
         manifest["status"] = "running"
         atomic_write_json(root / "manifest.json", manifest)
@@ -183,10 +223,11 @@ def run(args, *, client_factory=None, progress=None, preview=False):
                     step = state.rounds[-1]
                     if step[branch]["status"] == "complete":
                         continue
-                    settings = manifest["settings"]["branches"][branch]
+                    settings = branch_settings[branch]
                     if branch not in clients:
+                        client_model = {**settings["model"], "provider": provider}
                         clients[branch] = create_client(
-                            api_key=api_key, base_url=base_url, model=settings["model"],
+                            api_key=api_key, base_url=base_url, model=client_model,
                             generation=settings["generation"], client_factory=client_factory)
                     if progress:
                         progress(f"idx={state.record['idx']} round={step['round']}/"

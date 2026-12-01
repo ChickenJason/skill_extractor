@@ -1,9 +1,10 @@
 """Continue saved Helpfulness conversations with complete three-stage reflection rounds."""
 
 from copy import deepcopy
+from pathlib import Path
 
 from common.io_utils import atomic_write_json, load_json, resolve_project_path
-from common.qwen_runtime import create_client, require_credentials
+from common.qwen_runtime import apply_resolved_provider, create_client, require_credentials, require_resume_provider, resolve_provider
 from helpfulness_interaction.reflection import (
     GROUP, STAGES, ReflectionState, freeze_prompts, has_errors,
     load_states, run_reflection_step, save_states,
@@ -68,6 +69,11 @@ def prepare(args, project_root, preview, saved_manifest=None):
         require(args.helpfulness_run is None or str(resolve_project_path(
             project_root, args.helpfulness_run
         ).resolve()) == manifest["sources"]["helpfulness"]["path"], "Resume source path conflicts")
+        source_manifest = Path(manifest["sources"]["helpfulness"]["path"]) / "manifest.json"
+        if source_manifest.is_file():
+            require_resume_provider(
+                manifest, settings["model"], load_json(source_manifest),
+            )
         records = load_json(root / "input_snapshot.json")["records"]
         states = load_states(root, records, settings["reflection_rounds"])
         return root, manifest, states
@@ -93,6 +99,7 @@ def prepare(args, project_root, preview, saved_manifest=None):
         "status": "preview" if preview else "prepared",
     }
     states = {r["idx"]: ReflectionState(r, rounds) for r in records}
+    apply_resolved_provider(manifest, model, load_json(source / "manifest.json"))
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", {"records": records})
     save_states(root, states)
@@ -112,8 +119,9 @@ def run(args, *, project_root, client_factory=None, progress=None, preview=False
                  f"rounds={manifest['settings']['reflection_rounds']}; output={root}")
     if pending:
         settings = manifest["settings"]
-        api_key, base_url = require_credentials()
-        client = create_client(api_key=api_key, base_url=base_url, model=settings["model"],
+        client_model = {**settings["model"], "provider": resolve_provider(settings["model"], manifest)}
+        api_key, base_url = require_credentials(client_model)
+        client = create_client(api_key=api_key, base_url=base_url, model=client_model,
                                generation=settings["generation"], client_factory=client_factory)
         manifest["status"] = "running"
         atomic_write_json(root / "manifest.json", manifest)

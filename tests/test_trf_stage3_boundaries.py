@@ -105,7 +105,7 @@ def test_standalone_reflection_rejects_old_prompt_version_without_writes(fixture
             manifest["prompt_version"] = version
     mutate_json(root / "manifest.json", change)
     before = file_hashes(root)
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("No calls"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("No calls"))
     with pytest.raises(ValueError, match="reflection prompt version"):
         runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]))
     assert file_hashes(root) == before

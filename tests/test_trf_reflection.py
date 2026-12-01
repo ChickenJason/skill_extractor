@@ -50,7 +50,7 @@ def test_minimal_outputs_complete_history_and_last_round(fixture, monkeypatch, r
     _, roots = fixture
     client = ReflectionClient({3: '{"annotated_sentence":"Use SQL ."}'})
     if not rounds:
-        monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("Zero rounds"))
+        monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Zero rounds"))
     result = runner.run(reflection_args(roots, "--reflection-rounds", str(rounds)), client_factory=lambda **_: client)
     group = group_path(result)
     assert result["status"] == "completed" and not result["has_errors"]
@@ -69,7 +69,7 @@ def test_minimal_outputs_complete_history_and_last_round(fixture, monkeypatch, r
     assert checkpoint["prediction"]["has_skill"] == (rounds != 1)
     assert read_jsonl(group / "predictions.jsonl")[0]["prediction"] == checkpoint["prediction"]
     assert set(checkpoint) == {"idx", "responses", "status", "error", "prediction"}
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("Completed resume"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Completed resume"))
     assert runner.run(resume_args())["status"] == "completed"
 
 
@@ -193,7 +193,7 @@ def test_stage3_parsed_once_and_never_again_on_resume(fixture, monkeypatch):
 @pytest.mark.parametrize("rounds", [0, 2])
 def test_preview_freezes_prompts_without_calls_or_statistics(fixture, monkeypatch, rounds):
     _, roots = fixture
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("Offline"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     result = runner.run(reflection_args(roots, "--reflection-rounds", str(rounds)), preview=True)
     group = group_path(result)
     record = load_json(group.parent / "input_snapshot.json")["records"][0]
@@ -229,7 +229,7 @@ def test_unusable_checkpoints_rejected_before_calls(fixture, monkeypatch, damage
         atomic_write_jsonl(path, rows)
     else:
         path.write_text('{"idx":', encoding="utf-8")
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("Before calls"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Before calls"))
     with pytest.raises(ValueError):
         runner.run(resume_args())
 
@@ -258,7 +258,7 @@ def test_resume_requires_new_format_and_never_reads_old_logs(fixture, monkeypatc
     else:
         (group / "checkpoints.jsonl").unlink()
         expected = "Missing reflection checkpoint"
-    monkeypatch.setattr(runner, "require_credentials", lambda: pytest.fail("Before calls"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Before calls"))
     with pytest.raises(ValueError, match=expected):
         runner.run(resume_args())
     assert old_log.read_text(encoding="utf-8") == "Old log must not be read or converted"
@@ -282,12 +282,12 @@ def test_mixed_mode_reports_reflection_failure_without_reflection_statistics(fix
 
 def test_missing_credentials_leaves_resumable_prepared_run(fixture, monkeypatch):
     _, roots = fixture
-    def missing():
+    def missing(*_args, **_kwargs):
         raise ValueError("missing credentials")
     monkeypatch.setattr(runner, "require_credentials", missing)
     with pytest.raises(ValueError, match="credentials"):
         runner.run(reflection_args(roots))
-    monkeypatch.setattr(runner, "require_credentials", lambda: ("fake-secret", "https://invalid.local"))
+    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: ("fake-secret", "https://invalid.local"))
     assert not runner.run(resume_args(), client_factory=lambda **_: ReflectionClient())["has_errors"]
 
 

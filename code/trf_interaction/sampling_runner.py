@@ -6,7 +6,7 @@ import sys
 
 from common import sampling_lifecycle
 from common.io_utils import atomic_write_json, load_json, resolve_project_path, validate_run_id
-from common.qwen_runtime import create_client, require_credentials
+from common.qwen_runtime import apply_resolved_provider, create_client, require_credentials, require_resume_provider
 from common.skill_spans import PARSER_VERSION
 from common.skill_prompts import ensure_trf_stage3_boundary_guidance
 from trf_inference.AskQwen_trf import STAGES, run_conversation
@@ -116,12 +116,19 @@ def _prepare(args, project_root, preview):
             require(getattr(args, key) is None or getattr(args, key) == saved, f"Resume {key} conflicts")
         require(args.trf_run is None or str(resolve_project_path(project_root, args.trf_run).resolve()) ==
                 manifest["sources"]["trf"]["path"], "Resume source path conflicts")
+
+        source_path = Path(manifest["sources"]["trf"]["path"])
+        if (source_path / "manifest.json").is_file():
+            require_resume_provider(
+                manifest, settings["model"], load_json(source_path / "manifest.json"),
+            )
         return root, manifest, records, states
     if root.exists():
         raise FileExistsError(f"Run ID already exists: {root}. Use --resume or a new run-id.")
     require(args.trf_run is not None, "New runs require --trf-run")
     source = resolve_project_path(project_root, args.trf_run).resolve()
-    inherited = load_json(source / "manifest.json")["compatibility"]
+    source_manifest = load_json(source / "manifest.json")
+    inherited = source_manifest["compatibility"]
     model, generation = deepcopy(inherited["model"]), deepcopy(inherited["generation"])
     generation["temperature"] = 0.7 if args.temperature is None else args.temperature
     if args.model is not None:
@@ -137,6 +144,7 @@ def _prepare(args, project_root, preview):
     records = _source_inputs(source, args.limit)
     states = _empty_checkpoints(records, count)
     manifest = _new_manifest(args.run_id, settings, source, preview=preview)
+    apply_resolved_provider(manifest, model, source_manifest)
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", {"records": records})
     _save_checkpoints(root, states)
