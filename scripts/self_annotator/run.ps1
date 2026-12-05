@@ -11,7 +11,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
-$Config = if ($ConfigPath) { $ConfigPath } else { Join-Path $ProjectRoot "config\self_annotator.json" }
+$Config = if ($ConfigPath) { $ConfigPath } else { Join-Path $ProjectRoot "config\self_annotator_qwen.json" }
 
 if ($ReaggregateFrom) {
     $Arguments = @(

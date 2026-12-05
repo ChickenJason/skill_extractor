@@ -1,23 +1,24 @@
 {
   "schema_version": 1,
   "module": "self_annotator",
-  "version": "qwen-inline-self-annotator-v6.0",
+  "version": "self-annotator-gpt6-sol-minimal-v2",
   "annotation_schema": "skill-inline-span-v1",
   "consensus_schema": "span-xmlc-majority-anchor-overlap-v2",
   "input": "data/raw/skill_sentences.json",
   "prompt": {
-    "version": "skill-inline-annotation-v4.1",
-    "template": "code/self_annotator/prompt_template/skill_annotation.txt"
+    "version": "skill-inline-annotation-minimal-v2",
+    "template": "code/self_annotator/prompt_template/skill_annotation_minimal_v2.txt"
   },
   "provider": {
-    "name": "aliyun-model-studio",
-    "api_key": "${DASHSCOPE_API_KEY}",
-    "base_url": "${DASHSCOPE_BASE_URL}"
+    "name": "openai",
+    "api_key": "${OPENAI_API_KEY}",
+    "base_url": "https://api.openai.com/v1"
   },
   "model": {
-    "name": "qwen3.7-plus-2026-05-26",
+    "name": "gpt-6-sol",
     "enable_thinking": false,
-    "structured_output": true
+    "structured_output": true,
+    "strict_schema": true
   },
   "generation": {
     "samples": 5,

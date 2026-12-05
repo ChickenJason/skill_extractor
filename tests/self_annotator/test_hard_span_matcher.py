@@ -20,7 +20,7 @@ from self_annotator.hard_span_matcher import (  # noqa: E402
 )
 
 
-CONFIG = load_json(PROJECT_ROOT / "config" / "self_annotator.json")["aggregation"]["hard_match"]
+CONFIG = load_json(PROJECT_ROOT / "config" / "self_annotator_qwen.json")["aggregation"]["hard_match"]
 
 
 def member(label: str, text: str, start: int, end: int, indexes: list[int]) -> dict:

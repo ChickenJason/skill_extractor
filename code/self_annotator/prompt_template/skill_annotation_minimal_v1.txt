@@ -1,0 +1,8 @@
+Identify possible skills in the sentence and annotate each skill span with <skill>...</skill>.
+
+The input is a JSON-encoded string. Decode it and preserve the original sentence exactly, inserting only the skill tags. If no skills are found, return the sentence unchanged.
+
+Return only a JSON object with one string field, "annotated_sentence", and no explanation.
+
+Sentence:
+<sentence_json>

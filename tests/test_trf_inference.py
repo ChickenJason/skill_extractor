@@ -572,7 +572,7 @@ class TrfRunTests(unittest.TestCase):
         write_pickle(root / FIXTURE_PATHS["trf_embeddings"], {
             "sql": [1.0, 0.0], "skill": [0.0, 1.0]
         })
-        write_json(root / "config/self_annotator.json", {
+        write_json(root / "config/self_annotator_qwen.json", {
             "model": {"name": "qwen-test"},
             "generation": {"max_tokens": 128, "timeout_seconds": 1, "max_retries": 1},
             "provider": {"name": "test"},

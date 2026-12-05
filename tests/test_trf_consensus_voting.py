@@ -48,7 +48,7 @@ def test_thresholds_support_any_positive_sample_count(n):
     assert config["aggregation"]["min_no_skill_votes"] == (4 * n + 4) // 5
     assert config["aggregation"]["hard_match"] == {
         "overlap_metric": "character_iou", "iou_threshold": 0.5, "comparison_epsilon": 1e-12}
-    assert load_json(Path(__file__).resolve().parents[1] / "config/self_annotator.json")[
+    assert load_json(Path(__file__).resolve().parents[1] / "config/self_annotator_qwen.json")[
         "aggregation"]["hard_match"]["overlap_metric"] == "anchor_character_coverage"
     answer = prediction("SQL", "SQL")
     assert vote_samples(samples(*([answer] * n)), n, sentence="SQL", configuration=config) == answer

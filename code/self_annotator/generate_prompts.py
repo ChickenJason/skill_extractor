@@ -93,7 +93,7 @@ def main() -> None:
     parser.add_argument(
         "--config",
         type=Path,
-        default=PROJECT_ROOT / "config" / "self_annotator.json",
+        default=PROJECT_ROOT / "config" / "self_annotator_qwen.json",
     )
     parser.add_argument("--input", type=Path)
     parser.add_argument("--output", type=Path)

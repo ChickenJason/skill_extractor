@@ -39,7 +39,7 @@ from self_annotator.consensus import (  # noqa: E402
 )
 
 
-AGGREGATION = load_json(PROJECT_ROOT / "config" / "self_annotator.json")["aggregation"]
+AGGREGATION = load_json(PROJECT_ROOT / "config" / "self_annotator_qwen.json")["aggregation"]
 
 
 def annotation(sentence: str, *ranges: tuple[int, int]) -> dict:
@@ -84,14 +84,14 @@ def aggregate(samples: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
 
 class PromptAndPathTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.config = load_json(PROJECT_ROOT / "config" / "self_annotator.json")
+        self.config = load_json(PROJECT_ROOT / "config" / "self_annotator_qwen.json")
         self.template = load_prompt_template(
             PROJECT_ROOT / self.config["prompt"]["template"]
         )
 
     def test_prompt_contract_is_unchanged(self) -> None:
         self.assertEqual(
-            self.config["prompt"]["version"], "skill-inline-annotation-v4.1"
+            self.config["prompt"]["version"], "skill-inline-annotation-qwen"
         )
         self.assertEqual(self.template.count("<sentence_json>"), 1)
         self.assertIn('"annotated_sentence"', self.template)
@@ -119,7 +119,7 @@ class PromptAndPathTests(unittest.TestCase):
                     sys.executable,
                     str(script),
                     "--config",
-                    "config/self_annotator.json",
+                    "config/self_annotator_qwen.json",
                     "--input",
                     "data/raw/skill_sentences.json",
                     "--validate-only",
@@ -176,7 +176,7 @@ class InlineParserTests(unittest.TestCase):
         raw = [{
             "idx": 9,
             "sentence": sentence,
-            "prompt_version": "skill-inline-annotation-v4.1",
+            "prompt_version": "skill-inline-annotation-qwen",
             "model": "fake",
             "samples": [{
                 "sample_index": sample_index,
@@ -424,7 +424,7 @@ def _raw_record(idx: int, sentence: str, positive: bool) -> dict:
         "idx": idx,
         "sentence": sentence,
         "prompt": "unchanged prompt",
-        "prompt_version": "skill-inline-annotation-v4.1",
+        "prompt_version": "skill-inline-annotation-qwen",
         "model": "fake-model",
         "status": "complete",
         "samples": [
@@ -461,7 +461,7 @@ class OfflineReplayTests(unittest.TestCase):
                 },
             )
             before = sha256_file(raw_path)
-            config = load_json(PROJECT_ROOT / "config" / "self_annotator.json")
+            config = load_json(PROJECT_ROOT / "config" / "self_annotator_qwen.json")
             config["output"]["runs_root"] = str(root / "derived")
             manifest = reaggregate_run(
                 source_root=source, run_id="offline-test", config=config

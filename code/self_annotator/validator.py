@@ -58,7 +58,7 @@ def validate(config_path: Path, run_id: str) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="config/self_annotator.json")
+    parser.add_argument("--config", default="config/self_annotator_qwen.json")
     parser.add_argument("--run-id", required=True)
     args = parser.parse_args()
     try:

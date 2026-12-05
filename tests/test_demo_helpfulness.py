@@ -86,7 +86,7 @@ class SharedRetrievalTests(unittest.TestCase):
         decisions.write_text("".join(json.dumps(row) + "\n" for row in load_json(decisions)))
         demo_vectors.write_bytes(pickle.dumps({1: [2.0, 0.0], 2: [0.0, 2.0], 3: [1.0, 1.0]}))
         query_vectors.write_bytes(pickle.dumps({1: [3.0, 0.0]}))
-        write_json(root / "config/self_annotator.json", {
+        write_json(root / "config/self_annotator_qwen.json", {
             "model": {"name": "qwen-fake"},
             "generation": {"max_tokens": 128, "timeout_seconds": 1, "max_retries": 1},
             "provider": {"name": "fake"},

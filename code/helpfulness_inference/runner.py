@@ -81,7 +81,7 @@ def _report(progress: ProgressCallback | None, message: str) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--config", default="config/self_annotator.json")
+    parser.add_argument("--config", default="config/self_annotator_qwen.json")
     parser.add_argument(
         "--example-set", "--demo-input", dest="demo_input",
         help="Example sentence JSON; its embedding is matched by filename",

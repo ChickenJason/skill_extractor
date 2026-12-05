@@ -145,7 +145,7 @@ def main() -> None:
     parser.add_argument(
         "--config",
         type=Path,
-        default=PROJECT_ROOT / "config" / "self_annotator.json",
+        default=PROJECT_ROOT / "config" / "self_annotator_qwen.json",
     )
     args = parser.parse_args()
 

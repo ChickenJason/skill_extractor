@@ -194,7 +194,7 @@ def main() -> None:
         "--run-id", default="span-xmlc-base5-replay-majority3-anchor-v1"
     )
     parser.add_argument(
-        "--config", type=Path, default=PROJECT_ROOT / "config" / "self_annotator.json"
+        "--config", type=Path, default=PROJECT_ROOT / "config" / "self_annotator_qwen.json"
     )
     args = parser.parse_args()
 

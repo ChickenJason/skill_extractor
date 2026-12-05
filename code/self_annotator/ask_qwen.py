@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import sys
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,30 @@ from common.qwen_runtime import (  # noqa: E402
 
 
 logger = logging.getLogger("skill_sentence.ask_qwen")
+
+
+ANNOTATION_RESPONSE_SCHEMA_NAME = "skill_inline_annotation_v1"
+ANNOTATION_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {"annotated_sentence": {"type": "string"}},
+    "required": ["annotated_sentence"],
+    "additionalProperties": False,
+}
+
+
+def annotation_response_schema(config: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate the opt-in before resolving the annotation-specific schema."""
+    model = config["model"]
+    strict_schema = model.get("strict_schema", False)
+    if not isinstance(strict_schema, bool):
+        raise TypeError("model.strict_schema must be a boolean")
+    if not strict_schema:
+        return None
+    if model.get("structured_output", True) is not True:
+        raise ValueError("model.strict_schema=true requires model.structured_output=true")
+    if resolve_provider(config) != "openai":
+        raise ValueError("model.strict_schema=true requires the openai provider")
+    return deepcopy(ANNOTATION_RESPONSE_SCHEMA)
 
 
 def validate_prompt_records(value: Any) -> list[dict[str, Any]]:
@@ -134,6 +159,7 @@ def validate_config(config: dict[str, Any]) -> None:
     model = config["model"]
     if not isinstance(model.get("name"), str) or not model["name"].strip():
         raise ValueError("model.name must be non-empty")
+    annotation_response_schema(config)
 
     generation = config["generation"]
     if generation.get("samples") != 5:
@@ -239,6 +265,7 @@ def load_runtime_config(path: Path) -> dict[str, Any]:
     value = load_json(path)
     if not isinstance(value, dict):
         raise TypeError("Qwen config root must be a JSON object")
+    annotation_response_schema(value)
     bind_provider_credential_refs(value)
     expanded = expand_environment_references(value)
     if resolve_provider(expanded) == "openai":
@@ -249,6 +276,7 @@ def load_runtime_config(path: Path) -> dict[str, Any]:
 
 
 def build_client(config: dict[str, Any], *, client: Any | None = None) -> QwenClient:
+    response_schema = annotation_response_schema(config)
     api_key, base_url = require_credentials(config)
     model = config["model"]
     generation = config["generation"]
@@ -260,6 +288,8 @@ def build_client(config: dict[str, Any], *, client: Any | None = None) -> QwenCl
         timeout_seconds=float(generation["timeout_seconds"]),
         max_retries=int(generation["max_retries"]),
         provider=resolve_provider(config),
+        response_schema=response_schema,
+        response_schema_name=ANNOTATION_RESPONSE_SCHEMA_NAME,
     )
     return QwenClient(api_key=api_key, settings=settings, client=client)
 
@@ -276,6 +306,7 @@ def compatibility_payload(
     config: dict[str, Any],
     limit: int | None,
 ) -> dict[str, Any]:
+    response_schema = annotation_response_schema(config)
     prompt_versions = sorted({record["prompt_version"] for record in records})
     source_path = (source_input_path or input_path).resolve()
     input_sha256 = sha256_file(source_path)
@@ -296,6 +327,13 @@ def compatibility_payload(
             "name": config["model"]["name"],
             "enable_thinking": bool(config["model"].get("enable_thinking", False)),
             "structured_output": bool(config["model"].get("structured_output", True)),
+            "strict_schema": response_schema is not None,
+            "response_schema_name": (
+                ANNOTATION_RESPONSE_SCHEMA_NAME if response_schema is not None else None
+            ),
+            "response_schema_sha256": (
+                sha256_json(response_schema) if response_schema is not None else None
+            ),
         },
         "generation": config["generation"],
         "aggregation": config["aggregation"],
@@ -419,6 +457,7 @@ def generate_response_per_query(
             "latency_ms": None,
             "attempts": error.attempts,
             "response_id": None,
+            "response_format": client.settings.response_format,
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             "error": {
                 "type": error.__class__.__name__,
@@ -515,7 +554,7 @@ def main() -> None:
     parser.add_argument(
         "--config",
         type=Path,
-        default=PROJECT_ROOT / "config" / "self_annotator.json",
+        default=PROJECT_ROOT / "config" / "self_annotator_qwen.json",
     )
     parser.add_argument("--input", type=Path)
     parser.add_argument("--source-input", type=Path)

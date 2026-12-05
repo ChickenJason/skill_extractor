@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence, TypeVar
 
@@ -34,9 +35,35 @@ class QwenSettings:
     max_retries: int = 5
     retry_initial_seconds: float = 1.0
     provider: str = "qwen"
+    response_schema: dict[str, Any] | None = None
+    response_schema_name: str = "response"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider", normalize_provider(self.provider))
+        if self.response_schema is not None:
+            if self.provider != "openai":
+                raise ValueError("response_schema requires the openai provider")
+            if self.structured_output is not True:
+                raise ValueError("response_schema requires structured_output=true")
+            if not isinstance(self.response_schema, dict):
+                raise TypeError("response_schema must be a JSON Schema object")
+            if not isinstance(self.response_schema_name, str) or not self.response_schema_name:
+                raise ValueError("response_schema_name must be non-empty")
+            object.__setattr__(self, "response_schema", deepcopy(self.response_schema))
+
+    @property
+    def response_format(self) -> dict[str, Any] | None:
+        """Resolve the wire format; an optional schema always uses strict mode."""
+        if self.response_schema is not None:
+            return {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": self.response_schema_name,
+                    "strict": True,
+                    "schema": deepcopy(self.response_schema),
+                },
+            }
+        return {"type": "json_object"} if self.structured_output else None
 
 
 class QwenRequestError(RuntimeError):
@@ -153,13 +180,21 @@ class QwenClient:
             "model": model or self.settings.chat_model,
             "messages": list(messages),
             "temperature": temperature,
-            "max_tokens": max_tokens,
             "stream": False,
         }
         if self.settings.provider == "qwen":
+            request["max_tokens"] = max_tokens
             request["extra_body"] = {"enable_thinking": self.settings.enable_thinking}
-        if self.settings.structured_output:
-            request["response_format"] = {"type": "json_object"}
+        else:
+            # Keep the public/config max_tokens name for existing runs and callers.
+            request["max_completion_tokens"] = max_tokens
+            if request["model"] in {"gpt-6-luna", "gpt-6-sol"}:
+                # Keep these sampling runs in non-reasoning mode so the configured
+                # temperature is sent with an explicit reasoning setting.
+                request["reasoning_effort"] = "none"
+        response_format = self.settings.response_format
+        if response_format is not None:
+            request["response_format"] = response_format
 
         started = time.perf_counter()
         response, attempts = self._retry(
@@ -177,6 +212,13 @@ class QwenClient:
             )
         choice = choices[0]
         message = _object_value(choice, "message")
+        refusal = _object_value(message, "refusal")
+        if refusal:
+            raise QwenRequestError(
+                "Chat completion refused: " + str(refusal).replace(self._api_key, "<redacted>"),
+                attempts=attempts,
+                retriable=False,
+            )
         content = _object_value(message, "content", "") or ""
         usage = _object_value(response, "usage")
         usage_value = {
@@ -190,6 +232,7 @@ class QwenClient:
             "latency_ms": latency_ms,
             "attempts": attempts,
             "response_id": _object_value(response, "id"),
+            "response_format": response_format,
             "usage": usage_value,
         }
 

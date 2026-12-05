@@ -24,7 +24,7 @@ Helpfulness 也可从已有结果启动 [多次采样与多轮自我反思](help
 - `code/trf_inference/`、`code/helpfulness_inference/`：两个 Skill 跨度推理分支及离线提示词预览。
 - `code/helpfulness_interaction/`：固定示例的 Helpfulness 多次采样、多轮反思、断点恢复及采样离线重新聚合。
 - `code/common/`：标注器所需的文件、哈希和 Qwen 聊天客户端。
-- `config/self_annotator.json` 与 `scripts/self_annotator/run.ps1`：配置和运行入口。
+- `config/`：Qwen、GPT-6 Luna、GPT-6 Sol 三份自我标注配置，温度均为 0.7；默认使用 `self_annotator_qwen.json`。通过 `scripts/self_annotator/run.ps1` 的 `-ConfigPath` 切换，详见 [自我标注器说明](code/self_annotator/README.md)。
 - `data/raw/skill_sentences.json`：默认输入，326 条句子。
 - `data/raw/synthetic_jd_sentences_100.json`：可选输入，100 条句子。
 - `data/raw/synthetic_jd_sentences_100_subtle.json`：另一个独立的 100 条英文岗位句子测试集，表达更含蓄，仅含 `idx` 和 `sentence`，没有人工标签。

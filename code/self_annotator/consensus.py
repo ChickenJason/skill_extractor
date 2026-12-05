@@ -535,7 +535,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
     parser.add_argument(
-        "--config", type=Path, default=PROJECT_ROOT / "config" / "self_annotator.json"
+        "--config", type=Path, default=PROJECT_ROOT / "config" / "self_annotator_qwen.json"
     )
     args = parser.parse_args()
 

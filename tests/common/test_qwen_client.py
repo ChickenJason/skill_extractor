@@ -76,7 +76,7 @@ class QwenTests(unittest.TestCase):
             "idx": 1,
             "sentence": "No explicit skill.",
             "prompt": "annotate",
-            "prompt_version": "skill-inline-annotation-v4.1",
+            "prompt_version": "skill-inline-annotation-qwen",
         }
         result = ASK.generate_responses_per_query_multiquery(
             fake_client(fake),
@@ -126,17 +126,124 @@ class QwenTests(unittest.TestCase):
                         self.assertEqual(request["model"], model_override or "configured-model")
                         self.assertEqual(request["messages"], messages)
                         self.assertEqual(request["temperature"], 0.4)
-                        self.assertEqual(request["max_tokens"], 256)
                         self.assertFalse(request["stream"])
                         self.assertNotIn("enable_thinking", request)
                         if expected == "qwen":
+                            self.assertEqual(request["max_tokens"], 256)
+                            self.assertNotIn("max_completion_tokens", request)
                             self.assertEqual(request["extra_body"], {"enable_thinking": True})
                         else:
+                            self.assertEqual(request["max_completion_tokens"], 256)
+                            self.assertNotIn("max_tokens", request)
                             self.assertNotIn("extra_body", request)
                         if structured_output:
                             self.assertEqual(request["response_format"], {"type": "json_object"})
                         else:
                             self.assertNotIn("response_format", request)
+
+    def test_gpt6_sampling_mode_follows_actual_model_and_provider(self) -> None:
+        for provider in ("openai", "chatgpt", "qwen"):
+            for configured_model in ("gpt-6-luna", "gpt-6-sol", "gpt-4.1"):
+                for override in (None, "gpt-6-luna", "gpt-6-sol", "gpt-4.1"):
+                    with self.subTest(provider=provider, model=configured_model, override=override):
+                        fake = FakeSDK()
+                        client = QwenClient(
+                            api_key="test-key",
+                            settings=QwenSettings(
+                                configured_model, "https://example.invalid/v1", provider=provider,
+                            ),
+                            client=fake,
+                        )
+                        client.chat(
+                            [{"role": "user", "content": "Return JSON."}],
+                            temperature=0.7, max_tokens=1024, model=override,
+                        )
+                        request = fake.completions.kwargs
+                        self.assertEqual(request["temperature"], 0.7)
+                        if provider != "qwen" and (override or configured_model) in {"gpt-6-luna", "gpt-6-sol"}:
+                            self.assertEqual(request["reasoning_effort"], "none")
+                        else:
+                            self.assertNotIn("reasoning_effort", request)
+
+    def test_luna_sdk_requests_resume_failed_samples_without_erasing_history(self) -> None:
+        import httpx
+        from openai import OpenAI
+
+        requests = []
+
+        def respond(request):
+            body = json.loads(request.content)
+            requests.append(body)
+            # Reproduce the live 400 and the subsequent temperature restriction.
+            unsupported = (
+                "max_tokens" if "max_tokens" in body
+                else "temperature" if body.get("reasoning_effort") != "none"
+                else None
+            )
+            if unsupported:
+                return httpx.Response(400, json={"error": {
+                    "message": f"Unsupported parameter: {unsupported}",
+                    "type": "invalid_request_error", "param": unsupported,
+                    "code": "unsupported_parameter",
+                }})
+            return httpx.Response(200, json={
+                "id": f"response-{len(requests)}", "object": "chat.completion",
+                "created": 0, "model": "gpt-6-luna",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant",
+                    "content": '{"annotated_sentence":"No explicit skill."}',
+                }}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            })
+
+        queries = [{
+            "idx": idx, "sentence": "No explicit skill.",
+            "prompt": "Return the annotation as JSON.",
+            "prompt_version": "skill-inline-annotation-qwen",
+        } for idx in (1, 2, 3)]
+        config = json.loads(
+            (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(encoding="utf-8")
+        )
+        config["provider"]["name"] = "openai"
+        config["model"]["name"] = "gpt-6-luna"
+        completed = ASK.generate_responses_per_query_multiquery(
+            fake_client(FakeSDK()), queries[1], config["generation"],
+        )
+        completed["model"] = "gpt-6-luna"
+        history = "".join(json.dumps(record) + "\n" for record in (
+            {"idx": 1, "status": "failed", "samples": []}, completed,
+        ))
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True,
+        ):
+            config_path = Path(directory) / "config.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            response_path = Path(directory) / "responses.jsonl"
+            response_path.write_text(history, encoding="utf-8")
+            loaded = ASK.load_runtime_config(config_path)
+            with OpenAI(
+                api_key="test-key", base_url="https://example.invalid/v1", max_retries=0,
+                http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+            ) as sdk:
+                summary = ASK.generate_responses_batch(
+                    ASK.build_client(loaded, client=sdk), queries, loaded["generation"],
+                    response_path, resume=True, fail_fast=True,
+                )
+            self.assertEqual(summary["statuses"], {"complete": 3})
+            self.assertEqual(summary["total_calls"], 15)
+            self.assertTrue(response_path.read_text(encoding="utf-8").startswith(history))
+            latest = ASK.load_latest_query_records(response_path)
+            self.assertEqual(latest[2], completed)
+            self.assertTrue(all(s["content"] for r in latest.values() for s in r["samples"]))
+        self.assertEqual(len(requests), 10)
+        for request in requests:
+            self.assertEqual(request["model"], "gpt-6-luna")
+            self.assertEqual(request["max_completion_tokens"], 1024)
+            self.assertEqual(request["temperature"], 0.7)
+            self.assertEqual(request["reasoning_effort"], "none")
+            self.assertEqual(request["response_format"], {"type": "json_object"})
+            self.assertNotIn("max_tokens", request)
+            self.assertNotIn("enable_thinking", request)
 
     def test_settings_preserve_positional_arguments_and_default_provider(self) -> None:
         settings = QwenSettings("qwen-test", "https://example.invalid/v1", True, False, 30, 2, 0.5)
@@ -157,7 +264,7 @@ class QwenTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             config = json.loads(
-                (PROJECT_ROOT / "config" / "self_annotator.json").read_text(
+                (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(
                     encoding="utf-8"
                 )
             )
@@ -171,7 +278,7 @@ class QwenTests(unittest.TestCase):
             prompt_path = Path(directory) / "prompts.json"
             prompt_path.write_text("[]", encoding="utf-8")
             config = json.loads(
-                (PROJECT_ROOT / "config" / "self_annotator.json").read_text(
+                (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(
                     encoding="utf-8"
                 )
             )
@@ -204,7 +311,7 @@ class QwenTests(unittest.TestCase):
             ]
             prompts.write_text(json.dumps(prompt_records), encoding="utf-8")
             config = json.loads(
-                (PROJECT_ROOT / "config" / "self_annotator.json").read_text(
+                (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(
                     encoding="utf-8"
                 )
             )
@@ -227,7 +334,7 @@ class QwenTests(unittest.TestCase):
 
     def test_config_rejects_non_five_sampling_and_bad_anchor_contract(self) -> None:
         config = json.loads(
-            (PROJECT_ROOT / "config" / "self_annotator.json").read_text(encoding="utf-8")
+            (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(encoding="utf-8")
         )
         config["provider"]["api_key"] = "test"
         config["provider"]["base_url"] = "https://example.invalid"
@@ -252,7 +359,7 @@ class QwenTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             config = json.loads(
-                (PROJECT_ROOT / "config" / "self_annotator.json").read_text(
+                (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(
                     encoding="utf-8"
                 )
             )
@@ -273,7 +380,7 @@ class QwenTests(unittest.TestCase):
     def test_self_annotator_manifest_records_resolved_provider(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = json.loads(
-                (PROJECT_ROOT / "config" / "self_annotator.json").read_text(
+                (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(
                     encoding="utf-8"
                 )
             )
