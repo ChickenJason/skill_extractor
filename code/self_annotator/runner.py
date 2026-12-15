@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 from pathlib import Path
 
@@ -13,14 +12,17 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from common.io_utils import build_self_annotation_run_paths, load_json, resolve_project_path  # noqa: E402
+from common.io_utils import (  # noqa: E402
+    SelfAnnotationRunPaths, atomic_write_json, atomic_write_jsonl, build_self_annotation_run_paths,
+    load_json, read_jsonl, resolve_project_path, sha256_json,
+)
+from self_annotator import ask_qwen, consensus, parse_answers, selection  # noqa: E402
 from self_annotator.generate_prompts import (  # noqa: E402
     generate_prompts,
     load_prompt_template,
-    save_json,
     validate_records,
 )
-from self_annotator.validator import validate  # noqa: E402
+from self_annotator.validator import validate_outputs  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -31,59 +33,188 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--fail-fast", action="store_true")
+    ask_qwen.add_workers_argument(parser)
     parser.add_argument("--validate-only", action="store_true")
     return parser.parse_args(argv)
 
 
-def _run_stage(path: Path, arguments: list[str]) -> None:
-    completed = subprocess.run([sys.executable, str(path), *arguments], check=False)
-    if completed.returncode:
-        raise RuntimeError(f"Stage failed with exit code {completed.returncode}: {path.name}")
+def _file_stamps(paths: SelfAnnotationRunPaths) -> dict:
+    """Identify completed artifacts without reopening full response and audit files."""
+    stamps = {}
+    for directory, names in (
+        (paths.raw, ("responses.jsonl", "summary.json")),
+        (paths.parsed, ("samples.jsonl", "summary.json")),
+        (paths.aggregated, ("consensus.jsonl", "aggregation_audit.jsonl", "uncertainty_audit.jsonl", "summary.json")),
+        (paths.selected, ("decisions.jsonl", "annotations.json", "summary.json")),
+    ):
+        for name in names:
+            try:
+                stat = (directory / name).stat()
+            except FileNotFoundError:
+                continue
+            stamps[f"{directory.name}/{name}"] = [stat.st_size, stat.st_mtime_ns]
+    return stamps
+
+
+def _merge(path, fresh, changed, indexes):
+    """Replace whole sentences, including rows that disappeared on retry."""
+    if changed == indexes:
+        return fresh
+    previous = load_json(path) if path.suffix == ".json" else read_jsonl(path)
+    unchanged = indexes - changed
+    fresh.extend(row for row in previous if row["idx"] in unchanged)
+    return sorted(fresh, key=lambda row: (row["idx"], row.get("sample_index", 0)))
+
+
+def _publish(paths, manifest, latest, cache, stamps, sampled=None):
+    # Publish the cache last. A crash during any earlier write leaves that file stale.
+    saved = cache.get("files", {})
+
+    def current(*names):
+        return all(name in stamps and stamps[name] == saved.get(name) for name in names)
+
+    old = cache.get("responses", {})
+    if latest is None:
+        # A missing projection does not invalidate the raw stage.
+        fingerprints = old
+        indexes = {int(idx) for idx in old}
+        changed = set()
+        if not current("raw/summary.json"):
+            atomic_write_json(paths.raw / "summary.json", manifest["summary"])
+    else:
+        indexes = set(latest)
+        # Only the rows just appended can differ when the previous log was intact.
+        # After an interrupted run, compare the latest raw rows against the last publication.
+        candidates = sampled if current("raw/responses.jsonl") else indexes
+        fingerprints = old.copy()
+        changed = set()
+        for idx in candidates:
+            digest = sha256_json(latest[idx])
+            if digest != old.get(str(idx)):
+                changed.add(idx)
+                fingerprints[str(idx)] = digest
+    parsed_path = paths.parsed / "samples.jsonl"
+    consensus_path = paths.aggregated / "consensus.jsonl"
+    parsed = decisions = None
+
+    parse_all = not current("parsed/samples.jsonl")
+    if changed or parse_all:
+        if latest is None:
+            latest = ask_qwen.load_latest_query_records(paths.raw / "responses.jsonl")
+        dirty = indexes if parse_all else changed
+        fresh = parse_answers.parse_raw_records([latest[idx] for idx in sorted(dirty)])
+        parsed = _merge(parsed_path, fresh, dirty, indexes)
+        atomic_write_jsonl(parsed_path, parsed)
+    if parsed is not None or not current("parsed/summary.json"):
+        if parsed is None:
+            parsed = read_jsonl(parsed_path)
+        atomic_write_json(paths.parsed / "summary.json", parse_answers.build_parse_summary(parsed))
+
+    aggregate_all = not current("aggregated/consensus.jsonl", "aggregated/aggregation_audit.jsonl",
+                                "aggregated/uncertainty_audit.jsonl")
+    if changed or aggregate_all:
+        dirty = indexes if aggregate_all else changed
+        if parsed is None:
+            parsed = read_jsonl(parsed_path)
+        fresh = consensus.aggregate_records(
+            [row for row in parsed if row["idx"] in dirty], manifest["compatibility"]["aggregation"],
+        )
+        decisions, audit, uncertainty = (
+            _merge(paths.aggregated / name, rows, dirty, indexes)
+            for name, rows in zip(("consensus.jsonl", "aggregation_audit.jsonl", "uncertainty_audit.jsonl"), fresh)
+        )
+        consensus.write_aggregation_outputs(paths.aggregated, decisions, audit, uncertainty)
+    elif not current("aggregated/summary.json"):
+        decisions = read_jsonl(consensus_path)
+        atomic_write_json(paths.aggregated / "summary.json", consensus.build_summary(decisions))
+
+    select_all = not current("selected/decisions.jsonl", "selected/annotations.json")
+    compatibility = manifest["compatibility"]
+    if changed or select_all:
+        dirty = indexes if select_all else changed
+        if decisions is None:
+            decisions = read_jsonl(consensus_path)
+        formal, selected = selection.select_annotations([row for row in decisions if row["idx"] in dirty])
+        selection.write_selection_outputs(
+            paths.selected,
+            _merge(paths.selected / "annotations.json", formal, dirty, indexes),
+            _merge(paths.selected / "decisions.jsonl", selected, dirty, indexes),
+            annotation_schema=compatibility["annotation_schema"], consensus_schema=compatibility["consensus_schema"],
+            dataset_id=compatibility["dataset_id"], source_sha256=compatibility["input_sha256"],
+        )
+        result = validate_outputs(paths, manifest)
+    else:
+        if not current("selected/summary.json"):
+            selection.write_selection_summary(
+                paths.selected, load_json(paths.selected / "annotations.json"),
+                read_jsonl(paths.selected / "decisions.jsonl"),
+                compatibility["annotation_schema"], compatibility["consensus_schema"],
+            )
+        result = cache["result"]
+
+    manifest["postprocessing"] = {
+        "parser_version": parse_answers.PARSER_VERSION,
+        "responses": fingerprints,
+        "files": _file_stamps(paths),
+        "result": result,
+    }
+    atomic_write_json(paths.manifest, manifest)
+    return result
 
 
 def run(args: argparse.Namespace) -> dict[str, object]:
     config_path = resolve_project_path(PROJECT_ROOT, args.config).resolve()
-    config = load_json(config_path)
-    input_path = resolve_project_path(
-        PROJECT_ROOT, args.input or config["input"]
-    ).resolve()
-    records = validate_records(load_json(input_path))
-    if args.limit is not None:
-        if args.limit < 0:
-            raise ValueError("--limit must be non-negative")
-        records = records[: args.limit]
-    template = load_prompt_template(
-        resolve_project_path(PROJECT_ROOT, config["prompt"]["template"])
-    )
-    if args.validate_only:
-        return {"status": "validated", "records": len(records), "input": str(input_path)}
+    value = load_json(config_path)
+    input_path = resolve_project_path(PROJECT_ROOT, args.input or value["input"]).resolve()
+    if args.limit is not None and args.limit < 0:
+        raise ValueError("--limit must be non-negative")
+    config = ask_qwen.RuntimeConfig(value)
+    template = load_prompt_template(resolve_project_path(PROJECT_ROOT, config["prompt"]["template"]))
+    if args.validate_only or not args.resume:
+        records = validate_records(load_json(input_path))[:args.limit]
+        if args.validate_only:
+            return {"status": "validated", "records": len(records), "input": str(input_path)}
 
     paths = build_self_annotation_run_paths(PROJECT_ROOT, config["output"], args.run_id)
     prompt_path = paths.prompts / "records.json"
-    if not args.resume:
-        prompts = generate_prompts(records, template, config["prompt"]["version"])
-        save_json(prompt_path, prompts)
-    elif not prompt_path.is_file():
-        raise FileNotFoundError(f"Cannot resume without prompt snapshot: {prompt_path}")
-
-    shared = ["--config", str(config_path), "--run-id", args.run_id]
-    ask = [
-        *shared,
-        "--input",
-        str(prompt_path),
-        "--source-input",
-        str(input_path),
-    ]
-    if args.limit is not None:
-        ask.extend(["--limit", str(args.limit)])
     if args.resume:
-        ask.append("--resume")
-    if args.fail_fast:
-        ask.append("--fail-fast")
-    _run_stage(Path(__file__).with_name("ask_qwen.py"), ask)
-    for stage in ("parse_answers.py", "consensus.py", "selection.py"):
-        _run_stage(Path(__file__).with_name(stage), shared)
-    return validate(config_path, args.run_id)
+        if not prompt_path.is_file():
+            raise FileNotFoundError(f"Cannot resume without prompt snapshot: {prompt_path}")
+        prompts = ask_qwen.validate_prompt_records(load_json(prompt_path), template)
+    else:
+        if paths.root.exists():
+            raise FileExistsError(f"Run directory already exists: {paths.root}. Use --resume or another run-id.")
+        prompts = generate_prompts(records, template)
+        if prompts:
+            _ = config.credentials
+        paths.root.mkdir(parents=True, exist_ok=False)
+        atomic_write_json(prompt_path, prompts)
+
+    # The manifest binds both full file hashes and the selected indexes to this run.
+    compatibility = ask_qwen.compatibility_payload(
+        input_path=prompt_path, source_input_path=input_path, records=prompts,
+        config=config, limit=args.limit, template=template,
+    )
+    previous = None
+    cache, stamps = {}, {}
+    if args.resume:
+        previous = ask_qwen.load_resume_manifest(paths, compatibility, config)
+        cache = previous.get("postprocessing", {})
+        if cache.get("parser_version") != parse_answers.PARSER_VERSION:
+            cache = {}
+        stamps = _file_stamps(paths)
+        if previous["status"] == "completed" and cache:
+            saved = cache["files"]
+            if saved == stamps:
+                return cache["result"]
+            if saved.get("raw/responses.jsonl") == stamps.get("raw/responses.jsonl"):
+                return _publish(paths, previous, None, cache, stamps)
+
+    manifest, latest, sampled = ask_qwen.sample_run(
+        paths, config, prompts, compatibility, previous=previous, fail_fast=args.fail_fast,
+        workers=args.workers,
+    )
+    return _publish(paths, manifest, latest, cache, stamps, sampled)
 
 
 def main() -> int:

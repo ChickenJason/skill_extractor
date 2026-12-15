@@ -7,6 +7,7 @@ import pickle
 from pathlib import Path
 from typing import Any
 
+from common.run_contract import annotation_source
 from common.io_utils import load_json, read_jsonl
 from demo_retrieval.ranking import RANKING_RULES, load_span_scores, rank_examples, score_decision
 
@@ -145,6 +146,7 @@ def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") ->
             raise ValueError(
                 f"Query idx={query['idx']} contains a reserved Skill tag in its source sentence"
             )
+    annotation_source(paths["decisions"])
     decisions = load_decisions(paths["decisions"], demos)
     if ranking_rule != "exact_votes":
         if "uncertainty_audit" not in paths:

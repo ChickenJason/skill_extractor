@@ -1,12 +1,13 @@
 param(
     [Parameter(Mandatory = $true)] [string]$RunId,
-    [string]$Input,
+    [string]$InputPath,
     [Nullable[int]]$Limit = $null,
     [switch]$Resume,
     [switch]$FailFast,
     [string]$ReaggregateFrom,
     [string]$ConfigPath,
-    [string]$PythonExecutable = "python"
+    [string]$PythonExecutable = "python",
+    [ValidateRange(1, 2147483647)] [Nullable[int]]$Workers
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,8 +24,9 @@ if ($ReaggregateFrom) {
         (Join-Path $ProjectRoot "code\self_annotator\runner.py"),
         "--config", $Config, "--run-id", $RunId
     )
-    if ($Input) { $Arguments += @("--input", $Input) }
-    if ($null -ne $Limit) { $Arguments += @("--limit", $Limit) }
+    if ($InputPath) { $Arguments += @("--input", $InputPath) }
+    if ($null -ne $Limit) { $Arguments += @("--limit", "$Limit") }
+    if ($null -ne $Workers) { $Arguments += @("--workers", "$Workers") }
     if ($Resume) { $Arguments += "--resume" }
     if ($FailFast) { $Arguments += "--fail-fast" }
 }

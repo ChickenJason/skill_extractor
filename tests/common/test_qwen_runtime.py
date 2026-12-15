@@ -160,7 +160,8 @@ class QwenRuntimeTests(unittest.TestCase):
             require_resume_provider(manifest, "qwen")
 
         legacy = {"provider": {"name": "test", "base_url": None, "api_key": "<redacted>"}}
-        self.assertEqual(require_resume_provider(legacy, "qwen"), "qwen")
+        with self.assertRaisesRegex(ValueError, "Cannot resume with chat provider"):
+            require_resume_provider(legacy, "qwen")
         with self.assertRaisesRegex(ValueError, "Cannot resume with chat provider"):
             require_resume_provider(legacy, "openai")
 

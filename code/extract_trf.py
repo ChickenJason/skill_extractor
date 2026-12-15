@@ -10,6 +10,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from common.run_contract import RUN_SCHEMA, annotation_source
 from common.io_utils import (
     atomic_write_json,
     load_json,
@@ -224,7 +225,7 @@ def extract_trfs(
     candidates.sort(key=lambda item: (-item["mutual_information"], item["word"]))
     selected = [{"rank": rank, **item} for rank, item in enumerate(candidates[:num_per_domain], 1)]
     return {
-        "schema_version": "skill-trf-v2",
+        "schema_version": RUN_SCHEMA, "mode": "trf",
         "parameters": {
             "rho": rho,
             "num_per_domain": num_per_domain,
@@ -258,6 +259,7 @@ def run(
     if output_path.resolve() in {input_path.resolve(), decisions_path.resolve()}:
         raise ValueError("Output path must differ from input paths")
     source_hash = sha256_file(input_path)
+    annotation_source(decisions_path)
     decisions_hash = sha256_file(decisions_path)
     sentences = validate_sources(load_json(input_path))
     decisions = validate_decisions(read_jsonl(decisions_path), sentences, source_hash)
@@ -274,13 +276,15 @@ def run(
         "decisions": str(decisions_path.resolve()),
         "decisions_sha256": decisions_hash,
     }
+    if output_path.exists():
+        raise FileExistsError(f"TRF output already exists: {output_path}")
     atomic_write_json(output_path, result)
     return result
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-id", default="self-annotator-0921")
+    parser.add_argument("--run-id", required=True)
     parser.add_argument("--input", default="data/raw/skill_sentences.json")
     parser.add_argument("--rho", type=float, default=3.0)
     parser.add_argument("--num-per-domain", type=int, default=40)

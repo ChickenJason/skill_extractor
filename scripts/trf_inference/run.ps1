@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$RunId,
-    [Alias("DemoInput")][string]$ExampleSet,
-    [Parameter(Mandatory = $true)][Alias("QueryInput")][string]$TestSet,
+    [string]$ExampleSet,
+    [Parameter(Mandatory = $true)][string]$TestSet,
     [string]$Decisions,
     [Parameter(Mandatory = $true)][string]$TrfInput,
     [Parameter(Mandatory = $true)][string]$TrfEmbeddings,
@@ -18,7 +18,8 @@ param(
     [string]$Config,
     [switch]$Resume,
     [switch]$NoProgress,
-    [string]$PythonExecutable = "python"
+    [string]$PythonExecutable = "python",
+    [ValidateRange(1, 2147483647)][Nullable[int]]$Workers
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,6 +53,7 @@ foreach ($Entry in $OptionalPaths.GetEnumerator()) {
     if ($Entry.Value) { $Cli += @("--$($Entry.Key)", $Entry.Value) }
 }
 if ($null -ne $Limit) { $Cli += @("--limit", "$Limit") }
+if ($null -ne $Workers) { $Cli += @("--workers", "$Workers") }
 if ($Resume) { $Cli += "--resume" }
 if ($NoProgress) { $Cli += "--no-progress" }
 

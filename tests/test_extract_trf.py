@@ -13,7 +13,9 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from tests.run_fixtures import header
 from common.io_utils import sha256_file  # noqa: E402
+from common.run_contract import RUN_SCHEMA
 from extract_trf import (  # noqa: E402
     binary_mutual_information,
     extract_trfs,
@@ -103,13 +105,17 @@ class ExtractTrfTests(unittest.TestCase):
         self.assertEqual(set(words), {"skill"})
         self.assertAlmostEqual(words["skill"]["lift"], 5 / 3)
         self.assertEqual(result["parameters"]["min_positive_documents"], 2)
-        self.assertEqual(result["schema_version"], "skill-trf-v2")
+        self.assertEqual(result["schema_version"], RUN_SCHEMA)
 
     def test_repeated_span_uses_exact_offsets_and_validates_alignment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "sentences.json"
-            decisions = root / "decisions.jsonl"
+            decisions = root / "annotation" / "selected" / "decisions.jsonl"
+            decisions.parent.mkdir(parents=True)
+            (decisions.parent.parent / "manifest.json").write_text(
+                json.dumps({**header("self_annotation"), "status": "completed"}), encoding="utf-8",
+            )
             output = root / "trf.json"
             source.write_text(
                 json.dumps([
@@ -140,6 +146,8 @@ class ExtractTrfTests(unittest.TestCase):
             self.assertEqual(result["trfs"][0]["token_count_skill_group"], 2)
             self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["trfs"], result["trfs"])
 
+            with self.assertRaises(FileExistsError):
+                run(source, decisions, output, min_positive_documents=1)
             output.write_text("previous result\n", encoding="utf-8")
             for field, bad_value in (
                 ("sentence", "wrong sentence"),

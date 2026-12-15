@@ -12,10 +12,13 @@ import pytest
 from tests.test_helpfulness_sampling import (
     setup as sampling_setup, save_source, change_json, POSITIVE, EMPTY, PROJECT_ROOT,
 )
+from tests.test_trf_interaction import (
+    rendered_reflection_stage, workspace_stage3_reply, remember_workspace_stage3, track_reflection_calls,
+)
+from common import checkpoint_log
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from helpfulness_inference.core import build_stage3_prompt
 from helpfulness_interaction import runner, reflection, reflection_runner
-from trf_interaction import AskQwen_interaction as calls
 
 
 def add_conversations(source):
@@ -62,31 +65,36 @@ def group(result):
     return Path(result.get("run_root", result.get("preview_root"))) / reflection.GROUP
 
 
+FAKE_USAGE = {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10, "cached_tokens": 3}
+
+
 class ReflectionClient:
     def __init__(self, actions=None):
         self.actions = actions or {}
         self.messages, self.parameters = [], []
+        self._baseline_stage3 = {}
 
     def chat(self, messages, **kwargs):
         self.messages.append(deepcopy(messages))
         self.parameters.append(kwargs)
+        remember_workspace_stage3(messages, self._baseline_stage3)
         action = self.actions.get(len(self.messages))
         if isinstance(action, BaseException):
             raise action
         if action is None:
-            number, stage = divmod((len(messages) - 7) // 2, 3)
-            number += 1
+            stage = rendered_reflection_stage(messages)
+            number = int(re.search(r"Self-reflection round (\d+)\.", messages[-1]["content"]).group(1))
             if stage == 0:
                 action = f"Unstructured preliminary assessment, round {number}."
             elif stage == 1:
-                ids = [int(i) for i in re.findall(r"Example (\d+):", messages[-1]["content"])]
+                ids = [int(i) for i in re.findall(r"Example (\d+):", messages[0]["content"])]
                 action = json.dumps({"helpfulness": [
                     {"example_id": i, "score": (number + i) % 5 + 1,
                      "reason": f'Round {number}: "example {i}".\nUseful.'} for i in reversed(ids)
                 ]})
             else:
-                action = messages[5]["content"]
-        return {"content": action}
+                action = workspace_stage3_reply(messages, self._baseline_stage3)
+        return {"content": action, "usage": dict(FAKE_USAGE)}
 
 
 @pytest.mark.parametrize("rounds", [0, 1, 3])
@@ -102,6 +110,9 @@ def test_full_history_dynamic_scores_last_round_and_minimal_outputs(setup, monke
     assert {p.name for p in output.iterdir()} == {"checkpoints.jsonl", "predictions.jsonl", "statuses.jsonl"}
     assert len(client.messages) == 3 * rounds
     frozen = load_json(output.parent / "input_snapshot.json")["records"][0]
+    if rounds:
+        assert frozen["reflection_prefix"].startswith("Self-reflection. Update your judgments")
+        assert "Target sentence:" in frozen["reflection_prefix"]
     checkpoint = read_jsonl(output / "checkpoints.jsonl")[0]
     assert set(checkpoint) == {"idx", "responses", "stage3_prompts", "status", "error", "prediction"}
     assert len(checkpoint["responses"]) == 3 * rounds
@@ -109,26 +120,42 @@ def test_full_history_dynamic_scores_last_round_and_minimal_outputs(setup, monke
     assert checkpoint["prediction"] == (EMPTY if rounds == 1 else POSITIVE)
     assert read_jsonl(output / "predictions.jsonl")[0]["prediction"] == checkpoint["prediction"]
     for position, messages in enumerate(client.messages):
-        assert len(messages) == 7 + 2 * position
-        assert messages[:6] == frozen["history"]
-        assert "Baseline reason." in messages[4]["content"]
-        assert "<score from Stage 2>" not in messages[4]["content"]
-        if position:
-            assert messages[:-2] == client.messages[position - 1]
+        assert len(messages) == 3
+        assert [item["role"] for item in messages] == ["system", "user", "user"]
+        assert messages[0] == client.messages[0][0]
+        if position < 2:
+            assert "Baseline reason." in messages[1]["content"]
+        else:
+            assert "Baseline reason." not in messages[1]["content"]
+        assert "<score from Stage 2>" not in "".join(item["content"] for item in messages)
         new = messages[-1]["content"]
-        assert new.count("Return only") == new.count("Target sentence:") == 1
+        assert new.count("Return only") == 1
+        assert "Target sentence:" not in new
+        assert "Review the preceding conversation" not in new
         assert "TRFs" not in new
         if position % 3 == 2:
             number = position // 3 + 1
             assert new == checkpoint["stage3_prompts"][number - 1]
-            assert f"Example 1 (helpfulness={(number + 1) % 5 + 1})" in new
-            assert f"Example 2 (helpfulness={(number + 2) % 5 + 1})" in new
-            assert new.index("Example 1") < new.index("Example 2")
-            assert 'Pseudo-label: ["SQL", "SQL"]' in new
-            assert json.dumps(f'Round {number}: "example 1".\nUseful.') in new
+            workspace = messages[1]["content"]
+            prefix = messages[0]["content"]
+            assert 'Pseudo-label: ["SQL", "SQL"]' in prefix
+            for example_id in (1, 2):
+                item = {"example_id": example_id, "reason": f'Round {number}: "example {example_id}".\nUseful.',
+                        "score": (number + example_id) % 5 + 1}
+                assert json.dumps(item, ensure_ascii=False, sort_keys=True) in workspace
     assert all(p == {"temperature": 0.0, "max_tokens": 4096} for p in client.parameters)
+    manifest = load_json(output.parent / "manifest.json")
+    n = 3 * rounds
+    expected_usage = {key: value * n for key, value in FAKE_USAGE.items()}
+    assert manifest["usage_all_attempts"] == expected_usage
+    assert len(manifest["usage_requests"]) == n
+    assert all(set(item) == {"idx", "round", "stage", "usage"} and item["usage"] == FAKE_USAGE
+               for item in manifest["usage_requests"])
     monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Completed resume"))
     assert not runner.run(resume_args())["has_errors"]
+    resumed = load_json(output.parent / "manifest.json")
+    assert resumed["usage_all_attempts"] == expected_usage
+    assert len(resumed["usage_requests"]) == n
 
 
 @pytest.mark.parametrize("step,kind", [(step, kind) for step in range(1, 7)
@@ -160,19 +187,19 @@ def test_failure_resumes_exact_stage_and_never_falls_back(setup, step, kind):
 @pytest.mark.parametrize("after_commit", [False, True])
 def test_checkpoint_commit_and_interrupted_projection(setup, monkeypatch, position, after_commit):
     _, source = setup
-    write = reflection.atomic_write_jsonl
+    write = checkpoint_log.append_jsonl
 
-    def interrupt(path, rows):
-        if path.name == "checkpoints.jsonl" and len(rows[0]["responses"]) == position:
+    def interrupt(path, event):
+        if (event["round"] - 1) * 3 + int(event["stage"][-1]) == position:
             if after_commit:
-                write(path, rows)
+                write(path, event)
             raise KeyboardInterrupt()
-        write(path, rows)
+        write(path, event)
 
-    monkeypatch.setattr(reflection, "atomic_write_jsonl", interrupt)
+    monkeypatch.setattr(checkpoint_log, "append_jsonl", interrupt)
     with pytest.raises(KeyboardInterrupt):
         runner.run(args(source, "--reflection-rounds", "2"), client_factory=lambda **_: ReflectionClient())
-    monkeypatch.setattr(reflection, "atomic_write_jsonl", write)
+    monkeypatch.setattr(checkpoint_log, "append_jsonl", write)
     retry = ReflectionClient()
     result = runner.run(resume_args(), client_factory=lambda **_: retry)
     assert not result["has_errors"]
@@ -180,47 +207,100 @@ def test_checkpoint_commit_and_interrupted_projection(setup, monkeypatch, positi
     assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == POSITIVE
 
 
-@pytest.mark.parametrize("old_error", [None, "old error text", {"message": "failed"}])
-def test_stage2_commit_reuses_actual_stage3_without_reparsing_or_rendering(setup, monkeypatch, old_error):
+def test_stage3_retry_reads_saved_ratings_once_and_reuses_frozen_task(setup, monkeypatch):
     _, source = setup
     client = ReflectionClient({3: RuntimeError("retry Stage 3")})
     result = runner.run(args(source), client_factory=lambda **_: client)
     path = group(result) / "checkpoints.jsonl"
     rows = read_jsonl(path)
-    rows[0]["error"] = old_error
-    atomic_write_jsonl(path, rows)
-    monkeypatch.setattr(reflection, "parse_stage2", lambda *a: pytest.fail("Repeated Stage 2 parse"))
-    monkeypatch.setattr(reflection, "render_examples", lambda *a: pytest.fail("Repeated rendering"))
-    monkeypatch.setattr(reflection, "freeze_prompts", lambda *a: pytest.fail("Repeated freezing"))
+    assert rows[0]["error"]["stage"] == "stage3"
+    counts = track_reflection_calls(monkeypatch, reflection, "parse_stage2")
     monkeypatch.setattr(reflection_runner, "freeze_prompts", lambda *a: pytest.fail("Repeated freezing"))
     retry = ReflectionClient()
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
     assert retry.messages == [client.messages[-1]]
+    assert counts["stage2"] == 1 and counts["messages"] == 2
+
+
+def test_resume_preserves_historical_usage_and_updates_totals(setup):
+    _, source = setup
+    client = ReflectionClient({3: RuntimeError("retry Stage 3")})
+    result = runner.run(args(source), client_factory=lambda **_: client)
+    path = group(result).parent / "manifest.json"
+    manifest = load_json(path)
+    previous = manifest["usage_requests"]
+    previous[0]["usage"].pop("cached_tokens")
+    atomic_write_json(path, manifest)
+    assert not runner.run(resume_args(), client_factory=lambda **_: ReflectionClient())["has_errors"]
+    resumed = load_json(path)
+    assert resumed["usage_requests"][:-1] == previous
+    assert resumed["usage_all_attempts"] == {key: 3 * value for key, value in FAKE_USAGE.items()}
+
+
+@pytest.mark.parametrize("damage", [
+    "missing_digest", "missing_branch", "missing_provider", "missing_usage", "missing_cached_tokens",
+    "missing_history", "missing_examples", "missing_error", "null_error", "text_error", "partial_error",
+    "wrong_task", "damaged_ratings",
+])
+def test_resume_rejects_obsolete_or_partial_reflection_files(setup, monkeypatch, damage):
+    _, source = setup
+    client = ReflectionClient({3: RuntimeError("retry Stage 3")})
+    result = runner.run(args(source), client_factory=lambda **_: client)
+    root = group(result).parent
+    if damage in ("missing_history", "missing_examples"):
+        change_json(root / "input_snapshot.json", lambda snapshot:
+                    snapshot["records"][0].pop(damage.removeprefix("missing_")))
+    elif damage.endswith("_error") or damage in ("wrong_task", "damaged_ratings"):
+        path = group(result) / "checkpoints.jsonl"
+        rows = read_jsonl(path)
+        if damage == "missing_error":
+            rows[0].pop("error")
+        elif damage == "wrong_task":
+            rows[0]["stage3_prompts"][0] = "old dynamic task"
+        elif damage == "damaged_ratings":
+            rows[0]["responses"][1] = '{"helpfulness":[]}'
+        else:
+            rows[0]["error"] = {"null_error": None, "text_error": "failure",
+                                "partial_error": {"message": "failure"}}[damage]
+        atomic_write_jsonl(path, rows)
+    else:
+        manifest = load_json(root / "manifest.json")
+        if damage == "missing_cached_tokens":
+            manifest["usage_all_attempts"].pop("cached_tokens")
+        else:
+            manifest.pop({"missing_digest": "template_sha256", "missing_branch": "branch",
+                          "missing_provider": "provider", "missing_usage": "usage_requests"}[damage])
+        atomic_write_json(root / "manifest.json", manifest)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_: pytest.fail("Before calls"))
+    with pytest.raises(ValueError):
+        runner.run(resume_args())
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("schema", [None, 1])
+def test_new_reflection_rejects_obsolete_source_layout(setup, schema):
+    project, source = setup
+    change_json(source / "manifest.json", lambda m: m.pop("schema_version") if schema is None
+                else m.update(schema_version=schema))
+    with pytest.raises(ValueError, match="new run-id"):
+        runner.run(args(source), preview=True)
+    assert not (project / "output/helpfulness_interaction/.previews/reflection").exists()
 
 
 def test_only_required_parsing_and_no_replay_parsing(setup, monkeypatch):
     _, source = setup
     from helpfulness_inference import AskQwen_helpfulness
     monkeypatch.setattr(AskQwen_helpfulness, "parse_stage1", lambda *a: pytest.fail("Stage 1 parse"))
-    counts = {"stage2": 0, "stage3": 0}
-    parse2, parse3 = reflection.parse_stage2, calls.parse_response_with_reconstruction
-
-    def stage2(*a):
-        counts["stage2"] += 1
-        return parse2(*a)
-
-    def stage3(*a):
-        counts["stage3"] += 1
-        return parse3(*a)
-
-    monkeypatch.setattr(reflection, "parse_stage2", stage2)
-    monkeypatch.setattr(calls, "parse_response_with_reconstruction", stage3)
-    runner.run(args(source, "--reflection-rounds", "2"), client_factory=lambda **_: ReflectionClient())
-    assert counts == {"stage2": 2, "stage3": 2}
-    monkeypatch.setattr(reflection, "parse_stage2", lambda *a: pytest.fail("Replay Stage 2"))
-    monkeypatch.setattr(calls, "parse_response_with_reconstruction", lambda *a: pytest.fail("Replay Stage 3"))
+    counts = track_reflection_calls(monkeypatch, reflection, "parse_stage2")
+    runner.run(args(source, "--reflection-rounds", "3"), client_factory=lambda **_: ReflectionClient())
+    # Nine live messages and a single offline message-layout check per invocation.
+    expected = dict(stage1=4, stage2=4, saved_stage3=1, stage3=3, messages=10)
+    assert counts == expected
     monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     assert not runner.run(resume_args())["has_errors"]
+    expected["messages"] += 1
+    assert counts == expected
 
 
 def test_zero_rounds_needs_only_baseline_and_no_credentials(setup, monkeypatch):
@@ -243,8 +323,9 @@ def test_zero_examples_still_executes_three_stages(setup):
     client = ReflectionClient()
     result = runner.run(args(source), client_factory=lambda **_: client)
     assert not result["has_errors"] and len(client.messages) == 3
-    assert '"helpfulness": []' in client.messages[2][-2]["content"]
-    assert "No examples are available." in client.messages[2][-1]["content"]
+    assert '"helpfulness": []' in client.messages[2][1]["content"]
+    assert "No examples are available." in client.messages[2][0]["content"]
+    assert "No examples are available." not in client.messages[2][2]["content"]
 
 
 def test_failure_does_not_block_other_queries(setup):
@@ -253,8 +334,9 @@ def test_failure_does_not_block_other_queries(setup):
     result = runner.run(args(source, "--limit", "2"), client_factory=lambda **_: client)
     rows = read_jsonl(group(result) / "checkpoints.jsonl")
     assert [(r["idx"], r["status"]) for r in rows] == [(1, "request_error"), (3, "complete")]
-    assert "Source idx=1" in client.messages[0][0]["content"]
-    assert "Source idx=3" in client.messages[1][0]["content"]
+    snapshot = {row["idx"]: row for row in load_json(group(result).parent / "input_snapshot.json")["records"]}
+    assert f"Target sentence: {json.dumps(snapshot[1]['sentence'], ensure_ascii=False)}" in client.messages[0][0]["content"]
+    assert f"Target sentence: {json.dumps(snapshot[3]['sentence'], ensure_ascii=False)}" in client.messages[1][0]["content"]
     assert len(client.messages) == 4
 
 
@@ -291,7 +373,6 @@ def test_source_metadata_and_pseudo_spans_are_not_reaudited(setup):
     (source / "prompts/records.json").unlink()  # Reflection uses actual prompts, not preview templates.
     rows = read_jsonl(source / "process.jsonl")
     for row in rows:
-        row["prompt_version"] = "ignored per-query version"
         row["responses"]["stage2"]["content"] = "Opaque original response; never reparse."
         for demo in row["retrieval"]["demonstrations"]:
             demo["pseudo_annotation"].pop("has_skill")
@@ -303,26 +384,15 @@ def test_source_metadata_and_pseudo_spans_are_not_reaudited(setup):
     assert not result["has_errors"]
 
 
-@pytest.mark.parametrize("version", [None, "old-source-version"])
-def test_source_version_restriction_only_applies_to_sampling(setup, version):
-    project, source = setup
-
-    def change_version(manifest):
-        if version is None:
-            manifest["compatibility"].pop("prompt_version")
-        else:
-            manifest["compatibility"]["prompt_version"] = version
-
-    change_json(source / "manifest.json", change_version)
-    client = ReflectionClient()
-    result = runner.run(args(source), client_factory=lambda **_: client)
-    assert not result["has_errors"] and len(client.messages) == 3
-    sampling_args = runner.parse_args([
+@pytest.mark.parametrize("key", ["mode", "branch", "provider", "template_sha256"])
+def test_incomplete_source_is_rejected_by_both_modes(setup, key):
+    _, source = setup
+    change_json(source / "manifest.json", lambda m: m.pop(key))
+    for options in [args(source), runner.parse_args([
         "--run-id", "sampling", "--helpfulness-run", str(source), "--limit", "1",
-    ])
-    with pytest.raises(ValueError, match="source prompt version"):
-        runner.run(sampling_args, preview=True)
-    assert not (project / "output/helpfulness_interaction/.previews/sampling").exists()
+    ])]:
+        with pytest.raises(ValueError, match="new run-id"):
+            runner.run(options, preview=True)
 
 
 @pytest.mark.parametrize("rounds", [0, 2])
@@ -340,16 +410,13 @@ def test_preview_is_offline_and_freezes_static_prompts(setup, monkeypatch, round
         runner.run(resume_args(), preview=True)
 
 
-def test_formal_resume_uses_checkpoints_without_preview_status_gate(setup):
+def test_preview_cannot_be_promoted_to_a_formal_run(setup):
     project, source = setup
     preview = runner.run(args(source), preview=True)
     root = project / "output/helpfulness_interaction/reflection"
     shutil.copytree(group(preview).parent, root)
-    client = ReflectionClient()
-    result = runner.run(resume_args(), client_factory=lambda **_: client)
-    assert not result["has_errors"] and len(client.messages) == 3
-    assert group(result).parent == root
-    assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == POSITIVE
+    with pytest.raises(ValueError, match="Preview"):
+        runner.run(resume_args(), client_factory=lambda **_: pytest.fail("No calls"))
 
 
 def test_missing_credentials_leaves_prepared_run_and_model_overrides(setup, monkeypatch):
@@ -406,16 +473,18 @@ def test_unusable_checkpoints_fail_before_credentials(setup, monkeypatch, damage
         runner.run(resume_args())
 
 
-@pytest.mark.parametrize("old_versions", [False, True])
-def test_resume_ignores_version_labels_and_preserves_committed_stages(setup, monkeypatch, old_versions):
+@pytest.mark.parametrize("changed", [False, True])
+def test_resume_checks_template_and_preserves_committed_stages(setup, monkeypatch, changed):
     _, source = setup
     client = ReflectionClient({3: RuntimeError("retry Stage 3")})
-    result = runner.run(args(source), client_factory=lambda **_: client)
-    path = group(result).parent / "manifest.json"
-    versions = {key: "old-version" for key in ("reflection_version", "prompt_version", "parser_version")}
-    assert versions.keys().isdisjoint(load_json(path))
-    if old_versions:
-        change_json(path, lambda m: m.update(versions))
+    runner.run(args(source), client_factory=lambda **_: client)
+    if changed:
+        render = reflection.build_reflection_prefix
+        monkeypatch.setattr(reflection, "build_reflection_prefix", lambda r: render(r) + " updated")
+        monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("No calls"))
+        with pytest.raises(ValueError, match="new run-id"):
+            runner.run(resume_args())
+        return
     retry = ReflectionClient()
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
     assert retry.messages == [client.messages[-1]]
@@ -453,11 +522,13 @@ def test_powershell_forwards_reflection_zero_and_resume(setup, tmp_path):
     script = PROJECT_ROOT / "scripts/helpfulness_interaction/run.ps1"
     base = [shell, "-NoProfile", "-NonInteractive", "-File", str(script),
             "-RunId", "reflection", "-PythonExecutable", str(capture)]
-    for flags in (["-Variant", "self_reflection", "-HelpfulnessRun", str(source), "-ReflectionRounds", "0"],
-                  ["-Resume"]):
+    for flags in (["-Variant", "self_reflection", "-HelpfulnessRun", str(source),
+                   "-ReflectionRounds", "0", "-Workers", "4"], ["-Resume", "-Workers", "2"]):
         result = subprocess.run(base + flags, capture_output=True, text=True)
         assert result.returncode == 0, result.stderr
         parsed = runner.parse_args(json.loads(output.read_text(encoding="utf-8-sig"))[1:])
-        assert parsed.resume if flags == ["-Resume"] else (
-            parsed.variant == "self_reflection" and parsed.reflection_rounds == 0
-        )
+        if "-Resume" in flags:
+            assert parsed.resume and parsed.workers == 2
+        else:
+            assert parsed.variant == "self_reflection" and parsed.reflection_rounds == 0
+            assert parsed.workers == 4

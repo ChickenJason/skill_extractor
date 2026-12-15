@@ -1,0 +1,111 @@
+"""Durably commit one reflection stage and its usage in the same ordered log."""
+
+from common.checkpoint_log import UPDATES, replay_updates
+from common.io_utils import atomic_write_json, atomic_write_jsonl
+from common.reflection_render import record_reflection_usage
+from common.reflection_state import STAGES, _require, _valid_usage_counts
+
+
+def _record_usage(manifest, event):
+    usage = manifest.get("reflection_usage", manifest)
+    record_reflection_usage(usage, event, event["usage"])
+    if manifest["settings"]["scope"] == "both":
+        usage["usage_requests"][-1]["group"] = event["group"]
+
+
+def commit_stage(log, manifest, group, state, prompt, result):
+    event = {"group": group, "idx": prompt["idx"], "round": prompt["round"],
+             "stage": prompt["stage"], "status": result["status"]}
+    if result["status"] == "complete":
+        usage = manifest.get("reflection_usage", manifest)
+        event.update(content=result["content"], usage=result["usage"],
+                     usage_index=len(usage["usage_requests"]))
+        if prompt["stage"] == "stage2":
+            event["stage3_prompt"] = result["stage3_prompt"]
+        if prompt["stage"] == "stage3" and prompt["round"] == state.rounds:
+            event["prediction"] = result["prediction"]
+    else:
+        event["error"] = result["error"]
+    with log.commit(event):
+        state.accept(result)
+        if result["status"] == "complete":
+            _record_usage(manifest, event)
+
+
+def replay_stages(root, manifest, saved):
+    """Merge raw rows before constructing workspaces. Groups and usage may have
+    reached different files when the previous compaction was interrupted.
+    """
+    requests = manifest.get("reflection_usage", manifest)["usage_requests"]
+    rounds = manifest["settings"]["reflection_rounds"]
+    positions = {}
+    next_usage = None
+
+    def apply(event):
+        nonlocal next_usage
+        group, idx, number, stage = (event[k] for k in ("group", "idx", "round", "stage"))
+        _require(type(idx) is int and type(number) is int and 1 <= number <= rounds
+                 and stage in STAGES, "Invalid reflection position")
+        row = saved[group][idx]
+        position = (number - 1) * len(STAGES) + STAGES.index(stage)
+        responses = row["responses"]
+        key = (group, idx)
+        _require(position == positions.get(key, position) and position <= len(responses),
+                 "Out-of-order reflection stage")
+        status = event["status"]
+        if status != "complete":
+            _require(status in ("request_error", "format_error") and position == len(responses)
+                     and row["status"] in ("pending", "request_error", "format_error"),
+                     "Invalid failed stage")
+            row.update(status=status, error=event["error"])
+            positions[key] = None  # Failure ends this task until the next invocation.
+            return
+
+        positions[key] = position + 1
+        content, usage, index = event["content"], event["usage"], event["usage_index"]
+        _require(isinstance(content, str) and _valid_usage_counts(usage)
+                 and type(index) is int and 0 <= index <= len(requests)
+                 and (next_usage is None or index == next_usage), "Invalid stage content or usage")
+        next_usage = index + 1
+        final = position + 1 == len(STAGES) * rounds
+        prediction = event["prediction"] if final else None
+        if position < len(responses):
+            # A group snapshot was already replaced. Still recover any missing usage.
+            _require(responses[position] == content and (not final or row["prediction"] == prediction)
+                     and (stage != "stage2" or row["stage3_prompts"][number - 1] == event["stage3_prompt"]),
+                     "Conflicting reflection checkpoint")
+        else:
+            _require(row["status"] in ("pending", "request_error", "format_error"),
+                     "Cannot overwrite a finished reflection")
+            responses.append(content)
+            if stage == "stage2":
+                row["stage3_prompts"].append(event["stage3_prompt"])
+            row.update(status="complete" if final else "pending", error=None, prediction=prediction)
+        if index == len(requests):
+            _record_usage(manifest, event)
+        else:
+            item = requests[index]
+            _require(all(item[k] == event[k] for k in ("idx", "round", "stage", "usage"))
+                     and (manifest["settings"]["scope"] != "both" or item["group"] == group),
+                     "Conflicting reflection usage")
+
+    replay_updates(root, apply)
+
+
+def publish_groups(root, groups, manifest=None, *, recovering=False):
+    """Replace every snapshot and projection before retiring the shared log."""
+    # On a clean resume only the projections may need repair.
+    save = not recovering or (root / UPDATES).exists()
+    for group, states in groups.items():
+        directory = root / group
+        if save:
+            atomic_write_jsonl(directory / "checkpoints.jsonl", (s.checkpoint() for s in states.values()))
+        atomic_write_jsonl(directory / "predictions.jsonl", (
+            {"idx": s.record["idx"], "sentence": s.record["sentence"], "prediction": s.prediction}
+            for s in states.values()))
+        atomic_write_jsonl(directory / "statuses.jsonl", (
+            {"idx": s.record["idx"], "status": s.status, "error": s.error}
+            for s in states.values()))
+    if save and manifest is not None:
+        atomic_write_json(root / "manifest.json", manifest)
+        (root / UPDATES).unlink(missing_ok=True)

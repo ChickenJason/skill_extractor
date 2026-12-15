@@ -7,10 +7,11 @@ import math
 from pathlib import Path
 from typing import Any
 
+from common.run_contract import RUN_SCHEMA, read_baseline, require_run
 from common.io_utils import load_json, read_jsonl, utc_now
 from common.skill_spans import PARSER_VERSION
 from demo_retrieval.ranking import RANKING_RULES, RANKING_VERSION
-from trf_interaction.core import SCHEMA_VERSION, PROMPT_VERSION, span_keys
+from trf_interaction.core import span_keys
 
 SOURCE_BRANCHES = ("trf", "helpfulness")
 STAGES = ("stage1", "stage2", "stage3")
@@ -209,7 +210,7 @@ def derive_record(record: dict[str, Any], params: dict[str, Any]) -> dict[str, A
 
 def _load_source(root: Path, branch: str) -> dict[str, Any]:
     # Read once; retain this configuration in the frozen source snapshot.
-    manifest = load_json(root / "manifest.json")
+    manifest = read_baseline(root, branch)
     settings = manifest.get("compatibility", {})
     parameters = validate_parameters(settings.get("retrieval"))
     predictions = required_jsonl(root, "predictions.jsonl")
@@ -230,7 +231,7 @@ def _load_source(root: Path, branch: str) -> dict[str, Any]:
                 f"{root}: invalid prediction record idx={idx}")
         item = process[idx]
         _validate_retrieval(item.get("retrieval"), query, parameters, pseudo=branch == "helpfulness")
-        state = {"prompt_version": item.get("prompt_version"), "prediction": query["prediction"],
+        state = {"prediction": query["prediction"],
                  "status": statuses[idx].get("status"), "error": statuses[idx].get("error"),
                  "responses": item.get("responses"), "parsed": item.get("parsed"),
                  "demonstrations": item["retrieval"]["demonstrations"]}
@@ -265,7 +266,7 @@ def freeze_sources(trf_root: Path, helpfulness_root: Path | None = None, *, limi
                                       "helpfulness": peer["states"][idx] if peer else None}, trf["parameters"]))
     settings = trf["manifest"]["compatibility"]
     validate_generation(settings["model"], settings["generation"])
-    return {"schema_version": SCHEMA_VERSION, "prompt_version": PROMPT_VERSION,
+    return {"schema_version": RUN_SCHEMA,
             "parser_version": PARSER_VERSION, "created_at": utc_now(), "limit": limit,
             "source_query_count": len(records), "parameters": trf["parameters"],
             "sources": {branch: {"path": str(source["root"].resolve()), "manifest": source["manifest"]}
@@ -274,8 +275,7 @@ def freeze_sources(trf_root: Path, helpfulness_root: Path | None = None, *, limi
 
 
 def validate_snapshot(snapshot: Any) -> None:
-    require(isinstance(snapshot, dict) and snapshot.get("schema_version") == SCHEMA_VERSION
-            and snapshot.get("prompt_version") == PROMPT_VERSION
+    require(isinstance(snapshot, dict) and snapshot.get("schema_version") == RUN_SCHEMA
             and snapshot.get("parser_version") == PARSER_VERSION, "Unsupported interaction snapshot version")
     params = validate_parameters(snapshot.get("parameters"))
     rows = snapshot.get("records")
@@ -289,6 +289,7 @@ def validate_snapshot(snapshot: Any) -> None:
             and set(snapshot["sources"]) in ({"trf"}, set(SOURCE_BRANCHES)), "Invalid frozen sources")
     for branch in snapshot["sources"]:
         source = snapshot["sources"][branch]
+        require_run(source["manifest"], "inference", branch)
         settings = source["manifest"]["compatibility"]
         require(isinstance(source.get("path"), str)
                 and validate_parameters(settings.get("retrieval")) == params,

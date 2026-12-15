@@ -1,0 +1,4 @@
+{
+  "trf": "output/trf_inference/trf-baseline",
+  "helpfulness": "output/helpfulness_inference/helpfulness-baseline"
+}

@@ -1,5 +1,6 @@
 """Offline source validation and independent Stage 4 experiments with a fake client."""
 
+from collections import Counter
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -11,11 +12,12 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from tests.run_fixtures import header
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from common.qwen_client import QwenRequestError
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction
-from helpfulness_inference.core import PROMPT_VERSION as HELPFULNESS_PROMPT_VERSION, build_prompts as helpful_prompts
-from trf_inference.core import PROMPT_VERSION as TRF_PROMPT_VERSION, build_prompts as trf_prompts
+from helpfulness_inference.core import build_prompts as helpful_prompts
+from trf_inference.core import build_prompts as trf_prompts
 from trf_interaction import core, runner, sources
 from trf_interaction.AskQwen_interaction import run_stage4
 
@@ -48,7 +50,6 @@ def source_fixture(root):
     result = {}
     for branch in ("trf", "helpfulness"):
         directory = root / branch
-        version = TRF_PROMPT_VERSION if branch == "trf" else HELPFULNESS_PROMPT_VERSION
         predictions, statuses, processes, snapshots, prompt_rows = [], [], [], [], []
         for idx, sentence in enumerate(queries, 1):
             selected = deepcopy(demos if idx != 5 else [])
@@ -96,14 +97,14 @@ def source_fixture(root):
                 parsed["stage2"] = parsed["stage3"] = None
             predictions.append({**query, "prediction": prediction})
             statuses.append({"idx": idx, "status": status, "error": error})
-            processes.append({"idx": idx, "prompt_version": version, "retrieval": evidence,
+            processes.append({"idx": idx, "retrieval": evidence,
                               "responses": responses, "parsed": parsed, "example_id_map": mapping})
-            snapshots.append({**query, "prompt_version": version, "retrieval": evidence, "prompts": prompts})
+            snapshots.append({**query, "retrieval": evidence, "prompts": prompts})
             prompt_rows.append({"idx": idx, "prompts": prompts})
-        settings = {"prompt_version": version, "parser_version": PARSER_VERSION,
+        settings = {"parser_version": PARSER_VERSION,
                     "retrieval": parameters, "model": {"name": "fixture-qwen", "enable_thinking": False, "structured_output": True},
                     "generation": {"temperature": 0., "max_tokens": 1024, "timeout_seconds": 120., "max_retries": 5}}
-        manifest = {"run_id": branch, "status": "completed_with_errors", "compatibility": settings,
+        manifest = {**header(branch=branch, records=snapshots), "run_id": branch, "status": "completed_with_errors", "compatibility": settings,
                     "summary": {"expected_queries": 7, "statuses": {"complete": 6, "format_error": 1}}}
         atomic_write_json(directory / "manifest.json", manifest)
         atomic_write_json(directory / "prompts/records.json", snapshots)
@@ -126,18 +127,104 @@ def args(roots, *extra):
                               "--helpfulness-run", str(roots["helpfulness"]), *extra])
 
 
+def track_reflection_calls(monkeypatch, reflection, stage2_parser):
+    from common import reflection_state
+    from trf_interaction import AskQwen_interaction
+
+    counts = Counter()
+
+    def track(module, name, key):
+        original = getattr(module, name)
+
+        def counted(*args, **kwargs):
+            counts[key] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, counted)
+
+    track(reflection_state, "_stage1_payload", "stage1")
+    track(reflection, stage2_parser, "stage2")
+    track(reflection_state, "_stage3_payload", "saved_stage3")
+    track(AskQwen_interaction, "parse_stage3_with_annotation", "stage3")
+    track(reflection_state, "render_reflection_messages", "messages")
+    return counts
+
+
+def extract_workspace_stage3(messages):
+    if len(messages) > 5:
+        return messages[5]["content"]
+    if len(messages) > 1:
+        for line in messages[1]["content"].splitlines():
+            if line.startswith("stage3:"):
+                payload = json.loads(line.split(":", 1)[1].strip())
+                return json.dumps(
+                    {"annotated_sentence": payload["annotated_sentence"]},
+                    ensure_ascii=False,
+                )
+    return None
+
+
+def remember_workspace_stage3(messages, cache):
+    if cache is None or len(messages) != 3:
+        return
+    current = extract_workspace_stage3(messages)
+    prefix = messages[0]["content"]
+    if current is not None and prefix not in cache:
+        cache[prefix] = current
+
+
+def workspace_stage3_reply(messages, cache=None):
+    remember_workspace_stage3(messages, cache)
+    current = extract_workspace_stage3(messages)
+    if len(messages) > 5:
+        return current
+    if cache is not None and messages[0]["content"] in cache:
+        return cache[messages[0]["content"]]
+    if current is None:
+        raise KeyError("missing stage3 workspace")
+    return current
+
+
+def rendered_reflection_stage(messages):
+    if len(messages) != 3:
+        return None
+    task = messages[-1]["content"]
+    if (
+        "reassess relevant TRFs" in task
+        or "exactly helpfulness" in task
+        or "reassess how helpful each example" in task
+        or 'Return only JSON: {"helpfulness":[]}' in task
+    ):
+        return 1
+    if "exactly annotated_sentence" in task or "recheck missing" in task:
+        return 2
+    if "Reassess possible Skill terms" in task:
+        return 0
+    raise KeyError("unrecognized reflection stage task")
+
+
 class Client:
     def __init__(self, actions=None):
         self.messages, self.parameters = [], []
         self.actions = actions or {}
+        self._baseline_stage3 = {}
 
     def chat(self, messages, **kwargs):
         self.messages.append(deepcopy(messages))
         self.parameters.append(kwargs)
+        remember_workspace_stage3(messages, self._baseline_stage3)
         action = self.actions.get(len(self.messages))
         if isinstance(action, Exception):
             raise action
-        return raw(action if action is not None else messages[5]["content"])
+        if action is not None:
+            return raw(action)
+        if len(messages) == 3:
+            stage = rendered_reflection_stage(messages)
+            if stage == 0:
+                return raw('{"has_skill":true,"skills":["SQL"]}')
+            if stage == 1:
+                return raw('{"trfs":["analysis"]}')
+        return raw(workspace_stage3_reply(messages, self._baseline_stage3))
 
 
 def test_six_independent_groups_and_scope_only_scheduling(fixture):
@@ -170,7 +257,7 @@ def test_six_independent_groups_and_scope_only_scheduling(fixture):
         attempts = read_jsonl(run_root / group / "attempts.jsonl")
         assert len(attempts) == expected
         for attempt in attempts:
-            assert len(attempt["messages"]) == (7 + 2 * (int(attempt["stage"][-1]) - 1) if group.startswith("self_reflection_") else 7)
+            assert len(attempt["messages"]) == 7
             assert attempt["messages"][:6] == histories[attempt["idx"]]
         for file in ("predictions", "statuses", "process", "prompts"):
             assert [r["idx"] for r in read_jsonl(run_root / group / f"{file}.jsonl")] == list(range(1, 8))
@@ -179,7 +266,13 @@ def test_six_independent_groups_and_scope_only_scheduling(fixture):
         disagree = load_json(run_root / f"{variant}_disagree/prompts/records.json")
         for i in (1, 2, 3):
             assert whole[i]["messages"] == disagree[i]["messages"]
-    assert load_json(run_root / "manifest.json")["status"] == "completed"
+    manifest = load_json(run_root / "manifest.json")
+    assert manifest["status"] == "completed"
+    usage = manifest["reflection_usage"]
+    assert usage["usage_all_attempts"]["total_tokens"] == 27 * 5
+    assert [r["group"] for r in usage["usage_requests"]] == (
+        ["self_reflection_all"] * 18 + ["self_reflection_disagree"] * 9
+    )
 
 
 def test_prompt_evidence_pseudo_offsets_and_no_peer_leakage(fixture):
@@ -207,7 +300,8 @@ def test_prompt_evidence_pseudo_offsets_and_no_peer_leakage(fixture):
     assert "spaces before punctuation" in a
     empty = core.build_stage4_prompt(snapshot["records"][4], "evidence")
     assert "No examples are available." in empty
-    assert "No examples are available." in core.build_reflection_prompts(snapshot["records"][4], 1)["stage2"]
+    assert "No examples are available." in core.build_reflection_prefix(snapshot["records"][4])
+    assert "No examples are available." not in core.build_reflection_prompts(snapshot["records"][4], 1)["stage2"]
 
 
 @pytest.mark.parametrize("prompt_file", ["missing", "invalid_json", "conflicting"])
@@ -335,8 +429,7 @@ def mark_source_pending(directory, indices):
 
 
 @pytest.mark.parametrize("status", ["running", "prepared", None])
-@pytest.mark.parametrize("labels", ["different", "missing"])
-def test_source_status_and_version_labels_are_audit_metadata(fixture, status, labels):
+def test_source_status_is_audit_metadata(fixture, status):
     _, roots = fixture
     for branch, directory in roots.items():
         def change_manifest(manifest):
@@ -346,22 +439,7 @@ def test_source_status_and_version_labels_are_audit_metadata(fixture, status, la
             else:
                 manifest["status"] = status
                 manifest["summary"] = {"expected_queries": 999, "statuses": {"pending": 999}}
-            settings = manifest["compatibility"]
-            for key in ("prompt_version", "parser_version"):
-                if labels == "missing":
-                    settings.pop(key)
-                else:
-                    settings[key] = f"legacy-{branch}-{key}"
         mutate_json(directory / "manifest.json", change_manifest)
-        def change_versions(rows, value):
-            for row in rows:
-                if labels == "missing":
-                    row.pop("prompt_version")
-                else:
-                    row["prompt_version"] = value
-        mutate_rows(directory / "process.jsonl", lambda rows: change_versions(rows, "legacy-process"))
-        if branch == "trf":
-            mutate_json(directory / "prompts/records.json", lambda rows: change_versions(rows, "legacy-prompts"))
     result = runner.run(args(roots), preview=True)
     frozen = load_json(Path(result["preview_root"]) / "input_snapshot.json")
     sources.validate_snapshot(frozen)
@@ -370,8 +448,6 @@ def test_source_status_and_version_labels_are_audit_metadata(fixture, status, la
     assert result["logical_calls_all_attempts"] == 0
     for branch in roots:
         assert frozen["sources"][branch]["manifest"].get("status") == status
-        assert frozen["records"][0][branch]["prompt_version"] == (
-            None if labels == "missing" else "legacy-process")
 
 
 @pytest.mark.parametrize("branch", ["trf", "helpfulness"])
@@ -385,7 +461,6 @@ def test_pending_source_is_skipped_and_stays_frozen_on_resume(fixture, branch):
         def change_metadata(manifest):
             manifest.update(status="running")
             manifest.pop("summary")
-            manifest["compatibility"].update(prompt_version="legacy", parser_version="legacy-parser")
         mutate_json(source / "manifest.json", change_metadata)
     client = Client({1: QwenRequestError("fixture failure", attempts=1, retriable=True)})
     result = runner.run(args(roots, "--variant", "evidence", "--scope", "all"), client_factory=lambda **_: client)
@@ -854,7 +929,7 @@ def test_source_manifests_are_read_once_and_frozen(fixture, monkeypatch, changed
             atomic_write_json(path, changed)
         return value
 
-    monkeypatch.setattr(sources, "load_json", racing_read)
+    monkeypatch.setattr("common.run_contract.load_json", racing_read)
     client = Client()
     result = runner.run(args(roots, "--variant", "evidence", "--scope", "all", "--limit", "1"),
                         client_factory=lambda **_: client)
@@ -871,7 +946,7 @@ def test_source_manifests_are_read_once_and_frozen(fixture, monkeypatch, changed
     assert settings["generation"] == original["trf"]["compatibility"]["generation"]
 
 
-@pytest.mark.parametrize("field", ["schema_version", "prompt_version", "parser_version"])
+@pytest.mark.parametrize("field", ["schema_version", "parser_version"])
 def test_interaction_snapshot_versions_are_still_checked(fixture, field):
     _, roots = fixture
     frozen = sources.freeze_sources(roots["trf"], roots["helpfulness"])

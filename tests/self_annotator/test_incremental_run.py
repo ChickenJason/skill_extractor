@@ -1,0 +1,441 @@
+"""Exercise the public annotation runner with local files and no network."""
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from threading import Barrier, Event, get_ident
+from unittest.mock import Mock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "code") not in sys.path:
+    sys.path.insert(0, str(ROOT / "code"))
+
+from common import io_utils
+from common.qwen_client import QwenRequestError
+from self_annotator import ask_qwen, consensus, generate_prompts, parse_answers, runner, selection
+from self_annotator.validator import validate
+
+
+class Client:
+    def __init__(self):
+        self.calls = []
+        self.fail = set()
+
+    def chat(self, messages, **kwargs):
+        sentence = json.loads(messages[0]["content"])
+        self.calls.append(sentence)
+        if len(self.calls) in self.fail:
+            raise QwenRequestError("interrupted", attempts=1, retriable=False)
+        tagged = sentence.replace("SQL", "<skill>SQL</skill>")
+        return {"content": json.dumps({"annotated_sentence": tagged}), "usage": {"total_tokens": 3}}
+
+
+@pytest.fixture
+def job(tmp_path, monkeypatch):
+    config = io_utils.load_json(ROOT / "config/self_annotator_qwen.json")
+    config["output"]["runs_root"] = str(tmp_path / "runs")
+    config["prompt"]["template"] = str(tmp_path / "template.txt")
+    config["input"] = str(tmp_path / "source.json")
+    (tmp_path / "template.txt").write_text("<sentence_json>", encoding="utf-8")
+    io_utils.atomic_write_json(tmp_path / "source.json", [
+        {"idx": 3, "sentence": "Use SQL."}, {"idx": 1, "sentence": "Write SQL."},
+        {"idx": 2, "sentence": "No skill."},
+    ])
+    path = tmp_path / "config.json"
+    io_utils.atomic_write_json(path, config)
+    client = Client()
+
+    def factory(*, api_key, settings, **kwargs):
+        client.settings = settings
+        return client
+
+    monkeypatch.setattr(ask_qwen, "QwenClient", factory)
+    monkeypatch.setattr(ask_qwen, "require_credentials", Mock(return_value=("fake", "https://example.invalid")))
+
+    def run(*extra, run_id="trial"):
+        return runner.run(runner.parse_args(["--config", str(path), "--run-id", run_id, *extra]))
+
+    return run, tmp_path / "runs/trial", client
+
+
+def spy(monkeypatch, module, name):
+    wrapped = Mock(wraps=getattr(module, name))
+    monkeypatch.setattr(module, name, wrapped)
+    return wrapped
+
+
+def test_prepare_once_and_completed_resume_is_read_only(job, tmp_path, monkeypatch):
+    run, root, client = job
+    validate_id = spy(monkeypatch, io_utils, "validate_run_id")
+    schema = spy(monkeypatch, ask_qwen, "annotation_response_schema")
+    load_raw = spy(monkeypatch, ask_qwen, "load_latest_query_records")
+    result = run()
+    assert len(client.calls) == 15 and result["records"] == 3
+    assert schema.call_count == validate_id.call_count == ask_qwen.require_credentials.call_count == 1
+    assert load_raw.call_count == 0
+    before = {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+    renamed = (tmp_path / "template.txt").rename(tmp_path / "renamed.txt")
+    config = io_utils.load_json(tmp_path / "config.json")
+    config["prompt"]["template"] = str(renamed)
+    io_utils.atomic_write_json(tmp_path / "config.json", config)
+    for mod, name in [(runner, "validate_records"),
+                      (parse_answers, "parse_raw_records"), (consensus, "aggregate_records"),
+                      (selection, "select_annotations"), (runner, "validate_outputs")]:
+        monkeypatch.setattr(mod, name, lambda *a, **kw: pytest.fail("unexpected replay"))
+    assert run("--resume") == result
+    assert schema.call_count == validate_id.call_count == 2
+    assert load_raw.call_count == 0 and ask_qwen.require_credentials.call_count == 1
+    assert before == {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+    renamed.write_text("Changed <sentence_json>", encoding="utf-8")
+    with pytest.raises(ValueError, match="new run-id"):
+        run("--resume")
+    assert before == {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+
+
+def test_resume_checks_rendered_prompts_before_reusing_cached_results(job, monkeypatch):
+    run, root, client = job
+    run()
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    render = generate_prompts.render_prompt
+    monkeypatch.setattr(generate_prompts, "render_prompt", lambda t, s: render(t, s) + " updated")
+    with pytest.raises(ValueError, match="new run-id"):
+        run("--resume")
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert len(client.calls) == 15
+
+
+def test_offline_stages_require_current_config(job, tmp_path):
+    run, root, _ = job
+    run()
+    path = tmp_path / "config.json"
+    validate(path, root.name)
+    config = io_utils.load_json(path)
+    config["config_version"] = "retired"
+    io_utils.atomic_write_json(path, config)
+    with pytest.raises(ValueError, match="Unexpected config"):
+        validate(path, root.name)
+
+
+def test_only_retry_changed_sentence_and_merge_sorted_outputs(job, monkeypatch):
+    run, root, client = job
+    client.fail = {6, 7, 8}
+    assert run()["formal"] == 2
+    before = io_utils.read_jsonl(root / "selected/decisions.jsonl")
+    assert before[0]["status"] == "abstained"
+    raw = spy(monkeypatch, ask_qwen, "load_latest_query_records")
+    parse = spy(monkeypatch, parse_answers, "parse_response_content_detailed")
+    aggregate = spy(monkeypatch, consensus, "aggregate_sentence")
+    select = spy(monkeypatch, selection, "select_annotations")
+    digest = spy(monkeypatch, runner, "sha256_json")
+    result = run("--resume")
+    assert digest.call_count == 1
+    assert result["formal"] == 3
+    assert client.calls[15:] == ["Write SQL."] * 5
+    assert raw.call_count == aggregate.call_count == select.call_count == 1
+    assert parse.call_count == 5
+    assert [row["idx"] for row in select.call_args.args[0]] == [1]
+    decisions = io_utils.read_jsonl(root / "selected/decisions.jsonl")
+    assert [r["idx"] for r in decisions] == [1, 2, 3]
+    assert decisions[1:] == before[1:]
+    assert decisions[0]["status"] == "accepted"
+    assert io_utils.load_json(root / "raw/summary.json")["total_tokens"] == 45
+    assert len(io_utils.read_jsonl(root / "raw/responses.jsonl")) == 4
+    latest = parse_answers.latest_raw_records(root / "raw/responses.jsonl")
+    parsed = parse_answers.parse_raw_records(latest)
+    assert io_utils.read_jsonl(root / "parsed/samples.jsonl") == parsed
+    cfg = io_utils.load_json(root / "manifest.json")["compatibility"]["aggregation"]
+    for name, rows in zip(("consensus", "aggregation_audit", "uncertainty_audit"),
+                          consensus.aggregate_records(parsed, cfg)):
+        assert io_utils.read_jsonl(root / f"aggregated/{name}.jsonl") == rows
+
+
+@pytest.mark.parametrize("target, counts", [
+    ("raw/summary.json", (0, 0, 0)), ("parsed/samples.jsonl", (15, 0, 0)),
+    ("parsed/summary.json", (0, 0, 0)), ("aggregated/summary.json", (0, 0, 0)),
+    ("selected/summary.json", (0, 0, 0)),
+    ("aggregated/consensus.jsonl", (0, 3, 0)), ("aggregated/uncertainty_audit.jsonl", (0, 3, 0)),
+    ("selected/annotations.json", (0, 0, 1)), ("selected/decisions.jsonl", (0, 0, 1)),
+])
+def test_missing_output_only_recomputes_affected_stage(job, monkeypatch, target, counts):
+    run, root, client = job
+    result = run()
+    path = root / target
+    original = path.read_bytes()
+    path.unlink()
+    calls = [spy(monkeypatch, mod, name) for mod, name in (
+        (parse_answers, "parse_response_content_detailed"), (consensus, "aggregate_sentence"),
+        (selection, "select_annotations"),
+    )]
+    assert run("--resume") == result
+    assert tuple(fn.call_count for fn in calls) == counts
+    assert len(client.calls) == 15
+    assert ask_qwen.require_credentials.call_count == 1
+    if target.endswith("/summary.json"):
+        actual, expected = io_utils.load_json(path), json.loads(original)
+        actual.pop("updated_at")
+        expected.pop("updated_at")
+        assert actual == expected
+    else:
+        assert path.read_bytes() == original
+
+
+def test_completed_resume_still_rejects_changed_input_and_snapshot(job, tmp_path):
+    run, root, client = job
+    run()
+    before = (root / "manifest.json").read_bytes()
+    for path in [tmp_path / "source.json", root / "prompts/records.json"]:
+        contents = path.read_bytes()
+        path.write_bytes(contents + b" ")
+        with pytest.raises(ValueError, match="does not match|Frozen prompts changed"):
+            run("--resume")
+        path.write_bytes(contents)
+        assert (root / "manifest.json").read_bytes() == before
+    assert len(client.calls) == 15
+
+
+def test_fail_fast_reuses_already_committed_queries(job):
+    run, root, client = job
+    client.fail = {7}
+    with pytest.raises(RuntimeError, match="sampling failed"):
+        run("--fail-fast")
+    assert len(client.calls) == 10
+    assert run("--resume")["records"] == 3
+    assert len(client.calls) == 20
+    assert client.calls.count("Use SQL.") == 5
+    assert io_utils.load_json(root / "manifest.json")["status"] == "completed"
+
+
+def test_sentence_workers_overlap_and_publish_serial_equivalent_results(job, monkeypatch):
+    run, root, serial = job
+    caller = get_ident()
+    clients = []
+    started = Barrier(2, timeout=5)
+    third_saved = Event()
+
+    class WorkerClient(Client):
+        def __init__(self, *, settings, **kwargs):
+            super().__init__()
+            self.settings = settings
+            self.owner = get_ident()
+            self.closed = False
+            clients.append(self)
+
+        def chat(self, messages, **kwargs):
+            assert get_ident() == self.owner != caller and not self.closed
+            if not self.calls:
+                started.wait()
+                # Hold the second sentence until the first worker finishes two.
+                if json.loads(messages[0]["content"]) == "Write SQL.":
+                    assert third_saved.wait(5)
+            return {**super().chat(messages, **kwargs), "latency_ms": 17, "attempts": 2}
+
+        def close(self):
+            self.closed = True
+
+    def save(path, record):
+        assert get_ident() == caller
+        io_utils.append_jsonl(path, record)
+        if record["idx"] == 2:
+            third_saved.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ask_qwen, "QwenClient", WorkerClient)
+        patch.setattr(ask_qwen, "append_jsonl", save)
+        result = run("--workers", "2")
+
+    assert len(clients) == len({c.owner for c in clients}) == 2
+    assert all(c.closed for c in clients)
+    assert sorted(c.calls for c in clients) == [
+        ["Use SQL."] * 5 + ["No skill."] * 5, ["Write SQL."] * 5,
+    ]
+    raw = io_utils.read_jsonl(root / "raw/responses.jsonl")
+    assert [r["idx"] for r in raw] == [3, 2, 1]
+    assert all([s["sample_index"] for s in r["samples"]] == list(range(5)) for r in raw)
+    manifest = io_utils.load_json(root / "manifest.json")
+    stats = manifest["performance"]
+    assert (stats["workers"], stats["completed_tasks"], stats["failed_tasks"]) == (2, 3, 0)
+    assert stats["stage_latency_ms"] == {f"sample_{i}": 17 for i in range(5)}
+    assert (stats["retry_count"], stats["total_tokens"]) == (15, 45)
+    assert ask_qwen.require_credentials.call_count == 1
+    assert run("--resume", "--workers", "4") == result
+    assert ask_qwen.require_credentials.call_count == 1
+    assert io_utils.load_json(root / "manifest.json") == manifest
+
+    monkeypatch.setattr(ask_qwen, "ThreadPoolExecutor", lambda **kw: pytest.fail("serial pool"))
+    run(run_id="serial")
+    assert serial.calls == ["Use SQL."] * 5 + ["Write SQL."] * 5 + ["No skill."] * 5
+    reference = root.parent / "serial"
+    serial_manifest = io_utils.load_json(reference / "manifest.json")
+    assert serial_manifest["performance"]["workers"] == 1
+    for folder, metadata in ((reference, serial_manifest), (root, manifest)):
+        snapshot = metadata["compatibility"].pop("prompt_input_path")
+        assert Path(snapshot) == folder / "prompts/records.json"
+    assert serial_manifest["compatibility"] == manifest["compatibility"]
+    for name in ("parsed/samples.jsonl", "aggregated/consensus.jsonl",
+                 "aggregated/aggregation_audit.jsonl", "aggregated/uncertainty_audit.jsonl",
+                 "selected/annotations.json", "selected/decisions.jsonl"):
+        assert (root / name).read_bytes() == (reference / name).read_bytes()
+
+
+@pytest.mark.parametrize("stop", ["fail_fast", "interrupt", "write_error"])
+def test_parallel_stop_and_resume_with_one_worker(job, monkeypatch, stop):
+    run, root, resumed = job
+    started = Barrier(2, timeout=5)
+    release = Event()
+    raw = root / "raw/responses.jsonl"
+
+    class WorkerClient(Client):
+        def __init__(self, *, settings, **kwargs):
+            super().__init__()
+            self.settings = settings
+
+        def chat(self, messages, **kwargs):
+            if not self.calls:
+                started.wait()
+                if json.loads(messages[0]["content"]) == "Write SQL.":
+                    assert release.wait(5)
+                elif stop == "fail_fast":
+                    self.fail = {2}
+            return super().chat(messages, **kwargs)
+
+    def save(path, record):
+        if record["idx"] == 3:
+            release.set()
+            if stop == "write_error":
+                raise OSError("disk full")
+        io_utils.append_jsonl(path, record)
+
+    def progress(message, *args):
+        if stop == "interrupt" and "status=" in message:
+            raise KeyboardInterrupt()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ask_qwen, "QwenClient", WorkerClient)
+        patch.setattr(ask_qwen, "append_jsonl", save)
+        patch.setattr(ask_qwen.logger, "info", progress)
+        expected = {"interrupt": KeyboardInterrupt, "fail_fast": RuntimeError, "write_error": OSError}
+        with pytest.raises(expected[stop]):
+            run("--workers", "2", "--fail-fast")
+
+    rows = io_utils.read_jsonl(raw)
+    assert [r["idx"] for r in rows] == ([] if stop == "write_error" else [3, 1])
+    if stop == "fail_fast":
+        assert [r["status"] for r in rows] == ["partial_failed", "complete"]
+        assert io_utils.load_json(root / "manifest.json")["performance"]["failed_tasks"] == 1
+    original = raw.read_bytes() if raw.exists() else b""
+    assert run("--resume", "--workers", "1")["formal"] == 3
+    assert raw.read_bytes().startswith(original)
+    todo = {"fail_fast": ["Use SQL.", "No skill."], "interrupt": ["No skill."],
+            "write_error": ["Use SQL.", "Write SQL.", "No skill."]}
+    assert resumed.calls == [sentence for sentence in todo[stop] for _ in range(5)]
+    manifest = io_utils.load_json(root / "manifest.json")
+    assert manifest["status"] == "completed" and manifest["summary"]["total_calls"] == 15
+    assert manifest["performance"]["workers"] == 1
+    assert manifest["performance"]["completed_tasks"] == len(todo[stop])
+
+
+@pytest.mark.parametrize("workers", ["0", "-2", "1.5"])
+def test_invalid_workers_rejected_before_setup(job, workers):
+    run, root, _ = job
+    with pytest.raises(SystemExit) as exc:
+        run("--workers", workers)
+    assert exc.value.code == 2
+    assert not root.exists() and not ask_qwen.require_credentials.called
+
+
+def test_serial_checkpoint_without_performance_resumes_in_parallel(job):
+    run, root, client = job
+    client.fail = {7}
+    with pytest.raises(RuntimeError, match="sampling failed"):
+        run("--fail-fast")
+    manifest = io_utils.load_json(root / "manifest.json")
+    manifest.pop("performance")
+    io_utils.atomic_write_json(root / "manifest.json", manifest)
+    assert run("--resume", "--workers", "4")["formal"] == 3
+    assert sorted(client.calls[10:]) == ["No skill."] * 5 + ["Write SQL."] * 5
+    stats = io_utils.load_json(root / "manifest.json")["performance"]
+    assert (stats["workers"], stats["completed_tasks"], stats["total_tokens"]) == (4, 2, 30)
+
+
+def test_powershell_forwards_workers_input_and_resume(tmp_path):
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        pytest.skip("PowerShell unavailable")
+    capture = tmp_path / "capture.ps1"
+    capture.write_text("$args | ConvertTo-Json -Compress\n$global:LASTEXITCODE = 0\n")
+    script = ROOT / "scripts/self_annotator/run.ps1"
+    result = subprocess.run([
+        shell, "-NoProfile", "-NonInteractive", "-File", str(script), "-RunId", "test",
+        "-Input", "custom input.json", "-Limit", "3", "-Resume", "-Workers", "4",
+        "-FailFast", "-PythonExecutable", str(capture),
+    ], capture_output=True, text=True, check=True)
+    args = runner.parse_args(json.loads(result.stdout)[1:])
+    assert (args.input, args.limit, args.workers) == ("custom input.json", 3, 4)
+    assert args.resume and args.fail_fast
+
+
+def test_raw_change_after_interruption_cannot_reuse_old_decision(job, monkeypatch):
+    run, root, client = job
+    run()
+    raw = root / "raw/responses.jsonl"
+    updated = io_utils.read_jsonl(raw)[0]
+    for sample in updated["samples"]:
+        sample["content"] = json.dumps({"annotated_sentence": updated["sentence"]})
+    io_utils.append_jsonl(raw, updated)
+    parse = spy(monkeypatch, parse_answers, "parse_response_content_detailed")
+    assert run("--resume")["formal"] == 3
+    assert len(client.calls) == 15 and parse.call_count == 5
+    assert io_utils.read_jsonl(root / "selected/decisions.jsonl")[-1]["status"] == "negative"
+
+
+def test_first_resume_without_cache_publishes_once_without_credentials(job, monkeypatch):
+    run, root, client = job
+    result = run()
+    manifest = io_utils.load_json(root / "manifest.json")
+    manifest.pop("postprocessing")
+    io_utils.atomic_write_json(root / "manifest.json", manifest)
+    monkeypatch.setattr(ask_qwen, "require_credentials", lambda *_: pytest.fail("online"))
+    parse = spy(monkeypatch, parse_answers, "parse_raw_records")
+    assert run("--resume") == run("--resume") == result
+    assert parse.call_count == 1 and len(client.calls) == 15
+
+
+def test_failed_publication_recovers_without_resampling(job, monkeypatch):
+    run, root, client = job
+    client.fail = {6, 7, 8}
+    run()
+    with monkeypatch.context() as stop:
+        stop.setattr(selection, "write_selection_outputs", Mock(side_effect=OSError("disk failure")))
+        with pytest.raises(OSError, match="disk failure"):
+            run("--resume")
+    assert len(client.calls) == 20
+    assert run("--resume")["formal"] == 3
+    assert len(client.calls) == 20
+    assert io_utils.read_jsonl(root / "selected/decisions.jsonl")[0]["status"] == "accepted"
+
+
+def test_template_is_checked_only_at_load(job, tmp_path, monkeypatch):
+    run, _, _ = job
+
+    class CheckedTemplate(str):
+        def count(self, *args):
+            pytest.fail("Repeated placeholder check")
+
+    template = tmp_path / "template.txt"
+    template.write_text("<sentence_json> <sentence_json>", encoding="utf-8")
+    with pytest.raises(ValueError, match="exactly one"):
+        run()
+    monkeypatch.setattr(runner, "load_prompt_template", lambda *_: CheckedTemplate("<sentence_json>"))
+    assert run()["records"] == 3
+
+
+@pytest.mark.parametrize("value", [3.0, True, 4, None])
+def test_vote_threshold_requires_exact_integer(value):
+    config = io_utils.load_json(ROOT / "config/self_annotator_qwen.json")
+    config["aggregation"]["min_valid_samples"] = value
+    with pytest.raises(ValueError, match="exactly 3"):
+        ask_qwen.validate_config(config)

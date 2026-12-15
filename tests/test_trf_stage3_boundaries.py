@@ -4,14 +4,14 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_trf_interaction import fixture, load_json, mutate_json
+from tests.test_trf_interaction import fixture, load_json, mutate_json, Client, args as mixed_args
 from tests.test_trf_sampling import sampling_fixture, args, resume_args, SamplingClient
 from tests.test_trf_reflection import reflection_args, ReflectionClient
 from tests.test_trf_consensus_voting import file_hashes
 from common.skill_prompts import TRF_STAGE3_BOUNDARY_GUIDANCE
 from common.qwen_client import QwenRequestError
 from trf_inference import core as inference
-from trf_interaction import core, runner, sampling_runner, reflection
+from trf_interaction import core, runner, reflection
 
 
 def test_normal_inference_guidance_and_literal_output_contract():
@@ -30,16 +30,15 @@ def test_normal_inference_guidance_and_literal_output_contract():
 
 
 @pytest.mark.parametrize("already_present", [False, True])
-def test_sampling_adds_guidance_once_freezes_and_never_changes_source(sampling_fixture, monkeypatch, already_present):
+def test_sampling_checks_and_copies_source_without_rewriting(sampling_fixture, monkeypatch, already_present):
     _, roots = sampling_fixture
     source = roots["trf"]
     path = source / "prompts/records.json"
     if not already_present:
-        def legacy(rows):
-            for row in rows:
-                row["prompts"]["stage3"] = row["prompts"]["stage3"].replace(TRF_STAGE3_BOUNDARY_GUIDANCE, "")
-                row["prompt_version"] = "skill-trf-three-stage-v3-shared-stage1"
-        mutate_json(path, legacy)
+        mutate_json(path, lambda rows: rows[0]["prompts"].update(stage3="Unverified text"))
+        with pytest.raises(ValueError, match="Frozen prompts changed"):
+            runner.run(args(roots, "--samples", "1"), preview=True)
+        return
     saved = load_json(path)[0]["prompts"]
     source_before = file_hashes(source)
     client = SamplingClient({3: QwenRequestError("failure", attempts=1, retriable=True)})
@@ -48,11 +47,10 @@ def test_sampling_adds_guidance_once_freezes_and_never_changes_source(sampling_f
     actual = load_json(snapshot)["records"][0]["prompts"]
     assert actual["stage1"] == saved["stage1"] and actual["stage2"] == saved["stage2"]
     assert actual["stage3"].count(TRF_STAGE3_BOUNDARY_GUIDANCE.strip()) == 1
-    assert actual["stage3"] == (saved["stage3"] if already_present else TRF_STAGE3_BOUNDARY_GUIDANCE + saved["stage3"])
+    assert actual["stage3"] == saved["stage3"]
     assert client.messages[-1][-1]["content"] == actual["stage3"]
     assert file_hashes(source) == source_before
     frozen = snapshot.read_bytes()
-    monkeypatch.setattr(sampling_runner, "ensure_trf_stage3_boundary_guidance", lambda *a: pytest.fail("No prompt rebuilding on resume"))
     path.unlink()
     retry = SamplingClient()
     runner.run(resume_args(), client_factory=lambda **_: retry)
@@ -76,36 +74,68 @@ def test_every_reflection_round_uses_guidance_and_keeps_original_history(fixture
     result = runner.run(options, client_factory=lambda **_: client)
     root = Path(result["run_root"])
     frozen = load_json(root / "input_snapshot.json")["records"][0]
+    prefix = frozen["reflection_prefix"]
     for prompts in frozen["reflection_prompts"]:
         assert prompts["stage3"].count(TRF_STAGE3_BOUNDARY_GUIDANCE.strip()) == 1
-        assert prompts["stage3"].count("Target sentence:") == 1
+        assert "Target sentence:" not in prompts["stage3"]
         assert prompts["stage3"].count("Return only") == 1
+        assert "Review the preceding conversation" not in prompts["stage3"]
         assert all(TRF_STAGE3_BOUNDARY_GUIDANCE.strip() not in prompts[s] for s in ("stage1", "stage2"))
     for messages in client.messages[offset:]:
-        assert messages[:6] == frozen["trf_history"]
+        assert len(messages) == 3
+        assert [item["role"] for item in messages] == ["system", "user", "user"]
+        assert messages[0]["content"] == prefix
+        assert "Target sentence:" in prefix
+        assert messages[-1]["content"] in (
+            frozen["reflection_prompts"][0]["stage1"],
+            frozen["reflection_prompts"][0]["stage2"],
+            frozen["reflection_prompts"][0]["stage3"],
+            frozen["reflection_prompts"][1]["stage1"],
+            frozen["reflection_prompts"][1]["stage2"],
+            frozen["reflection_prompts"][1]["stage3"],
+        )
     assert file_hashes(roots["trf"]) == source_before
-    monkeypatch.setattr(reflection, "build_reflection_prompts", lambda *a: pytest.fail("Frozen prompts only"))
     retry = ReflectionClient()
     runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]), client_factory=lambda **_: retry)
     assert retry.messages[0] == client.messages[-1]
     for position in (0, 3):
         assert retry.messages[position][-1]["content"] == frozen["reflection_prompts"][position // 3]["stage3"]
-    assert load_json(root / "manifest.json")["prompt_version"] == core.PROMPT_VERSION
+    manifest = load_json(root / "manifest.json")
+    assert len(manifest["template_sha256"]) == 64
 
 
-@pytest.mark.parametrize("version", [None, "skill-trf-interaction-v5-concise-reflection"])
-def test_standalone_reflection_rejects_old_prompt_version_without_writes(fixture, monkeypatch, version):
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("renderer", ["build_reflection_prefix", "build_reflection_prompts"])
+def test_reflection_rejects_template_changes_before_writes(fixture, monkeypatch, mixed, renderer):
     _, roots = fixture
-    result = runner.run(reflection_args(roots), client_factory=lambda **_: ReflectionClient())
+    options = mixed_args(roots, "--limit", "1") if mixed else reflection_args(roots)
+    result = runner.run(options, client_factory=lambda **_: Client() if mixed else ReflectionClient())
     root = Path(result["run_root"])
-    def change(manifest):
-        if version is None:
-            manifest.pop("prompt_version")
-        else:
-            manifest["prompt_version"] = version
-    mutate_json(root / "manifest.json", change)
     before = file_hashes(root)
-    monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("No calls"))
-    with pytest.raises(ValueError, match="reflection prompt version"):
+    original = getattr(reflection, renderer)
+    def changed(*args):
+        value = original(*args)
+        if isinstance(value, str):
+            return value + " updated"
+        return {**value, "stage3": value["stage3"] + " updated"}
+    monkeypatch.setattr(reflection, renderer, changed)
+    monkeypatch.setattr(runner, "require_credentials", lambda *a, **kw: pytest.fail("No calls"))
+    with pytest.raises(ValueError, match="new run-id"):
         runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]))
+    assert file_hashes(root) == before
+
+
+def test_evidence_resume_checks_only_active_templates(fixture, monkeypatch):
+    _, roots = fixture
+    options = mixed_args(roots, "--variant", "evidence", "--scope", "all", "--limit", "1")
+    result = runner.run(options, client_factory=lambda **_: Client())
+    root = Path(result["run_root"])
+    resume = runner.parse_args(["--run-id", "experiment", "--resume"])
+    monkeypatch.setattr(reflection, "build_reflection_prefix", lambda r: "unrelated")
+    runner.run(resume)
+    before = file_hashes(root)
+    original = core.build_stage4_prompt
+    monkeypatch.setattr(core, "build_stage4_prompt", lambda *a: original(*a) + " changed")
+    with pytest.raises(ValueError, match="new run-id"):
+        runner.run(resume)
     assert file_hashes(root) == before

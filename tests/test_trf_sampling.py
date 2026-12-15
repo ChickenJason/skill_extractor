@@ -5,11 +5,14 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+from threading import Barrier, Event, get_ident
 import pytest
 
 from tests.test_trf_interaction import (
     fixture, raw, load_json, read_jsonl, atomic_write_jsonl, mutate_json, mark_source_pending,
 )
+from common import checkpoint_log
+from common.sampling_lifecycle import GROUP
 from common.io_utils import atomic_write_json
 from common.qwen_client import QwenRequestError
 from trf_interaction import runner, sampling_runner
@@ -52,7 +55,125 @@ class SamplingClient:
 
 
 def output(result):
-    return Path(result.get("run_root", result.get("preview_root"))) / sampling_runner.GROUP
+    return Path(result.get("run_root", result.get("preview_root"))) / GROUP
+
+
+def test_four_workers_match_serial_and_offline_votes(sampling_fixture, monkeypatch):
+    _, roots = sampling_fixture
+    barrier = Barrier(4, timeout=5)
+    clients, events = [], []
+    caller = get_ident()
+    save = checkpoint_log.append_jsonl
+
+    def save_from_caller(path, row):
+        assert get_ident() == caller
+        save(path, row)
+
+    class Client(SamplingClient):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.owner = get_ident()
+            clients.append(self)
+
+        def chat(self, messages, **kwargs):
+            assert self.owner == get_ident()
+            if not self.messages:
+                barrier.wait()
+            return super().chat(messages, **kwargs)
+
+    monkeypatch.setattr(checkpoint_log, "append_jsonl", save_from_caller)
+    result = runner.run(args(roots, "--limit", "2", "--workers", "4"),
+                        client_factory=Client, progress=events.append)
+    assert not result["has_errors"]
+    assert len(clients) == 4 and sum(len(c.messages) for c in clients) == 30
+    for client in clients:
+        for i in range(0, len(client.messages), 3):
+            first, second, third = client.messages[i:i+3]
+            assert [len(first), len(second), len(third)] == [1, 3, 5]
+            assert first == second[:1] and second == third[:3]
+    assert events[0].startswith("TRF sampling:") and "TRF sampling finished" in events[-1]
+    assert any("10/10" in message and "ETA=" in message for message in events)
+    group = output(result)
+    manifest = load_json(group.parent / "manifest.json")
+    assert "workers" not in manifest["settings"]
+    stats = manifest["performance"]
+    assert stats["workers"] == 4 and stats["completed_tasks"] == 10
+    assert stats["stage_latency_ms"] == {"stage1": 5, "stage2": 5, "stage3": 5}
+    assert stats["total_tokens"] == 150
+    serial = runner.run(args(roots, "--limit", "2", "--run-id", "serial"),
+                        client_factory=lambda **_: SamplingClient())
+    revote = runner.run(runner.parse_args([
+        "--run-id", "revote", "--reaggregate-from", result["run_root"],
+    ]))
+    for file in ("predictions.jsonl", "statuses.jsonl", "checkpoints.jsonl"):
+        assert (group / file).read_bytes() == (output(serial) / file).read_bytes()
+        assert (group / file).read_bytes() == (output(revote) / file).read_bytes()
+
+
+def test_parallel_interruption_and_resume_preserve_slots(sampling_fixture, monkeypatch):
+    project, roots = sampling_fixture
+    first_pair = Barrier(2, timeout=5)
+    third_saved = Event()
+    save = checkpoint_log.append_jsonl
+
+    class Client(SamplingClient):
+        def chat(self, messages, **kwargs):
+            # Hold one of the first two samples until the third has failed.
+            if not self.messages:
+                if first_pair.wait() == 0:
+                    assert third_saved.wait(5)
+                    raise KeyboardInterrupt()
+            elif len(messages) == 1:
+                raise QwenRequestError("fake-secret", attempts=3, retriable=True)
+            return super().chat(messages, **kwargs)
+
+    def save_and_release(path, row):
+        save(path, row)
+        if row["sample_id"] == 3 and row["status"] == "request_error":
+            third_saved.set()
+
+    monkeypatch.setattr(checkpoint_log, "append_jsonl", save_and_release)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run(args(roots, "--samples", "3", "--workers", "2"),
+                   client_factory=lambda **_: Client())
+    root = project / "output/trf_interaction/sampling"
+    group = root / GROUP
+    before = read_jsonl(group / "checkpoints.jsonl")
+    assert sorted(row["status"] for row in before[:2]) == ["complete", "pending"]
+    assert before[2]["status"] == "request_error" and before[2]["sample_id"] == 3
+    assert "fake-secret" not in str(before[2])
+    assert read_jsonl(group / "predictions.jsonl")[0]["prediction"] is None
+    assert load_json(root / "manifest.json")["performance"]["retry_count"] == 2
+    mutate_json(root / "manifest.json", lambda m: m.pop("performance"))
+    retry = SamplingClient()
+    result = runner.run(resume_args("--workers", "1"), client_factory=lambda **_: retry)
+    assert not result["has_errors"] and [len(m) for m in retry.messages] == [1, 3, 5] * 2
+    after = read_jsonl(group / "checkpoints.jsonl")
+    assert [row["sample_id"] for row in after] == [1, 2, 3]
+    assert all(row["status"] == "complete" for row in after)
+    assert read_jsonl(group / "predictions.jsonl")[0]["prediction"] == POSITIVE
+    stats = load_json(root / "manifest.json")["performance"]
+    assert stats["workers"] == 1 and stats["completed_tasks"] == 2
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_: pytest.fail("online"))
+    runner.run(resume_args("--workers", "4"))
+    assert load_json(root / "manifest.json")["performance"] == stats
+
+
+def test_workers_rejected_for_mixed_evidence_and_offline_voting(sampling_fixture, monkeypatch):
+    project, roots = sampling_fixture
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_: pytest.fail("online"))
+    result = runner.run(args(roots, "--workers", "4"), preview=True)
+    assert result["status"] == "preview"
+    for mode in ("all", "evidence", "evidence_answer"):
+        with pytest.raises(SystemExit):
+            runner.parse_args(["--run-id", "bad", "--variant", mode, "--workers", "1",
+                               "--trf-run", "trf", "--helpfulness-run", "help"])
+    with pytest.raises(SystemExit):
+        runner.parse_args(["--run-id", "bad", "--workers", "1", "--reaggregate-from", "old"])
+    atomic_write_json(project / "output/trf_interaction/sampling/manifest.json",
+                      {"mode": "trf_interaction", "settings": {"variant": "evidence"}})
+    with pytest.raises(ValueError, match="workers"):
+        runner.run(resume_args("--workers", "4"))
 
 
 @pytest.mark.parametrize("count", [1, 2, 7])
@@ -62,7 +183,7 @@ def test_independent_histories_and_minimal_files(sampling_fixture, monkeypatch, 
     result = runner.run(args(roots, "--samples", str(count)), client_factory=lambda **_: client)
     group = output(result)
     assert not result["has_errors"]
-    assert {p.name for p in group.parent.iterdir()} == {"manifest.json", "input_snapshot.json", sampling_runner.GROUP}
+    assert {p.name for p in group.parent.iterdir()} == {"manifest.json", "input_snapshot.json", GROUP}
     assert {p.name for p in group.iterdir()} == {"checkpoints.jsonl", "predictions.jsonl", "statuses.jsonl"}
     assert [len(m) for m in client.messages] == [1, 3, 5] * count
     for i in range(count):
@@ -110,18 +231,17 @@ def test_failed_sample_restarts_from_stage1_without_extra_votes(sampling_fixture
 @pytest.mark.parametrize("after_commit", [False,True])
 def test_interrupted_checkpoint_recovery(sampling_fixture, monkeypatch, persisted, after_commit):
     _, roots = sampling_fixture
-    save = sampling_runner._save_checkpoints
-    def interrupt(root, states):
-        finished = sum(s["status"] == "complete" for rows in states.values() for s in rows)
-        if finished == persisted:
+    save = checkpoint_log.append_jsonl
+    def interrupt(path, row):
+        if row["sample_id"] == persisted:
             if after_commit:
-                save(root, states)
+                save(path, row)
             raise KeyboardInterrupt()
-        save(root, states)
-    monkeypatch.setattr(sampling_runner, "_save_checkpoints", interrupt)
+        save(path, row)
+    monkeypatch.setattr(checkpoint_log, "append_jsonl", interrupt)
     with pytest.raises(KeyboardInterrupt):
         runner.run(args(roots, "--samples", "3"), client_factory=lambda **_: SamplingClient())
-    monkeypatch.setattr(sampling_runner, "_save_checkpoints", save)
+    monkeypatch.setattr(checkpoint_log, "append_jsonl", save)
     retry = SamplingClient()
     result = runner.run(resume_args(), client_factory=lambda **_: retry)
     assert len(retry.messages) == 3 * (3 - persisted + (not after_commit))
@@ -229,6 +349,7 @@ def test_cli_preserves_failure_exit_status(monkeypatch, has_errors):
 
 
 @pytest.mark.parametrize("extra", [("--samples", "0"), ("--samples", "-1"), ("--samples", "1.5"),
+                                   ("--workers", "0"), ("--workers", "-1"), ("--workers", "1.5"),
                                    ("--scope", "both"), ("--reflection-rounds", "1"),
                                    ("--variant", "self_reflection", "--samples", "2"),
                                    ("--variant", "self_reflection", "--iou-threshold", "0.5")])
@@ -258,13 +379,14 @@ def test_powershell_forwards_sample_count_and_zero_temperature(sampling_fixture,
     script = Path(__file__).resolve().parents[1] / "scripts/trf_interaction/run.ps1"
     result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(script),
                              "-RunId", "capture", "-Variant", "multi_sample", "-TrfRun", str(roots["trf"]),
-                             "-Samples", "4", "-Temperature", "0", "-IouThreshold", "0.6", "-PythonExecutable", str(capture)],
+                             "-Samples", "4", "-Temperature", "0", "-IouThreshold", "0.6",
+                             "-Workers", "4", "-PythonExecutable", str(capture)],
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     cli = json.loads(output.read_text(encoding="utf-8-sig"))
     parsed = runner.parse_args(cli[1:])
     assert parsed.variant == "multi_sample" and parsed.samples == 4 and parsed.temperature == 0
-    assert parsed.iou_threshold == 0.6
+    assert parsed.iou_threshold == 0.6 and parsed.workers == 4
 
 
 @pytest.mark.parametrize("threshold", ["0", "-0.1", "1.1", "nan", "inf"])

@@ -1,4 +1,4 @@
-"""Offline acceptance tests for synchronous, cumulative two-branch interaction."""
+"""Offline acceptance tests for bounded, synchronous two-branch interaction."""
 
 from copy import deepcopy
 import json
@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -13,10 +14,12 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from tests.run_fixtures import header
+from common.run_contract import RUN_SCHEMA
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from common.skill_spans import parse_response_with_reconstruction
-from bidirectional_interaction import runner
-from bidirectional_interaction.prompts import BRANCHES, MAINLINE, prediction_payload
+from bidirectional_interaction import checkpoints, prompts, runner, sources, state
+from bidirectional_interaction.prompts import BRANCHES, prediction_payload
 
 
 SENTENCE = "Use SQL and Python ."
@@ -41,7 +44,6 @@ def make_sources(root, count=1):
             "generation": {"temperature": branch_index * .5, "max_tokens": 1024 + branch_index,
                            "timeout_seconds": 120., "max_retries": 2},
         }
-        atomic_write_json(directory / "manifest.json", {"run_id": branch, "compatibility": settings})
         rows = {key: [] for key in ("predictions", "statuses", "process", "prompts")}
         snapshots = []
         for idx in range(1, count + 1):
@@ -58,6 +60,8 @@ def make_sources(root, count=1):
         for name, records in rows.items():
             atomic_write_jsonl(directory / f"{name}.jsonl", records)
         atomic_write_json(directory / "prompts/records.json", snapshots)
+        atomic_write_json(directory / "manifest.json", {**header(branch=branch, records=snapshots),
+                                                        "run_id": branch, "compatibility": settings})
         roots[branch] = directory
     return roots
 
@@ -73,6 +77,8 @@ class Client:
         action = self.actions.get(len(self.messages), ANSWERS[BRANCHES.index(self.branch)])
         if isinstance(action, BaseException):
             raise action
+        if isinstance(action, dict):
+            return action
         return {"content": action}
 
 
@@ -106,39 +112,159 @@ def change_rows(path, edit):
     atomic_write_jsonl(path, rows)
 
 
-def test_synchronous_answers_private_cumulative_histories_and_mainline(setup, monkeypatch):
+def test_limit_before_content_and_single_pass_per_prediction(setup):
+    roots, clients, factory, _ = setup
+    make_sources(roots["trf"].parent, count=5)
+    # Unselected bad rows must still have valid, aligned IDs. Input order cannot choose the subset.
+    def damage(rows):
+        rows[2]["sentence"] = "Different"
+        rows[3]["prediction"] = None
+        rows.reverse()
+    change_rows(roots["helpfulness"] / "predictions.jsonl", damage)
+    change_rows(roots["trf"] / "process.jsonl", lambda rows: rows[4].pop("responses"))
+    change_rows(roots["helpfulness"] / "prompts.jsonl", lambda rows: rows[4].pop("prompts"))
+    with (
+        patch("common.run_contract.load_json", wraps=load_json) as reads,
+        patch.object(sources, "validate_settings", wraps=sources.validate_settings) as settings,
+        patch.object(sources, "canonical_prediction", wraps=prompts.canonical_prediction) as normalize,
+        patch.object(sources, "build_task", wraps=prompts.build_task) as task,
+        patch.object(prompts, "canonical_prediction", side_effect=AssertionError("revalidated span")),
+        patch.object(prompts, "prediction_payload", wraps=prediction_payload) as render,
+        patch.object(runner, "parse_response_with_reconstruction",
+                     wraps=parse_response_with_reconstruction) as parse,
+    ):
+        result = runner.run(args(roots, "--limit", "2", "--interaction-rounds", "3"),
+                            client_factory=factory)
+    assert [r["idx"] for r in read_jsonl(root_of(result) / "statuses.jsonl")] == [1, 2]
+    assert sum(call.args[0].name == "manifest.json" for call in reads.call_args_list) == 2
+    assert settings.call_count == 2
+    assert normalize.call_count == task.call_count == 4
+    assert render.call_count == parse.call_count == 12
+    assert all(len(client.messages) == 6 for client in clients.values())
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "missing", "different_ids", "mixed_providers"])
+def test_limit_does_not_bypass_source_alignment_or_provider_check(setup, fault):
+    roots, clients, factory, _ = setup
+    make_sources(roots["trf"].parent, count=2)
+    branch = roots["helpfulness"]
+    if fault == "mixed_providers":
+        path = branch / "manifest.json"
+        atomic_write_json(path, {**load_json(path), "provider": {"resolved": "openai"}})
+    elif fault == "different_ids":
+        for path in branch.glob("*.jsonl"):
+            change_rows(path, lambda rows: rows[-1].update(idx=3))
+    elif fault == "missing":
+        change_rows(branch / "statuses.jsonl", lambda rows: rows.pop())
+    else:
+        change_rows(branch / "statuses.jsonl", lambda rows: rows.append(rows[-1]))
+    with pytest.raises(ValueError):
+        runner.run(args(roots, "--limit", "1"), client_factory=factory)
+    assert not any(client.messages for client in clients.values())
+
+
+def test_only_boundary_snapshots_and_one_increment_per_commit(setup, monkeypatch):
+    roots, clients, factory, _ = setup
+    make_sources(roots["trf"].parent, count=3)
+    # Finish one query, pause one at round 1, then finish the third.
+    clients["trf"].actions[4] = RuntimeError("offline")
+    snapshots, updates, refreshes = [], [], []
+    def observe(path, rows):
+        rows = list(rows)
+        atomic_write_jsonl(path, rows)
+        if path.name == "checkpoints.jsonl":
+            snapshots.append(sum(len(step[b]["usage_attempts"]) for row in rows
+                                 for step in row["rounds"] for b in BRANCHES))
+        if path.name == "usage.jsonl":
+            refreshes.append(len(rows))
+
+    append = checkpoints.append_jsonl
+    def observe_update(path, record):
+        append(path, record)
+        updates.append(record)
+
+    monkeypatch.setattr(runner, "atomic_write_jsonl", observe)
+    monkeypatch.setattr(checkpoints, "atomic_write_jsonl", observe)
+    monkeypatch.setattr(checkpoints, "append_jsonl", observe_update)
+    with (patch.object(runner, "usage_summary", wraps=runner.usage_summary) as rebuild,
+          patch.object(runner, "usage_rows", wraps=runner.usage_rows) as scans,
+          patch.object(runner, "add_usage", wraps=runner.add_usage) as update):
+        result = runner.run(args(roots, "--interaction-rounds", "3"), client_factory=factory)
+    assert result["statuses"] == {"complete": 2, "request_error": 1}
+    assert snapshots == refreshes == [0, 14] and scans.call_count == 2
+    assert len(updates) == 18
+    assert sum("workspaces" in item for item in updates) == 4
+    assert sum("result" in item for item in updates) == 14
+    assert all("rounds" not in item and "usage_attempts" not in item for item in updates)
+    assert not (root_of(result) / checkpoints.UPDATES).exists()
+    assert rebuild.call_count == 1 and update.call_count == 14
+    assert load_json(root_of(result) / "manifest.json")["usage_summary"]["overall"]["calls"] == 14
+
+
+@pytest.mark.parametrize("rounds", [1, 2, 3, 5, 10])
+def test_private_prefix_and_latest_frozen_pair_only(setup, monkeypatch, rounds):
     roots, clients, factory, factories = setup
-    clients["trf"].actions = {1: ANSWERS[2], 2: ANSWERS[3], 3: ANSWERS[0]}
+    # Raw response formatting must never be copied into a later request.
+    clients["trf"].actions = {1: "\t\t" + ANSWERS[2], 2: ANSWERS[3], 3: ANSWERS[0]}
     clients["helpfulness"].actions = {1: ANSWERS[3], 2: ANSWERS[1], 3: ANSWERS[2]}
-    result = runner.run(args(roots, "--interaction-rounds", "3"), client_factory=factory)
-    assert result["planned_logical_calls"] == 6 and not result["has_errors"]
+    result = runner.run(args(roots, "--interaction-rounds", str(rounds)), client_factory=factory)
+    assert result["planned_logical_calls"] == 2 * rounds and not result["has_errors"]
     root = root_of(result)
+    manifest = load_json(root / "manifest.json")
+    assert manifest["schema_version"] == RUN_SCHEMA
+    assert len(manifest["template_sha256"]) == 64
     snapshot = load_json(root / "input_snapshot.json")["records"][0]
     steps = read_jsonl(root / "checkpoints.jsonl")[0]["rounds"]
     previous = {branch: snapshot["branches"][branch]["prediction"] for branch in BRANCHES}
-    for i in range(3):
+    names = {"trf": "TRF", "helpfulness": "Helpfulness"}
+    for i in range(rounds):
+        assert (steps[i]["round"], steps[i]["source_round"]) == (i + 1, i)
         for branch, peer in (("trf", "helpfulness"), ("helpfulness", "trf")):
             messages = clients[branch].messages[i]
-            assert len(messages) == 7 + 2 * i
-            assert messages[:6] == snapshot["branches"][branch]["history"]
+            source = snapshot["branches"][branch]
+            assert [m["role"] for m in messages] == ["user", "assistant"] * 3 + ["user", "user"]
+            assert messages[:6] == source["prefix"] == clients[branch].messages[0][:6]
+            assert [m["content"] for m in messages[:6]] == [
+                f"PRIVATE {branch} idx=1 actual-stage1", f"PRIVATE {branch} response1",
+                f"PRIVATE {branch} idx=1 actual-stage2", f"PRIVATE {branch} response2",
+                f"PRIVATE {branch} idx=1 actual-stage3", ANSWERS[BRANCHES.index(branch)],
+            ]
             assert f"PRIVATE {peer}" not in json.dumps(messages)
             assert "UNUSED TEMPLATE" not in json.dumps(messages)
-            assert MAINLINE in messages[-1]["content"]
+            workspace = messages[6]["content"]
+            assert workspace == steps[i][branch]["workspace"]
+            assert f"Current interaction round: {i + 1} of {rounds}\n" in workspace
+            assert f"Prediction source round: {i}\n" in workspace
+            if i:
+                assert f"produced during interaction round {i}." in workspace
+                assert "original Stage 3" not in workspace
+            else:
+                assert "Round 0 refers to the original Stage 3 predictions" in workspace
             own = json.dumps(prediction_payload(SENTENCE, previous[branch]))
             other = json.dumps(prediction_payload(SENTENCE, previous[peer]))
-            assert f"Your previous prediction:\n{own}" in messages[-1]["content"]
-            assert f"Other branch ({peer}) previous prediction:\n{other}" in messages[-1]["content"]
-            if i:
-                assert messages[:-2] == clients[branch].messages[i - 1]
-                assert messages[-2]["content"] == steps[i - 1][branch]["content"]
+            assert workspace.count("annotated_sentence") == 2
+            assert workspace.endswith(
+                f"Your previous prediction ({names[branch]}):\n{own}\n\n"
+                f"Other branch's previous prediction ({names[peer]}):\n{other}"
+            )
+            assert "\t\t" not in workspace
+            task = messages[7]["content"]
+            assert task == source["task"] == clients[branch].messages[0][7]["content"]
+            assert f"You are the {names[branch]} branch." in task
+            assert task.endswith(f"Target sentence: {json.dumps(SENTENCE)}")
+            assert all(text in task for text in (
+                "missed by both branches", "only by the other branch", "only by your branch",
+                "different span boundaries", "Where both predictions agree", "differs from both",
+                "Do not change your answer merely to agree", "exactly one field: annotated_sentence",
+            ))
         previous = {branch: steps[i][branch]["prediction"] for branch in BRANCHES}
     for i, branch in enumerate(BRANCHES):
         assert all(parameters == {"temperature": i * .5, "max_tokens": 1024 + i}
                    for parameters in clients[branch].parameters)
         assert read_jsonl(root / branch / "predictions.jsonl")[0]["prediction"] == previous[branch]
     assert len(factories) == 2
-    assert len(read_jsonl(root / "rounds.jsonl")) == 3
-    assert "actual-stage3" in clients["helpfulness"].messages[0][4]["content"]
+    assert len(read_jsonl(root / "rounds.jsonl")) == rounds
+    assert all(len(client.messages) == rounds for client in clients.values())
     monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Completed resume calls credentials"))
     assert runner.run(args(None, "--resume"))["status"] == "completed"
 
@@ -172,33 +298,100 @@ def test_single_branch_failure_resumes_frozen_input_only(setup, branch, round_nu
     assert "rewritten" not in json.dumps([client.messages for client in clients.values()])
 
 
+def test_completed_resume_trusts_history_and_rebuilds_totals_once(setup, monkeypatch):
+    roots, _, factory, _ = setup
+    result = runner.run(args(roots, "--interaction-rounds", "3"), client_factory=factory)
+    root = root_of(result)
+    before = load_json(root / "manifest.json")["usage_summary"]
+    def edit(rows):
+        first = rows[0]["rounds"][0]["trf"]
+        first.update(content="historical text", workspace="archived workspace")
+        first["usage_attempts"][0]["status"] = "format_error"
+        rows[0]["rounds"][-1]["helpfulness"]["content"] = "archived final text"
+    change_rows(root / "checkpoints.jsonl", edit)
+    def unexpected(*args, **kwargs):
+        pytest.fail("completed resume attempted to replay or validate history")
+    monkeypatch.setattr(runner, "require_credentials", unexpected)
+    monkeypatch.setattr(runner, "parse_response_with_reconstruction", unexpected)
+    monkeypatch.setattr(state, "build_workspaces", unexpected)
+    monkeypatch.setattr(prompts, "canonical_prediction", unexpected)
+    with patch.object(runner, "usage_summary", wraps=runner.usage_summary) as rebuild:
+        assert runner.run(args(None, "--resume"))["status"] == "completed"
+        assert rebuild.call_count == 1
+    assert load_json(root / "manifest.json")["usage_summary"] == before
+    assert read_jsonl(root / "usage.jsonl")[0]["status"] == "format_error"
+    assert read_jsonl(root / "helpfulness/predictions.jsonl")[0]["prediction"] == prediction(ANSWERS[1])
+
+
+def test_progress_only_reads_current_round(setup):
+    roots, _, factory, _ = setup
+    root = root_of(runner.run(args(roots, "--interaction-rounds", "3"), client_factory=factory))
+    record = load_json(root / "input_snapshot.json")["records"][0]
+    checkpoint = read_jsonl(root / "checkpoints.jsonl")[0]
+
+    class LatestOnly(list):
+        def __iter__(self):
+            pytest.fail("progress scanned previous rounds")
+
+        def __getitem__(self, index):
+            assert index == -1
+            return super().__getitem__(index)
+
+    checkpoint["rounds"] = LatestOnly(checkpoint["rounds"])
+    restored = state.QueryState(record, 3, checkpoint)
+    assert restored.completed_rounds == 3 and restored.status_record()["status"] == "complete"
+    assert restored.prediction("trf") == prediction(ANSWERS[0])
+
+
+@pytest.mark.parametrize("damage", ["workspace", "prediction", "attempts", "tokens"])
+def test_resume_requires_usable_current_inputs_and_readable_usage(setup, damage):
+    roots, clients, factory, _ = setup
+    clients["helpfulness"].actions[2] = RuntimeError("pause")
+    root = root_of(runner.run(args(roots, "--interaction-rounds", "3"), client_factory=factory))
+    rows = read_jsonl(root / "checkpoints.jsonl")
+    current = rows[0]["rounds"][-1]
+    if damage == "workspace":
+        del current["helpfulness"]["workspace"]
+    elif damage == "prediction":
+        current["trf"]["prediction"] = None
+    elif damage == "attempts":
+        current["helpfulness"]["usage_attempts"] = {}
+    else:
+        del current["helpfulness"]["usage_attempts"][0]["usage"]["prompt_tokens"]
+    atomic_write_jsonl(root / "checkpoints.jsonl", rows)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="idx=1 round=2"):
+        runner.run(args(None, "--resume"), client_factory=factory)
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert all(len(c.messages) == 2 for c in clients.values())
+
+
 @pytest.mark.parametrize("persisted", [1, 2, 3, 5, 6])
 @pytest.mark.parametrize("after_commit", [False, True])
 def test_interruption_on_each_side_preserves_only_durable_responses(setup, monkeypatch, persisted, after_commit):
     roots, clients, factory, _ = setup
-    write = runner.atomic_write_jsonl
-    interrupted = False
-    def crash(path, rows):
-        nonlocal interrupted
-        successful = (sum(step[b]["status"] == "complete" for row in rows
-                          for step in row["rounds"] for b in BRANCHES)
-                      if path.name == "checkpoints.jsonl" else -1)
-        if successful == persisted and not interrupted:
-            interrupted = True
+    append = checkpoints.append_jsonl
+    successful = 0
+    def crash(path, record):
+        nonlocal successful
+        successful += int("result" in record)
+        if successful == persisted:
             if after_commit:
-                write(path, rows)
+                append(path, record)
             raise KeyboardInterrupt()
-        write(path, rows)
-    monkeypatch.setattr(runner, "atomic_write_jsonl", crash)
+        append(path, record)
+    monkeypatch.setattr(checkpoints, "append_jsonl", crash)
     with pytest.raises(KeyboardInterrupt):
         runner.run(args(roots, "--interaction-rounds", "3"), client_factory=factory)
-    monkeypatch.setattr(runner, "atomic_write_jsonl", write)
+    monkeypatch.setattr(checkpoints, "append_jsonl", append)
     for branch in BRANCHES:
         clients[branch] = Client(branch)
     result = runner.run(args(None, "--resume"), client_factory=factory)
     assert not result["has_errors"]
     assert sum(len(client.messages) for client in clients.values()) == 6 - persisted + (not after_commit)
     assert len(read_jsonl(root_of(result) / "rounds.jsonl")) == 3
+    assert len(read_jsonl(root_of(result) / "usage.jsonl")) == 6
+    assert load_json(root_of(result) / "manifest.json")["usage_summary"]["overall"]["calls"] == 6
 
 
 def test_invalid_source_is_skipped_and_other_queries_continue(setup):
@@ -212,6 +405,7 @@ def test_invalid_source_is_skipped_and_other_queries_continue(setup):
     assert [row["status"] for row in statuses] == ["request_error", "skipped_source_invalid", "complete"]
     assert [row["completed_rounds"] for row in statuses] == [0, 0, 2]
     assert len(clients["trf"].messages) == len(clients["helpfulness"].messages) == 3
+    assert [row["idx"] for row in read_jsonl(root_of(result) / "usage.jsonl")] == [1, 1, 3, 3, 3, 3]
 
 
 def test_agreement_does_not_stop_early(setup):
@@ -222,6 +416,86 @@ def test_agreement_does_not_stop_early(setup):
     assert all(row["agrees"] for row in read_jsonl(root_of(result) / "rounds.jsonl"))
 
 
+def test_failed_attempts_and_cache_totals_survive_resume_and_reprojection(setup, monkeypatch):
+    roots, clients, factory, _ = setup
+    usage = {"prompt_tokens": 60, "completion_tokens": 5, "total_tokens": 65, "cached_tokens": 30}
+    small = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+    zero = dict.fromkeys(usage, 0)
+    clients["trf"].actions = {
+        1: {"content": "invalid JSON", "usage": usage},
+        2: {"content": ANSWERS[2], "usage": small},
+        3: {"content": ANSWERS[3], "usage": usage},
+    }
+    clients["helpfulness"].actions = {
+        1: RuntimeError("offline"),
+        2: {"content": ANSWERS[3], "usage": usage},
+    }
+    first = runner.run(args(roots, "--interaction-rounds", "2"), client_factory=factory)
+    root = root_of(first)
+    assert first["has_errors"] and not read_jsonl(root / "rounds.jsonl")
+    assert read_jsonl(root / "usage.jsonl") == [
+        {"idx": 1, "round": 1, "branch": "trf", "attempt": 1, "status": "format_error", "usage": usage},
+        {"idx": 1, "round": 1, "branch": "helpfulness", "attempt": 1, "status": "request_error", "usage": zero},
+    ]
+    assert load_json(root / "manifest.json")["usage_summary"]["overall"]["total_tokens"] == 65
+    assert not runner.run(args(None, "--resume"), client_factory=factory)["has_errors"]
+    for client in clients.values():
+        assert client.messages[0] == client.messages[1]
+        assert "invalid JSON" not in json.dumps(client.messages[2])
+    rows = read_jsonl(root / "usage.jsonl")
+    assert [(r["round"], r["branch"], r["attempt"]) for r in rows] == [
+        (1, "trf", 1), (1, "trf", 2), (1, "helpfulness", 1), (1, "helpfulness", 2),
+        (2, "trf", 1), (2, "helpfulness", 1),
+    ]
+    assert rows[1]["usage"] == {**small, "cached_tokens": 0}
+    assert rows[-1]["usage"] == zero
+    manifest = load_json(root / "manifest.json")
+    summary = manifest.pop("usage_summary")
+    assert summary["overall"] == {
+        "calls": 6, "prompt_tokens": 190, "completion_tokens": 17, "total_tokens": 207,
+        "cached_tokens": 90, "uncached_tokens": 100, "cache_hit_rate": 90 / 190,
+    }
+    assert summary["by_branch"]["trf"]["total_tokens"] == 142
+    assert summary["by_branch"]["helpfulness"]["cached_tokens"] == 30
+    assert summary["by_round"]["1"]["trf"]["calls"] == 2
+    assert summary["by_round"]["1"]["trf"]["cache_hit_rate"] == 30 / 70
+    assert summary["by_round"]["2"]["helpfulness"]["cache_hit_rate"] is None
+
+    # Simulate missing projections after a successful checkpoint commit.
+    (root / "usage.jsonl").unlink()
+    atomic_write_json(root / "manifest.json", manifest)
+    monkeypatch.setattr(runner, "require_credentials", lambda *_: pytest.fail("replaying a completed run"))
+    for _ in range(2):
+        runner.run(args(None, "--resume"), client_factory=factory)
+        assert read_jsonl(root / "usage.jsonl") == rows
+        assert load_json(root / "manifest.json")["usage_summary"] == summary
+
+
+def test_workspace_reconstructs_original_characters_and_excludes_raw_annotations(setup):
+    roots, clients, factory, _ = setup
+    original = SENTENCE + "\x97"
+    for i, source in enumerate(roots.values()):
+        change_rows(source / "predictions.jsonl", lambda rows: rows[0].update(sentence=original))
+        baseline = json.loads(ANSWERS[i])["annotated_sentence"] + "\x97"
+        change_rows(source / "process.jsonl", lambda rows: rows[0]["responses"]["stage3"].update(
+            content=json.dumps({"annotated_sentence": baseline})))
+    path = roots["trf"] / "prompts/records.json"
+    snapshots = load_json(path)
+    snapshots[0]["sentence"] = original
+    atomic_write_json(path, snapshots)
+    # The shared parser can recover a changed dash outside a uniquely matched tagged span.
+    tagged = json.loads(ANSWERS[2])["annotated_sentence"]
+    for client in clients.values():
+        client.actions = {1: json.dumps({"annotated_sentence": tagged + "—"}),
+                          2: json.dumps({"annotated_sentence": original})}
+    result = runner.run(args(roots, "--interaction-rounds", "2"), client_factory=factory)
+    assert not result["has_errors"]
+    for client in clients.values():
+        workspace = client.messages[1][6]["content"]
+        assert workspace.count(json.dumps({"annotated_sentence": tagged + "\x97"}, ensure_ascii=False)) == 2
+        assert "—" not in workspace
+
+
 def test_preview_default_round_count_and_prepared_run_without_credentials(setup, monkeypatch):
     roots, _, factory, _ = setup
     monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Preview credentials"))
@@ -230,7 +504,10 @@ def test_preview_default_round_count_and_prepared_run_without_credentials(setup,
     assert not preview["has_errors"]
     assert ".previews" in root_of(preview).parts
     steps = read_jsonl(root_of(preview) / "checkpoints.jsonl")[0]["rounds"]
-    assert all(MAINLINE in steps[0][branch]["prompt"] for branch in BRANCHES)
+    assert all("Prediction source round: 0" in steps[0][branch]["workspace"] for branch in BRANCHES)
+    assert (root_of(preview) / "usage.jsonl").read_bytes() == b""
+    usage = load_json(root_of(preview) / "manifest.json")["usage_summary"]["overall"]
+    assert usage["calls"] == 0 and usage["cache_hit_rate"] is None
     def missing(*_args, **_kwargs):
         raise ValueError("Missing credentials")
     monkeypatch.setattr(runner, "require_credentials", missing)
@@ -296,33 +573,59 @@ def test_resume_conflicts_do_not_modify_outputs(setup, extra):
     assert before == {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-@pytest.mark.parametrize("damage", ["prompt", "prediction", "status", "idx", "version"])
+@pytest.mark.parametrize("damage", [
+    "source_round", "round", "prediction", "status", "idx", "version", "schema",
+    "missing_prefix", "changed_prefix", "missing_task", "missing_rounds", "provider",
+])
 def test_damaged_checkpoints_rejected_before_calls(setup, damage):
     roots, clients, factory, _ = setup
     result = runner.run(args(roots), client_factory=factory)
     root = root_of(result)
-    if damage == "version":
+    if damage in ("version", "schema"):
         manifest = load_json(root / "manifest.json")
-        manifest["prompt_version"] = "skill-bidirectional-v1-cumulative-three-stage-anchor"
+        if damage == "version":
+            manifest["template_sha256"] = "0" * 64
+        else:
+            manifest["schema_version"] = 1
         atomic_write_json(root / "manifest.json", manifest)
+    elif damage == "provider":
+        path = roots["trf"] / "manifest.json"
+        atomic_write_json(path, {**load_json(path), "provider": {"resolved": "openai"}})
+    elif damage in ("missing_prefix", "changed_prefix", "missing_task"):
+        snapshot = load_json(root / "input_snapshot.json")
+        source = snapshot["records"][0]["branches"]["trf"]
+        if damage == "changed_prefix":
+            source["prefix"][0]["content"] += "CHANGED"
+        else:
+            del source[damage.removeprefix("missing_")]
+        atomic_write_json(root / "input_snapshot.json", snapshot)
     else:
         rows = read_jsonl(root / "checkpoints.jsonl")
         slot = rows[0]["rounds"][0]["trf"]
-        if damage == "prompt":
-            slot["prompt"] += "CHANGED"
+        if damage == "round":
+            rows[0]["rounds"][0]["round"] = 2
+        elif damage == "source_round":
+            rows[0]["rounds"][0]["source_round"] = 1
+        elif damage == "missing_rounds":
+            rows[0]["rounds"].clear()
         elif damage == "prediction":
-            slot["prediction"] = prediction(ANSWERS[3])
+            del slot["prediction"]
         elif damage == "status":
             slot["status"] = "pending"
         else:
             rows.append(deepcopy(rows[0]))
         atomic_write_jsonl(root / "checkpoints.jsonl", rows)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     with pytest.raises(ValueError):
         runner.run(args(None, "--resume"), client_factory=factory)
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     assert all(len(client.messages) == 1 for client in clients.values())
 
 
-@pytest.mark.parametrize("extra", [("--interaction-rounds", "0"), ("--interaction-rounds", "-1"), ("--limit", "0")])
+@pytest.mark.parametrize("extra", [
+    ("--interaction-rounds", "0"), ("--interaction-rounds", "-1"), ("--limit", "0"),
+    ("--workers", "0"), ("--workers", "-1"), ("--workers", "1.5"),
+])
 def test_invalid_parameters(setup, extra):
     with pytest.raises(SystemExit):
         args(setup[0], *extra)
@@ -359,3 +662,27 @@ def test_powershell_script_forwards_options(setup, tmp_path):
     assert actual == ["--run-id", "script-test", "--trf-run", "trf source", "--helpfulness-run", "peer source",
                       "--interaction-rounds", "3", "--limit", "1", "--no-progress"]
     assert invoke("-Resume") == ["--run-id", "script-test", "--resume"]
+    assert invoke("-Resume", "-Workers", "4") == [
+        "--run-id", "script-test", "--workers", "4", "--resume"]
+    for invalid in ("0", "-1", "1.5"):
+        with pytest.raises(subprocess.CalledProcessError):
+            invoke("-Resume", "-Workers", invalid)
+
+
+@pytest.mark.parametrize("renderer", ["build_workspace", "build_task", "render_messages"])
+def test_resume_checks_review_templates_before_recovery(setup, monkeypatch, renderer):
+    roots, _, factory, calls = setup
+    root = root_of(runner.run(args(roots, "--interaction-rounds", "2"), client_factory=factory))
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    original = getattr(prompts, renderer)
+    def changed(*args):
+        value = original(*args)
+        if isinstance(value, str):
+            return value + " changed"
+        return [*value, {"role": "user", "content": "changed"}]
+    monkeypatch.setattr(prompts, renderer, changed)
+    calls.clear()
+    with pytest.raises(ValueError, match="new run-id"):
+        runner.run(args(None, "--resume"), client_factory=factory)
+    assert not calls
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}

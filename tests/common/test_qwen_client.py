@@ -76,7 +76,6 @@ class QwenTests(unittest.TestCase):
             "idx": 1,
             "sentence": "No explicit skill.",
             "prompt": "annotate",
-            "prompt_version": "skill-inline-annotation-qwen",
         }
         result = ASK.generate_responses_per_query_multiquery(
             fake_client(fake),
@@ -199,7 +198,6 @@ class QwenTests(unittest.TestCase):
         queries = [{
             "idx": idx, "sentence": "No explicit skill.",
             "prompt": "Return the annotation as JSON.",
-            "prompt_version": "skill-inline-annotation-qwen",
         } for idx in (1, 2, 3)]
         config = json.loads(
             (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(encoding="utf-8")
@@ -283,7 +281,7 @@ class QwenTests(unittest.TestCase):
                 )
             )
             payload = ASK.compatibility_payload(
-                input_path=prompt_path, records=[], config=config, limit=None
+                input_path=prompt_path, records=[], config=config, limit=None, template="<sentence_json>"
             )
             self.assertEqual(
                 payload["consensus_schema"],
@@ -306,7 +304,6 @@ class QwenTests(unittest.TestCase):
                     "idx": 1,
                     "sentence": "source sentence",
                     "prompt": "rendered prompt",
-                    "prompt_version": "v1",
                 }
             ]
             prompts.write_text(json.dumps(prompt_records), encoding="utf-8")
@@ -321,6 +318,7 @@ class QwenTests(unittest.TestCase):
                 source_input_path=source,
                 records=prompt_records,
                 config=config,
+                template="<sentence_json>",
                 limit=None,
             )
             self.assertEqual(payload["input_sha256"], sha256_file(source))
@@ -387,7 +385,8 @@ class QwenTests(unittest.TestCase):
             config["provider"]["name"] = "openai"
             config["output"]["runs_root"] = str(Path(directory) / "runs")
             paths = ASK.build_run_paths(config, "annotator-test")
-            compatibility = {"model": {"name": config["model"]["name"]}}
+            compatibility = {"model": {"name": config["model"]["name"]},
+                             "template_sha256": "a" * 64, "prompt_input_sha256": "b" * 64}
             manifest = ASK.create_or_validate_manifest(
                 paths,
                 run_id="annotator-test",
@@ -408,6 +407,49 @@ class QwenTests(unittest.TestCase):
                     config=config,
                     base_url="https://dashscope.example/v1",
                     resume=True,
+                )
+
+
+    def test_chat_records_cached_tokens_from_usage(self) -> None:
+        messages = [{"role": "user", "content": "Return a JSON object."}]
+        cases = [
+            (SimpleNamespace(
+                prompt_tokens=10, completion_tokens=5, total_tokens=15,
+                prompt_tokens_details=SimpleNamespace(cached_tokens=7),
+            ), 7),
+            ({
+                "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            }, 4),
+            (SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15, cached_tokens=3), 3),
+            ({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cached_tokens": 2}, 2),
+            (SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15), 0),
+            ({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, 0),
+            (None, 0),
+            ({
+                "prompt_tokens": 8, "completion_tokens": 1, "total_tokens": 9,
+                "prompt_tokens_details": {"cached_tokens": 6}, "cached_tokens": 1,
+            }, 6),
+        ]
+        for usage, cached in cases:
+            with self.subTest(usage=usage):
+                fake = FakeSDK()
+                def create(usage=usage, **kwargs):
+                    fake.completions.kwargs = kwargs
+                    return SimpleNamespace(
+                        id="response-1",
+                        choices=[SimpleNamespace(
+                            finish_reason="stop",
+                            message=SimpleNamespace(content="ok"),
+                        )],
+                        usage=usage,
+                    )
+                fake.completions.create = create
+                result = fake_client(fake).chat(messages, temperature=0, max_tokens=16)
+                self.assertEqual(result["usage"]["cached_tokens"], cached)
+                self.assertEqual(
+                    set(result["usage"]),
+                    {"prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens"},
                 )
 
 

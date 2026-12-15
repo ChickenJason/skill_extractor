@@ -1,12 +1,10 @@
 {
   "schema_version": 1,
   "module": "self_annotator",
-  "version": "self-annotator-gpt6-luna",
   "annotation_schema": "skill-inline-span-v1",
   "consensus_schema": "span-xmlc-majority-anchor-overlap-v2",
   "input": "data/raw/skill_sentences.json",
   "prompt": {
-    "version": "skill-inline-annotation-gpt",
     "template": "code/self_annotator/prompt_template/skill_annotation_gpt.txt"
   },
   "provider": {

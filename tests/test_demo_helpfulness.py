@@ -15,6 +15,9 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from tests.run_fixtures import header
+from common import skill_spans
+from common.run_contract import RUN_SCHEMA
 from common.io_utils import load_json, read_jsonl  # noqa: E402
 from demo_retrieval import core as retrieval_core, snapshot  # noqa: E402
 from demo_retrieval.cli import auto_decisions_path, raw_paths  # noqa: E402
@@ -53,7 +56,8 @@ class SharedRetrievalTests(unittest.TestCase):
     def make_fixture(self, root: Path) -> dict[str, Path]:
         demo = root / "demos.json"
         query = root / "queries.json"
-        decisions = root / "decisions.jsonl"
+        decisions = root / "annotation/selected/decisions.jsonl"
+        write_json(decisions.parent.parent / "manifest.json", {**header("self_annotation"), "status": "completed"})
         demo_vectors = root / "demos.pkl"
         query_vectors = root / "queries.pkl"
         write_json(demo, [
@@ -94,26 +98,27 @@ class SharedRetrievalTests(unittest.TestCase):
         return {"demo_input": demo, "query_input": query, "decisions": decisions,
                 "demo_embeddings": demo_vectors, "query_embeddings": query_vectors}
 
-    def test_actual_three_rule_baseline(self) -> None:
-        base = {key: PROJECT_ROOT / value for key, value in {
-            "demo_input": "data/raw/skill_sentences.json",
-            "query_input": "data/raw/synthetic_jd_sentences_100.json",
-            "decisions": "output/self_annotator/extractor-1031/selected/decisions.jsonl",
-            "demo_embeddings": "output/context_embeddings/skill_sentences.pkl",
-            "query_embeddings": "output/context_embeddings/synthetic_jd_sentences_100.pkl",
-            "uncertainty_audit": "output/self_annotator/extractor-1031/aggregated/uncertainty_audit.jsonl",
-        }.items()}
-        baseline = load_json(PROJECT_ROOT / "tests/fixtures/trf_retrieval_baseline.json")
-        for rule in ("exact_votes", "span_f1", "span_jaccard"):
-            paths = base if rule != "exact_votes" else {
-                key: value for key, value in base.items() if key != "uncertainty_audit"
-            }
-            inputs = retrieval_core.load_inputs(paths, ranking_rule=rule)
-            result = retrieval_core.retrieve(inputs["queries"][0], inputs)
-            for key in ("nearest", "demonstrations"):
-                actual = [{"idx": item["idx"], "similarity": item["similarity"],
-                           "score": item["consistency"]["score"]} for item in result[key]]
-                self.assertEqual(actual, baseline[rule][key])
+    def test_three_ranking_rules_with_local_samples(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = self.make_fixture(root)
+            audit = root / "uncertainty_audit.jsonl"
+            rows = read_jsonl(paths["decisions"])
+            for row in rows[:2]:
+                labels = [span["label_id"] for span in row["accepted_span_details"]]
+                row["valid_sample_indexes"] = list(range(5))
+                row["sample_label_ids"] = {str(i): labels for i in range(5)}
+            audit.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            for rule in ("exact_votes", "span_f1", "span_jaccard"):
+                if rule != "exact_votes":
+                    paths["uncertainty_audit"] = audit
+                inputs = retrieval_core.load_inputs(paths, ranking_rule=rule)
+                result = retrieval_core.retrieve(inputs["queries"][0], inputs)
+                for key in ("nearest", "demonstrations"):
+                    self.assertEqual([item["idx"] for item in result[key]], [1, 2])
+                    self.assertEqual([item["similarity"] for item in result[key]], [1., 0.])
+                    self.assertEqual([item["consistency"]["score"] for item in result[key]],
+                                     [5., 5.] if rule == "exact_votes" else [1., 1.])
 
     def test_auto_decisions_uses_latest_completed_full_idx_sentence_match(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -137,8 +142,16 @@ class SharedRetrievalTests(unittest.TestCase):
                     "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8"
                 )
                 write_json(run_root / "manifest.json", {
-                    "status": status, "completed_at": completed,
+                    **header("self_annotation"), "status": status, "completed_at": completed,
                 })
+            archived = runs / "archived/selected/decisions.jsonl"
+            archived.parent.mkdir(parents=True)
+            archived.write_bytes(paths["decisions"].read_bytes())
+            write_json(archived.parent.parent / "manifest.json", {
+                "status": "completed", "completed_at": "2026-12-01T00:00:00+00:00",
+            })
+            with self.assertRaisesRegex(ValueError, "new run-id"):
+                retrieval_core.load_inputs({**paths, "decisions": archived})
             selected = runs / "selected/selected/decisions.jsonl"
             self.assertEqual(auto_decisions_path(root, paths["demo_input"]), selected.resolve())
             args = helpful_runner.parse_args([
@@ -188,9 +201,10 @@ class SharedRetrievalTests(unittest.TestCase):
             )
             self.assertEqual(loaded["records"][0]["demonstrations"][1]["pseudo_annotation"],
                              {"has_skill": False, "spans": []})
-            snapshot.save_snapshot(snapshot_root, inputs, parameters={
-                "neighbors": 50, "examples": 16, "ranking_rule": "exact_votes"
-            }, sources=paths)
+            with self.assertRaises(FileExistsError):
+                snapshot.save_snapshot(snapshot_root, inputs, parameters={
+                    "neighbors": 50, "examples": 16, "ranking_rule": "exact_votes"
+                }, sources=paths)
             with self.assertRaisesRegex(ValueError, "conflicts"):
                 snapshot.load_snapshot(snapshot_root, paths["query_input"], examples=1)
             write_json(paths["query_input"], [{"idx": 1, "sentence": "Changed"}])
@@ -253,7 +267,7 @@ class SharedRetrievalTests(unittest.TestCase):
             }, sources=paths)
             trf_input = root / "trf.json"
             trf_vectors = root / "trf.pkl"
-            write_json(trf_input, {"trfs": [{"rank": 1, "word": "sql"}]})
+            write_json(trf_input, {"schema_version": RUN_SCHEMA, "mode": "trf", "trfs": [{"rank": 1, "word": "sql"}]})
             trf_vectors.write_bytes(pickle.dumps({"sql": [1.0, 0.0]}))
             shared_args = ["--run-id", "preview", "--test-set", str(paths["query_input"]),
                            "--retrieval-input", str(snapshot_root)]
@@ -392,7 +406,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
 
     def test_single_field_parser_validates_repeated_spans_and_extra_fields(self) -> None:
         sentence = "SQL / SQL skills ."
-        prediction, reconstruction = trf_core.parse_response_with_reconstruction(
+        prediction, reconstruction = skill_spans.parse_response_with_reconstruction(
             "stage3",
             '{"annotated_sentence":"<skill>SQL</skill> / <skill>SQL</skill> skills ."}',
             sentence,
@@ -400,7 +414,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
         self.assertEqual([(span["start"], span["end"]) for span in prediction["spans"]],
                          [(0, 3), (6, 9)])
         self.assertEqual(reconstruction["status"], "exact")
-        self.assertEqual(trf_core.parse_response(
+        self.assertEqual(skill_spans.parse_response(
             "stage3", '{"annotated_sentence":"SQL / SQL skills ."}', sentence,
         ), {"has_skill": False, "spans": []})
         for content in (
@@ -409,7 +423,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
             '{"annotated_sentence":"<skill>SQL / SQL skills ."}',
         ):
             with self.subTest(content=content), self.assertRaises((ValueError, TypeError)):
-                trf_core.parse_response("stage3", content, sentence)
+                skill_spans.parse_response("stage3", content, sentence)
 
 
     def test_prompts_put_output_checks_after_examples_and_target_last(self) -> None:
@@ -448,22 +462,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 {"example_id": 2, "score": 3, "reason": "Somewhat relevant"},
             ]}), prompt["example_id_map"])
 
-    def test_old_prompt_versions_are_unsupported_and_resume_float_tolerance(self) -> None:
-        evidence = self.prompt_record()["retrieval"]
-        for version in (
-            "skill-helpfulness-three-stage-v2-scored-examples",
-            "skill-helpfulness-three-stage-v3-literal-spans-strict-ratings",
-            "skill-helpfulness-three-stage-v4-tagged-initial-and-final",
-            "skill-helpfulness-three-stage-v5-stage1-final-check",
-            "skill-helpfulness-three-stage-v6-trf-answer-formats",
-        ):
-            with self.subTest(version=version), self.assertRaisesRegex(
-                ValueError, "Unsupported Helpfulness prompt version"
-            ):
-                helpful_core.build_prompts(
-                    {"idx": 1, "sentence": "Use SQL"}, evidence,
-                    prompt_version=version,
-                )
+    def test_resume_float_tolerance(self) -> None:
         self.assertTrue(helpful_runner._same_prompt_snapshot(
             {"similarity": 0.5797420011412071}, {"similarity": 0.5797420011412063}
         ))
@@ -503,7 +502,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
         ]), prompt, {"temperature": 0, "max_tokens": 100})
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["prediction"],
-                         trf_core.parse_response("stage3", answer, sentence))
+                         skill_spans.parse_response("stage3", answer, sentence))
         self.assertEqual([(span["start"], span["end"])
                           for span in result["prediction"]["spans"]],
                          [(0, 3), (8, 11)])
@@ -511,10 +510,10 @@ class HelpfulnessConversationTests(unittest.TestCase):
     def test_stage3_spacing_example_preserves_original_period(self) -> None:
         sentence = "supervision of Ph.D ."
         valid = '{"annotated_sentence":"<skill>supervision of Ph.D</skill> ."}'
-        self.assertEqual(trf_core.parse_response("stage3", valid, sentence)["spans"],
+        self.assertEqual(skill_spans.parse_response("stage3", valid, sentence)["spans"],
                          [{"text": "supervision of Ph.D", "start": 0, "end": 19}])
         with self.assertRaisesRegex(ValueError, "insertion or deletion"):
-            trf_core.parse_response(
+            skill_spans.parse_response(
                 "stage3",
                 '{"annotated_sentence":"<skill>supervision of Ph.D.</skill>"}',
                 sentence,
@@ -731,7 +730,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
                                "spans": [{"text": "SQL", "start": 4, "end": 7}]},
             })
 
-    def test_old_prompt_versions_cannot_resume(self) -> None:
+    def test_changed_dynamic_stage3_cannot_resume(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             paths = SharedRetrievalTests().make_fixture(root)
@@ -756,22 +755,14 @@ class HelpfulnessConversationTests(unittest.TestCase):
                                             client_factory=lambda **_: client)
                 self.assertEqual(result["statuses"], {"complete": 1})
                 manifest_path = root / "output/helpfulness_inference/legacy/manifest.json"
-                for version in (
-                    "skill-helpfulness-three-stage-v2-scored-examples",
-                    "skill-helpfulness-three-stage-v3-literal-spans-strict-ratings",
-                    "skill-helpfulness-three-stage-v4-tagged-initial-and-final",
-                    "skill-helpfulness-three-stage-v5-stage1-final-check",
-                    "skill-helpfulness-three-stage-v6-trf-answer-formats",
-                ):
-                    manifest = load_json(manifest_path)
-                    manifest["compatibility"]["prompt_version"] = version
-                    write_json(manifest_path, manifest)
-                    with self.subTest(version=version), self.assertRaisesRegex(
-                        ValueError, "Cannot resume Helpfulness run with prompt version"
-                    ):
+                before = manifest_path.read_bytes()
+                renderer = helpful_core.build_stage3_prompt
+                def changed(query, evidence, stage2=None):
+                    return renderer(query, evidence, stage2) + (" changed" if stage2 else "")
+                with patch.object(helpful_core, "build_stage3_prompt", changed):
+                    with self.assertRaisesRegex(ValueError, "new run-id"):
                         helpful_runner.run(helpful_runner.parse_args([*argv, "--resume"]))
-                    self.assertEqual(load_json(manifest_path)["compatibility"]
-                                     ["prompt_version"], version)
+                self.assertEqual(manifest_path.read_bytes(), before)
 
 
     def test_runner_max_tokens_override_is_explicit_and_resume_checked(self) -> None:

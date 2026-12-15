@@ -5,11 +5,9 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from common.io_utils import redact_secrets, utc_now
-from common.qwen_runtime import create_client, require_credentials, resolve_provider
 from common.skill_spans import parse_response_with_reconstruction
-from helpfulness_inference.core import (
-    PROMPT_VERSION, build_stage3_prompt, parse_stage1, parse_stage2,
-)
+from helpfulness_inference import core
+from helpfulness_inference.core import parse_stage1, parse_stage2
 
 
 STAGES = ("stage1", "stage2", "stage3")
@@ -31,16 +29,11 @@ def run_conversation(
     if include_audit:
         result.update(idx=prompt_record["idx"], created_at=utc_now(),
                       responses=responses, parsed=parsed, stage3_prompt=None)
-    # Sampling validates the run's prompt version once when loading its manifest.
-    if include_audit:
-        prompt_version = prompt_record.get("prompt_version", PROMPT_VERSION)
-        if prompt_version != PROMPT_VERSION:
-            raise ValueError(f"Unsupported Helpfulness prompt version: {prompt_version}")
     for stage in STAGES:
         if on_stage is not None:
             on_stage(stage)
         if stage == "stage3":
-            prompt = build_stage3_prompt(
+            prompt = core.build_stage3_prompt(
                 {"sentence": prompt_record["sentence"]},
                 prompt_record["retrieval"], stage2_result,
             )

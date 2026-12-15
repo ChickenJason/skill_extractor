@@ -1,10 +1,10 @@
 # Helpfulness 辅助 Skill 跨度抽取流程
 
-已有 v7 运行可作为 [Helpfulness 多次采样与多轮自我反思](helpfulness_interaction.md) 的来源。`scripts/helpfulness_interaction/run.ps1` 默认从空对话独立执行 5 次三阶段、温度 0.7，并复用 TRF 投票；选择 `-Variant self_reflection -ReflectionRounds R` 则承接原始完整对话，追加 R 轮三阶段反思，每轮重新评分，取最后一轮结果。两种模式均支持离线预览和恢复，反思按阶段恢复，采样按 sample 恢复；离线重新聚合仅用于采样。
+当前格式的 Helpfulness 基线可作为 [Helpfulness 多次采样与多轮自我反思](helpfulness_interaction.md) 的来源。`scripts/helpfulness_interaction/run.ps1` 默认从空对话独立执行 5 次三阶段，温度 0.7，复用 TRF 投票。使用 `-Variant self_reflection -ReflectionRounds R` 时，每题固定示例、伪标注和目标句，从基线回复提取最新结构化结果。每轮依次复核候选技能、重评示例、重新标注，取最后一轮结果。两种模式均支持离线预览和恢复，反思按阶段恢复，采样按 sample 恢复。离线重新聚合仅用于采样。
 
 本分支已保存的 Stage 2 示例/伪标注/评分/理由和 Stage 3 最终标注可作为 [TRF 证据交互](trf_interaction.md) 的输入。证据组读取并冻结双方已完成的共同样本，不重新调用基线。该模块同时提供可配置次数的 `self_reflection`：全量反思只需 TRF，选择分歧范围时需要本分支的初始预测进行筛选，反思提示词不包含本分支的内容。
 
-本文对应 `code/helpfulness_inference/` 当前的 `skill-helpfulness-three-stage-v7-output-check-target-last` 提示词。任务是从目标原句抽取零基、右端不包含的 Skill 字符跨度。示例答案来自自标注决策，是模型伪标注，不是人工真值。
+本文说明 `code/helpfulness_inference/` 的三阶段提示词。任务是从目标原句抽取零基、右端不包含的 Skill 字符跨度。示例答案来自自标注决策，是模型伪标注，不是人工真值。
 
 ## 阶段 0：检索示例
 
@@ -75,10 +75,25 @@ $helpfulnessParams = @{
 .\scripts\helpfulness_inference\run.ps1 @helpfulnessParams
 ```
 
-这两个路径相同时，检索会排除目标句自身。当前项目数据会自动选中 `extractor-1031` 决策及其审计，并对两边使用 `skill_sentences.pkl`。终端进度和运行的 `manifest.json` 可核对实际使用的路径。固定复现实验时，建议显式指定决策或先生成公共检索快照，因为以后新增且完成的自标注运行可能成为自动选择结果。在线运行会调用 Qwen；离线检查提示词可用 `python .\code\helpfulness_inference\preview.py`，传入同样的 `--run-id`、`--example-set`、`--test-set` 和 `--ranking-rule span_f1`。
+### 并发推理
+
+默认一次执行一条对话。在上面的 PowerShell 命令末尾加 `-Workers 4`（Python 为 `--workers 4`）即可同时推理最多 4 条句子。参数须为正整数。每条对话仍按 Stage 1 → Stage 2 → Stage 3 执行，工作线程各自复用客户端。并发上限按单个进程计算，同时启动多个脚本时会叠加。若出现接口限流，可中断后降低并发数恢复。
+
+```powershell
+# 复用上述参数和原有 RunId，已完成的句子会跳过
+.\scripts\helpfulness_inference\run.ps1 @helpfulnessParams -Resume -Workers 2
+```
+
+并发数不参与恢复时的参数校验，每次省略时均按 1 执行。离线预览不会启动线程池。主线程按完成顺序将每句尝试追加到 `attempts.jsonl` 并同步到磁盘。按 Ctrl+C 后停止分派新任务，并发中的请求可能要等到响应或超时。正常结束或安全中断时才按 idx 排序生成四份逐句结果和汇总，运行中请看终端或日志。使用 `-Resume` 跳过已保存的成功句子，其余句子从 Stage 1 重试。同一 Run ID 省略 `-Resume` 时会报错并保留原目录。详见[基线断点恢复](README.md#trf-和-helpfulness-基线断点恢复)。
+
+在线执行时，`manifest.json` 的 `performance` 记录最近一次有待执行任务的调用。包含并发上限 `workers`、在线耗时 `elapsed_seconds`、成功与失败任务数 `completed_tasks`、`failed_tasks`、每分钟处理的任务数 `tasks_per_minute`、分阶段平均请求毫秒数 `stage_latency_ms`、已知额外重试次数 `retry_count`、接口报告的 `total_tokens`。结束或安全中断时写入已提交任务的统计，恢复时单独计时，全部已完成时保留上次统计。跨次用量仍见 `summary.json` 的 `usage_all_attempts`。运行进度包含处理速度和预计剩余时间，使用 `-NoProgress` 可关闭。
+
+### 输入与恢复
+
+示例集和测试集路径相同时，检索会排除目标句自身。使用默认数据集时，程序选择当前格式中最新完成且完全匹配的自标注决策及其审计，并对两边使用 `skill_sentences.pkl`。终端进度和运行的 `manifest.json` 可核对实际使用的路径。固定复现实验时，建议显式指定决策或先生成公共检索快照，因为以后新增且完成的自标注运行可能成为自动选择结果。在线运行会调用 Qwen；离线检查提示词可用 `python .\code\helpfulness_inference\preview.py`，传入同样的 `--run-id`、`--example-set`、`--test-set` 和 `--ranking-rule span_f1`。
 
 更换测试集时，需先为该文件生成同名向量；更换示例集时，还需有覆盖其全部 idx、句子的已完成自标注决策。检索入口只读取已有产物，不会自动调用向量模型或自标注模型。向量 PKL 只含 idx 和向量，当前无法核对它是否来自同名 JSON 的最新句子内容；同名文件内容改变后必须重新生成向量。自标注产物若写到 `output/self_annotator/` 以外的根目录，需显式传 `-Decisions`。
 
-离线 `preview.py` 和新运行目录内的 `prompts/records.json` 保存阶段 1、2 的固定提示词，以及阶段 3 含 `<score from Stage 2>`、`<reason from Stage 2>` 占位符的**模板**。这份快照用于预览和 `--resume` 一致性检查，不能当作阶段 3 实际发送的提示词。新运行默认使用 v7；已有 v1–v6 运行不支持 `--resume`。旧版本的提示词文件及 `attempts.jsonl` 中的 `stage3_prompt` 已清除，其余结果保留。请用新 run-id 运行 v7；同为 v7 的运行仍可恢复未完成查询。恢复比较允许检索浮点分数约 `1e-12` 内的数值漂移，仍严格核对示例顺序、句子、伪标注及提示词内容。
+离线 `preview.py` 和新运行目录内的 `prompts/records.json` 保存阶段 1、2 的固定提示词，以及阶段 3 含 `<score from Stage 2>`、`<reason from Stage 2>` 占位符的**模板**。这份快照用于预览和 `--resume` 一致性检查，不能当作阶段 3 实际发送的提示词。恢复时还校验使用本次评分和理由渲染的模板。正文或快照变化需要新 Run ID。恢复比较允许检索浮点分数约 `1e-12` 内的数值漂移，仍严格核对示例顺序、句子、伪标注及提示词内容。
 
 在线运行时，`attempts.jsonl` 每次尝试会记录 `stage3_prompt`；只有到达阶段 3 时它才有实际文本。`prompts.jsonl` 的 `prompts.stage3` 取当前尝试中实际发送的文本；尚未到达阶段 3（包括阶段 1、2 失败或尚未执行）时为 `null`。`process.jsonl` 保存三轮原始响应和解析结果，`predictions.jsonl` 保存最终跨度或 `null`，`statuses.jsonl` 保存状态与错误，`summary.json` 和 `manifest.json` 保存整次运行信息。按 `--resume` 重试失败查询时，从阶段 1 重走三轮，并以最新尝试更新这些逐句结果。

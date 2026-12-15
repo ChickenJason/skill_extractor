@@ -6,3 +6,4 @@ dependencies:
   - pip
   - pip:
       - openai>=2,<3
+      - pytest>=8,<9

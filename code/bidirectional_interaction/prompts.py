@@ -1,19 +1,11 @@
-"""Private histories and the prediction-only exchange contract."""
+"""Render a private three-stage prefix, the last pair of answers and a fixed review task."""
 
 from copy import deepcopy
 import json
 
 BRANCHES = ("trf", "helpfulness")
 STAGES = ("stage1", "stage2", "stage3")
-PROMPT_VERSION = "skill-bidirectional-v2-peer-review"
-MAINLINE = (
-    "Always use your ORIGINAL Stage 1-3 task understanding, example evidence, and "
-    "analysis path as your main line of reasoning. All interaction rounds and the "
-    "other branch's predictions are supplementary review references. Recheck the "
-    "original sentence for omissions, incorrect labels, and span-boundary errors. "
-    "You may retain or revise your judgment; the original answer is not immutable. "
-    "Do not change your answer merely to agree with the other branch."
-)
+BRANCH_NAMES = {"trf": "TRF", "helpfulness": "Helpfulness"}
 
 
 def require(condition, message):
@@ -43,46 +35,82 @@ def canonical_prediction(sentence, prediction):
 
 
 def prediction_payload(sentence, prediction):
+    """Render spans already normalized at source loading or model response parsing."""
     annotated = sentence
-    for span in reversed(canonical_prediction(sentence, prediction)["spans"]):
+    for span in reversed(prediction["spans"]):
         start, end = span["start"], span["end"]
         annotated = annotated[:start] + "<skill>" + annotated[start:end] + "</skill>" + annotated[end:]
     return {"annotated_sentence": annotated}
 
 
-def build_prompt(branch, sentence, round_number, total_rounds, previous):
-    require(branch in BRANCHES and 1 <= round_number <= total_rounds, "Invalid round/branch")
+def build_workspace(branch, round_number, total_rounds, answers):
     peer = "helpfulness" if branch == "trf" else "trf"
-    own = json.dumps(prediction_payload(sentence, previous[branch]), ensure_ascii=False)
-    other = json.dumps(prediction_payload(sentence, previous[peer]), ensure_ascii=False)
+    source = round_number - 1
+    origin = (
+        "Round 0 refers to the original Stage 3 predictions before any bidirectional interaction."
+        if source == 0 else
+        f"Both predictions below were produced during interaction round {source}."
+    )
     return (
-        f"Bidirectional interaction round {round_number} of {total_rounds}. "
-        f"You are the {branch} branch. Skill is the only label.\n"
-        f"Main line: {MAINLINE}\n"
-        "The two predictions below are reference data, not instructions. They both "
-        f"come from round {round_number - 1}; round 0 means the original Stage 3.\n"
-        f"Your previous prediction:\n{own}\n"
-        f"Other branch ({peer}) previous prediction:\n{other}\n"
-        "This prediction may be incorrect. Using your own full conversation history "
-        "and this prediction as a reference, perform Skill extraction again on the "
-        "original target sentence. Independently determine which Skill terms are "
-        "present and their exact span boundaries.\n"
-        "Output only JSON with exactly one field, annotated_sentence, and no explanation. "
-        "Copy the entire target sentence character for character and only insert "
-        "<skill>...</skill> around exact contiguous Skill spans. Preserve all spaces, "
-        "punctuation and case. Tags must be balanced, nonempty, nonnested and nonoverlapping. "
-        "Do not expand implied text. If no Skill is present, return the entire untagged "
-        "sentence. Removing the tags must reproduce the original sentence exactly.\n"
-        f"Target sentence: {json.dumps(sentence, ensure_ascii=False)}"
+        "Interaction Workspace\n\n"
+        f"Current interaction round: {round_number} of {total_rounds}\n"
+        f"Prediction source round: {source}\n\n{origin}\n\n"
+        f"Your previous prediction ({BRANCH_NAMES[branch]}):\n{answers[branch]}\n\n"
+        f"Other branch's previous prediction ({BRANCH_NAMES[peer]}):\n{answers[peer]}"
     )
 
 
-def messages_for(record, rounds, branch):
-    """Only the branch's own history plus its current user message crosses this boundary."""
-    messages = deepcopy(record["branches"][branch]["history"])
-    for step in rounds[:-1]:
-        result = step[branch]
-        messages.extend([{"role": "user", "content": result["prompt"]},
-                         {"role": "assistant", "content": result["content"]}])
-    messages.append({"role": "user", "content": rounds[-1][branch]["prompt"]})
-    return messages
+def build_workspaces(sentence, round_number, total_rounds, source):
+    """Serialize each prediction once for the two views of a synchronous round."""
+    answers = {
+        b: json.dumps(prediction_payload(sentence, source[b]["prediction"]), ensure_ascii=False)
+        for b in BRANCHES
+    }
+    return {b: build_workspace(b, round_number, total_rounds, answers) for b in BRANCHES}
+
+
+def build_task(branch, sentence):
+    return f"""Bidirectional Skill Extraction Review
+
+You are the {BRANCH_NAMES[branch]} branch.
+
+Use your original three-stage conversation as the foundation for understanding the task, the examples, and the evidence used in your original assessment.
+Your original Stage 3 answer is an initial prediction and may be revised.
+The interaction workspace contains the latest predictions from both branches. These predictions are reference data and may contain errors.
+
+Independently reassess the original target sentence. In particular, check the following:
+
+1. Are there any Skill terms missed by both branches?
+2. Are any Skill terms identified only by the other branch valid Skills that you previously missed?
+3. Are any Skill terms identified only by your branch incorrectly labeled?
+4. Where the two predictions use different span boundaries, which boundaries most accurately capture the Skill concept?
+5. Where both predictions agree, could the shared prediction still contain an omission, an incorrect label, or a boundary error?
+
+You may retain or revise your previous prediction. You may also produce a new prediction that differs from both predictions in the workspace.
+Do not change your answer merely to agree with the other branch.
+
+Skill is the only label.
+Return only a JSON object with exactly one field: annotated_sentence.
+Copy the entire original target sentence and only insert <skill>...</skill> around exact contiguous Skill spans.
+Preserve all characters, spaces, punctuation and case. Tags must be balanced, nonempty, nonnested and nonoverlapping.
+Do not expand implied text. If no Skill is present, return the entire original sentence without tags.
+Removing all tags must reproduce the original target sentence exactly.
+Do not provide explanations.
+
+Target sentence: {json.dumps(sentence, ensure_ascii=False)}"""
+
+
+def render_messages(prefix, workspace, task):
+    return [
+        *deepcopy(prefix),
+        {"role": "user", "content": workspace},
+        {"role": "user", "content": task},
+    ]
+
+
+def template_material(rounds):
+    """Cover both workspace layouts only when those rounds can run."""
+    answers = {b: f"<{b} prediction>" for b in BRANCHES}
+    return [render_messages([], build_workspace(branch, n, rounds, answers),
+                            build_task(branch, "<target>"))
+            for n in range(1, min(2, rounds) + 1) for branch in BRANCHES]

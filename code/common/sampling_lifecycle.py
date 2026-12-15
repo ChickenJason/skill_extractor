@@ -1,7 +1,13 @@
 """Shared checkpoint, sampling, and reaggregation lifecycle."""
 
+from collections import Counter
+
+from common.checkpoint_log import CheckpointLog, UPDATES, replay_updates
+from common.concurrent_executor import Conversation, Performance, execute_conversations
 from common.io_utils import atomic_write_json, atomic_write_jsonl, read_jsonl
-from common.qwen_runtime import resolve_provider
+from common.qwen_runtime import create_client
+
+GROUP = "multi_sample_all"
 
 
 def _require(condition, message):
@@ -17,40 +23,65 @@ def empty_checkpoints(records, count):
     ] for record in records}
 
 
-def load_checkpoints(root, records, count, *, group, validated_prediction):
+def load_checkpoints(root, records, count, *, validated_prediction):
     states = empty_checkpoints(records, count)
     by_id = {record["idx"]: record for record in records}
-    path = root / group / "checkpoints.jsonl"
+    path = root / GROUP / "checkpoints.jsonl"
     _require(path.is_file(), "Missing sampling checkpoints")
-    seen = set()
-    for row in read_jsonl(path):
-        idx, number = row.get("idx"), row.get("sample_id")
+
+    def validate(row):
+        _require(set(row) == {"idx", "sample_id", "status", "prediction", "error"},
+                 "Invalid sampling checkpoint fields")
+        idx, number = row["idx"], row["sample_id"]
         _require(type(idx) is int and idx in states and type(number) is int
                  and 1 <= number <= count, "Invalid checkpoint idx/sample_id")
-        _require((idx, number) not in seen, "Duplicate sampling checkpoint")
-        seen.add((idx, number))
-        status = row.get("status")
+        status, prediction, error = row["status"], row["prediction"], row["error"]
         _require(status in ("complete", "request_error", "format_error", "pending"),
                  "Invalid checkpoint status")
-        prediction = row.get("prediction")
         if status == "complete":
-            prediction = validated_prediction(prediction, by_id[idx]["sentence"], idx)
-            _require(prediction is not None, "Invalid saved sample prediction")
+            validated = validated_prediction(prediction, by_id[idx]["sentence"], idx)
+            _require(validated is not None and prediction == validated, "Invalid saved sample prediction")
         else:
             _require(prediction is None, "Unsuccessful sample has a prediction")
-        error = row.get("error")
-        error = {key: error[key] for key in ("stage", "type", "message")
-                 if key in error} if isinstance(error, dict) else None
-        states[idx][number - 1] = {
-            "idx": idx, "sample_id": number, "status": status,
-            "prediction": prediction, "error": error if status.endswith("_error") else None,
-        }
+        if status.endswith("_error"):
+            _require(isinstance(error, dict) and set(error) == {"stage", "type", "message"}
+                     and error["stage"] in ("stage1", "stage2", "stage3")
+                     and isinstance(error["type"], str) and isinstance(error["message"], str),
+                     "Invalid sampling checkpoint error")
+        else:
+            _require(error is None, "Unexpected sampling checkpoint error")
+        return row
+
+    seen = set()
+    for row in read_jsonl(path):
+        slot = validate(row)
+        idx, number = slot["idx"], slot["sample_id"]
+        _require((idx, number) not in seen, "Duplicate sampling checkpoint")
+        seen.add((idx, number))
+        states[idx][number - 1] = slot
     _require(len(seen) == len(records) * count, "Missing sampling checkpoint slots")
+
+    # Each slot is attempted at most once between compactions. Offline re-voting
+    # can use this same view without ever modifying the source run.
+    seen.clear()
+
+    def apply(row):
+        slot = validate(row)
+        idx, number = slot["idx"], slot["sample_id"]
+        _require(slot["status"] != "pending", "Invalid sample update")
+        _require((idx, number) not in seen, "Duplicate sample update")
+        seen.add((idx, number))
+        previous = states[idx][number - 1]
+        _require(previous["status"] != "complete" or previous == slot,
+                 "Cannot overwrite a successful sample")
+        states[idx][number - 1] = slot
+
+    replay_updates(root, apply)
     return states
 
 
-def save_checkpoints(root, states, *, group):
-    atomic_write_jsonl(root / group / "checkpoints.jsonl",
+def save_checkpoints(root, states):
+    atomic_write_jsonl(root / GROUP / "checkpoints.jsonl",
                        (row for rows in states.values() for row in rows))
 
 
@@ -72,9 +103,9 @@ def project(record, rows, manifest, *, vote_samples):
     )
 
 
-def write_outputs(root, outputs, *, group):
-    atomic_write_jsonl(root / group / "predictions.jsonl", (pair[0] for pair in outputs.values()))
-    atomic_write_jsonl(root / group / "statuses.jsonl", (pair[1] for pair in outputs.values()))
+def write_outputs(root, outputs):
+    atomic_write_jsonl(root / GROUP / "predictions.jsonl", (pair[0] for pair in outputs.values()))
+    atomic_write_jsonl(root / GROUP / "statuses.jsonl", (pair[1] for pair in outputs.values()))
 
 
 def finish(root, manifest, states, outputs):
@@ -85,63 +116,94 @@ def finish(root, manifest, states, outputs):
     return {"run_root": str(root), "status": manifest["status"], "has_errors": failed}
 
 
-def execute_sampling(module, root, manifest, records, states, *, preview, client_factory,
-                     progress, save_checkpoints_at_start):
+def execute_sampling(branch, root, manifest, records, states, *, preview, client_factory,
+                     progress, workers=1):
     settings = manifest["settings"]
-    outputs = {record["idx"]: module._project(record, states[record["idx"]], manifest)
-               for record in records}
-    if save_checkpoints_at_start:
-        module._save_checkpoints(root, states)
-    module._write_outputs(root, outputs)
-    if preview:
-        return {"preview_root": str(root), "status": "preview"}
-    pending = [record for record in records
-               if any(row["status"] != "complete" for row in states[record["idx"]])]
-    report_progress = getattr(module, "REPORT_SAMPLING_PROGRESS", False)
-    if progress and report_progress:
-        progress(f"Helpfulness sampling: queries={len(records)}, pending={len(pending)}, "
-                 f"samples={settings['samples']}; output={root}")
-    if pending:
-        client_model = {**settings["model"], "provider": resolve_provider(settings["model"], manifest)}
-        api_key, base_url = module.require_credentials(client_model)
-        client = module.create_client(api_key=api_key, base_url=base_url, model=client_model,
-                                      generation=settings["generation"], client_factory=client_factory)
-        manifest["status"] = "running"
-        atomic_write_json(root / "manifest.json", manifest)
-        for record in pending:
-            idx = record["idx"]
+    tasks = [
+        Conversation(record, row["sample_id"])
+        for record in records for row in states[record["idx"]]
+        if row["status"] != "complete"
+    ]
+    # Error slots already have a status, but their retries still have to finish
+    # before publishing the next vote. Keep checkpoints intact until replacement.
+    remaining = Counter(task.record["idx"] for task in tasks)
+    outputs = {}
+    for record in records:
+        idx = record["idx"]
+        if remaining[idx]:
             outputs[idx] = (
                 {"idx": idx, "sentence": record["sentence"], "prediction": None},
                 {"idx": idx, "status": "pending", "has_errors": False},
             )
-            module._write_outputs(root, outputs)
-            for position, sample in enumerate(states[idx]):
-                if sample["status"] == "complete":
-                    continue
-                label = f"idx={idx} sample={sample['sample_id']}/{settings['samples']}"
-                result = module.run_conversation(
-                    client, record, settings["generation"], secrets=[api_key], include_audit=False,
-                    on_stage=(lambda stage: progress(f"{label} {stage}")) if progress else None,
-                )
-                states[idx][position] = {"idx": idx, "sample_id": sample["sample_id"], **result}
-                module._save_checkpoints(root, states)
-                if progress and report_progress:
-                    progress(f"{label} status={result['status']}")
-            outputs[idx] = module._project(record, states[idx], manifest)
-            module._write_outputs(root, outputs)
-    result = module._finish(root, manifest, states, outputs)
-    if progress and report_progress:
-        progress(f"Helpfulness sampling finished: {result['status']}; output={root}")
+        else:
+            outputs[idx] = project(record, states[idx], manifest, vote_samples=branch.vote_samples)
+
+    def publish():
+        # Only discard the log once the complete slot table is durable.
+        if (root / UPDATES).exists():
+            save_checkpoints(root, states)
+            (root / UPDATES).unlink()
+        write_outputs(root, outputs)
+
+    if preview or not tasks:
+        publish()
+    if preview:
+        return {"preview_root": str(root), "status": "preview"}
+    if progress:
+        progress(f"{branch.label} sampling: queries={len(records)}, pending={len(remaining)}, "
+                 f"samples={settings['samples']}; output={root}")
+    if tasks:
+        client_model = {**settings["model"], "provider": manifest["provider"]["resolved"]}
+        api_key, base_url = branch.require_credentials(client_model)
+
+        def new_client():
+            return create_client(
+                api_key=api_key, base_url=base_url, model=client_model,
+                generation=settings["generation"], client_factory=client_factory,
+            )
+
+        log = CheckpointLog(root)
+        performance = Performance(workers)
+        manifest["status"] = "running"
+        manifest["performance"] = {**performance.snapshot(), **log.metrics()}
+        atomic_write_json(root / "manifest.json", manifest)
+        # A resume without credentials must not hide previously published votes.
+        publish()
+
+        def commit(task, result):
+            idx, number = task.record["idx"], task.sample_id
+            slot = {"idx": idx, "sample_id": number, **result}
+            with log.commit(slot):
+                states[idx][number - 1] = slot
+                remaining[idx] -= 1
+                if remaining[idx] == 0:
+                    outputs[idx] = project(task.record, states[idx], manifest, vote_samples=branch.vote_samples)
+
+        def compact(*, interrupted):
+            manifest["performance"] = {**performance.snapshot(), **log.metrics()}
+            publish()
+            if interrupted:
+                atomic_write_json(root / "manifest.json", manifest)
+
+        with log.compact_on_exit(compact):
+            execute_conversations(
+                tasks, create_client=new_client, run_conversation=branch.run_conversation,
+                generation=settings["generation"], secrets=[api_key], progress=progress,
+                performance=performance, commit=commit,
+            )
+    result = finish(root, manifest, states, outputs)
+    if progress:
+        progress(f"{branch.label} sampling finished: {result['status']}; output={root}")
     return result
 
 
-def write_reaggregated_run(module, root, manifest, records, states, *, progress=None):
-    outputs = {record["idx"]: module._project(record, states[record["idx"]], manifest)
+def write_reaggregated_run(branch, root, manifest, records, states, *, progress=None):
+    outputs = {record["idx"]: project(record, states[record["idx"]], manifest, vote_samples=branch.vote_samples)
                for record in records}
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", {"records": records})
-    module._save_checkpoints(root, states)
-    module._write_outputs(root, outputs)
+    save_checkpoints(root, states)
+    write_outputs(root, outputs)
     if progress:
         progress(f"Offline reaggregation finished; output={root}")
-    return module._finish(root, manifest, states, outputs)
+    return finish(root, manifest, states, outputs)

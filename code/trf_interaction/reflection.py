@@ -1,90 +1,101 @@
-"""Minimal current checkpoints for three-stage reflection."""
+"""TRF reflection with a fixed prefix, latest structured results and stage checkpoints."""
 
-from copy import deepcopy
+import json
 
-from common.io_utils import atomic_write_jsonl, read_jsonl
-from trf_interaction.core import STAGES, build_reflection_prompts, schedule
-from trf_interaction.sources import require
+from common.run_contract import require_run
+from common.io_utils import read_jsonl
+from common.reflection_checkpoints import publish_groups, replay_stages
+from common.reflection_state import ThreeStageReflection, reflection_material, validate_reflection_metadata
+from trf_interaction.AskQwen_interaction import run_reflection_step as request_step
+from trf_interaction.core import build_reflection_prefix, build_reflection_prompts, schedule
+from trf_interaction.sources import indexed, require
+
+CHECKPOINT_VERSION = 2
 
 
-def freeze_prompts(records, rounds):
+def validate_reflection_manifest(manifest, *, mixed):
+    """Reject incompatible runs before reading their snapshots or projecting outputs."""
+    require_run(manifest, "trf_interaction" if mixed else "self_reflection", "trf")
+    version = manifest.get("reflection_checkpoint_version" if mixed else "reflection_version")
+    require(type(version) is int and version == CHECKPOINT_VERSION,
+            "Unsupported reflection checkpoint format. Use a new run-id.")
+    validate_reflection_metadata(manifest, mixed=mixed)
+
+
+def _stage2_payload(content):
+    try:
+        value = json.loads(content)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict) or set(value) != {"trfs"} or not isinstance(value["trfs"], list):
+        return None
+    if any(not isinstance(item, str) or not item.strip() for item in value["trfs"]):
+        return None
+    return {"trfs": value["trfs"]}
+
+
+def freeze_prompts(records, rounds, selected_groups):
     for record in records:
-        record["reflection_prompts"] = [build_reflection_prompts(record, number)
-            for number in range(1, rounds + 1)] if record["trf_eligible"] else []
+        active = rounds and any(schedule(record, group) == "pending" for group in selected_groups)
+        record["reflection_prefix"] = build_reflection_prefix(record) if active else ""
+        record["reflection_prompts"] = [
+            build_reflection_prompts(record, number) for number in range(1, rounds + 1)
+        ] if active else []
 
 
-class ReflectionState:
+def template_material(records, rounds):
+    return reflection_material([
+        (build_reflection_prefix(record),
+         [build_reflection_prompts(record, n) for n in range(1, rounds + 1)])
+        for record in records if record.get("reflection_prompts")
+    ])
+
+
+def run_reflection_step(client, prompt, generation, *, secrets=None):
+    """Apply the TRF-specific Stage 2 gate after the shared request and Stage 3 parser."""
+    result = request_step(client, prompt, generation, secrets=secrets)
+    if result["status"] == "complete" and prompt["stage"] == "stage2":
+        payload = _stage2_payload(result["content"])
+        if payload is None:
+            return {"status": "format_error", "error": {
+                "stage": "stage2", "type": "ValueError",
+                "message": "Expected exactly a trfs array of nonblank strings (or an empty array)",
+            }}
+        # Cues live in W. Commit the frozen Stage 3 task with this response.
+        result["workspace_payload"] = payload
+        result["stage3_prompt"] = prompt["stage3_template"]
+    return result
+
+
+class ReflectionState(ThreeStageReflection):
     def __init__(self, record, group, rounds, checkpoint=None):
-        self.record, self.rounds = record, rounds
-        self.scheduled = schedule(record, group)
-        self.responses = []
-        self.status = self.scheduled if self.scheduled != "pending" or rounds else "complete"
-        self.error = None
-        self.prediction = record["trf"]["prediction"] if self.status != "pending" else None
-        if checkpoint is not None:
-            self.responses = checkpoint["responses"]
-            require(isinstance(self.responses, list) and all(isinstance(r, str) for r in self.responses)
-                    and len(self.responses) <= 3 * rounds, "Invalid reflection checkpoint position")
-            self.status, self.error, self.prediction = (checkpoint[k] for k in ("status", "error", "prediction"))
-            if self.scheduled != "pending":
-                require(self.status == self.scheduled and not self.responses, "Checkpoint for skipped query")
-            elif len(self.responses) == 3 * rounds:
-                require(self.status == "complete" and isinstance(self.prediction, dict), "Incomplete final checkpoint")
-            else:
-                require(self.status in ("pending", "request_error", "format_error")
-                        and self.prediction is None, "Invalid unfinished checkpoint")
-        if self.scheduled == "pending":
-            require(len(record["reflection_prompts"]) == rounds, "Missing frozen reflection prompts")
-        self.history = deepcopy(record["trf_history"])
-        for position, content in enumerate(self.responses):
-            self.history.extend([{"role": "user", "content": self._prompt(position)},
-                                 {"role": "assistant", "content": content}])
-
-    def _prompt(self, position):
-        number, offset = divmod(position, 3)
-        return self.record["reflection_prompts"][number][STAGES[offset]]
-
-    def next_prompt(self):
-        if self.scheduled != "pending" or self.status == "complete":
-            return None
-        number, offset = divmod(len(self.responses), 3)
-        return {"idx": self.record["idx"], "sentence": self.record["sentence"],
-                "round": number + 1, "stage": STAGES[offset],
-                "messages": self.history + [{"role": "user", "content": self._prompt(len(self.responses))}]}
-
-    def accept(self, result):
-        if result["status"] == "complete":
-            self.history = self.next_prompt()["messages"] + [{"role": "assistant", "content": result["content"]}]
-            self.responses.append(result["content"])
-            self.status = "complete" if len(self.responses) == 3 * self.rounds else "pending"
-            self.prediction = result["prediction"] if self.status == "complete" else None
-            self.error = None
-        else:
-            self.status, self.error = result["status"], result["error"]
-
-    def checkpoint(self):
-        return {"idx": self.record["idx"], "responses": self.responses,
-                "status": self.status, "error": self.error, "prediction": self.prediction}
+        super().__init__(record, rounds, checkpoint, scheduled=schedule(record, group),
+                         baseline=record["trf"]["prediction"], history_key="trf_history",
+                         read_stage2=_stage2_payload)
 
 
-def load_states(root, records, group, rounds):
+def load_states(root, records, group):
     path = root / group / "checkpoints.jsonl"
     require(path.is_file(), f"Missing reflection checkpoint: {group}")
-    rows = read_jsonl(path)
-    saved = {r["idx"]: r for r in rows}
-    require(len(saved) == len(rows) and set(saved) == {r["idx"] for r in records},
+    saved = indexed(read_jsonl(path), "reflection checkpoints")
+    require(saved.keys() == indexed(records, "frozen reflection queries").keys() and bool(saved),
             "Reflection checkpoint queries differ from frozen inputs")
-    return {r["idx"]: ReflectionState(r, group, rounds, saved[r["idx"]]) for r in records}
+    return saved
 
 
-def save_states(root, group, states):
-    # The checkpoint commits first; outputs can always be rebuilt after interruption.
-    atomic_write_jsonl(root / group / "checkpoints.jsonl", [s.checkpoint() for s in states.values()])
-    atomic_write_jsonl(root / group / "predictions.jsonl", [
-        {"idx": s.record["idx"], "sentence": s.record["sentence"], "prediction": s.prediction}
-        for s in states.values()])
-    atomic_write_jsonl(root / group / "statuses.jsonl", [
-        {"idx": s.record["idx"], "status": s.status, "error": s.error} for s in states.values()])
+def prepare_group_states(root, records, groups, rounds, *, resume_manifest=None):
+    """Validate every resumed group and usage before rebuilding any files."""
+    if not groups:
+        return {}
+    saved = {g: load_states(root, records, g) for g in groups} if resume_manifest is not None else {}
+    if saved:
+        replay_stages(root, resume_manifest, saved)
+    states = {
+        g: {r["idx"]: ReflectionState(r, g, rounds, saved[g][r["idx"]] if saved else None)
+            for r in records} for g in groups
+    }
+    publish_groups(root, states, resume_manifest, recovering=resume_manifest is not None)
+    return states
 
 
 def has_errors(states):

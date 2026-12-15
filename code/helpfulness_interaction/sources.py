@@ -2,7 +2,8 @@
 
 from copy import deepcopy
 
-from common.io_utils import load_json
+from common.run_contract import baseline_prompts
+from helpfulness_inference.core import template_material
 from helpfulness_inference.AskQwen_helpfulness import STAGES
 from trf_interaction.sources import indexed, required_jsonl, require
 
@@ -45,12 +46,10 @@ def validate_records(records):
     return sorted(records, key=lambda row: row["idx"])
 
 
-def source_inputs(source, limit):
+def source_inputs(source, limit, manifest):
     predictions = required_jsonl(source, "predictions.jsonl")
     statuses = required_jsonl(source, "statuses.jsonl")
-    path = source / "prompts/records.json"
-    require(path.is_file(), "Missing Helpfulness prompt snapshot; use a current v7 source")
-    prompts = indexed(load_json(path), "Helpfulness prompts")
+    prompts = indexed(baseline_prompts(source, manifest, template_material()), "Helpfulness prompts")
     records = []
     for idx in sorted(predictions)[:limit]:
         require(idx in prompts and idx in statuses, f"Missing Helpfulness source record idx={idx}")
@@ -63,7 +62,6 @@ def source_inputs(source, limit):
         require("prediction" in query, f"Missing baseline prediction field idx={idx}")
         records.append({
             "idx": idx, "sentence": query["sentence"],
-            "prompt_version": saved.get("prompt_version"),
             "prompts": deepcopy(saved.get("prompts")),
             "example_id_map": deepcopy(saved.get("example_id_map")),
             "retrieval": {"demonstrations": deepcopy(evidence["demonstrations"])},

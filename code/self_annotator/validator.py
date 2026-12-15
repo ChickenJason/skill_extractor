@@ -14,8 +14,10 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.config import load_annotation_run  # noqa: E402
+from common.run_contract import require_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
-    build_self_annotation_run_paths,
+    SelfAnnotationRunPaths,
     load_json,
     read_jsonl,
     resolve_project_path,
@@ -24,9 +26,12 @@ from common.io_utils import (  # noqa: E402
 
 
 def validate(config_path: Path, run_id: str) -> dict[str, Any]:
-    config = load_json(config_path)
-    paths = build_self_annotation_run_paths(PROJECT_ROOT, config["output"], run_id)
-    manifest = load_json(paths.manifest)
+    _, paths, manifest = load_annotation_run(PROJECT_ROOT, config_path, run_id)
+    return validate_outputs(paths, manifest)
+
+
+def validate_outputs(paths: SelfAnnotationRunPaths, manifest: dict[str, Any]) -> dict[str, Any]:
+    require_run(manifest, "self_annotation")
     if manifest.get("status") not in {"completed", "completed_with_errors"}:
         raise ValueError("Self-annotation run is not completed")
     compatibility = manifest.get("compatibility", {})
@@ -47,7 +52,7 @@ def validate(config_path: Path, run_id: str) -> dict[str, Any]:
     ):
         raise ValueError("Selected decisions do not carry the run identity contract")
     return {
-        "run_id": run_id,
+        "run_id": paths.root.name,
         "status": "valid",
         "records": len(decisions),
         "formal": len(annotations),

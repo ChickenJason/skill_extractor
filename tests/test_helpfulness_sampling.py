@@ -13,9 +13,12 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
+from common import checkpoint_log
+from tests.run_fixtures import header
+from common.sampling_lifecycle import GROUP
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from helpfulness_inference import AskQwen_helpfulness, core as helpful_core
-from helpfulness_inference.core import PROMPT_VERSION, build_prompts
+from helpfulness_inference.core import build_prompts
 from helpfulness_interaction import runner, sampling_runner, sources
 from trf_interaction import voting
 
@@ -45,9 +48,8 @@ def save_source(source, *, sentence="Use SQL .", demos=None):
         query = {"idx": idx, "sentence": sentence}
         evidence = {"demonstrations": deepcopy(demos)}
         records.append({**query, **build_prompts(query, evidence),
-                        "retrieval": evidence, "prompt_version": PROMPT_VERSION})
-    atomic_write_json(source / "manifest.json", {"compatibility": {
-        "prompt_version": PROMPT_VERSION,
+                        "retrieval": evidence})
+    atomic_write_json(source / "manifest.json", {**header(branch="helpfulness", records=records), "compatibility": {
         "model": {"name": "qwen-fake", "enable_thinking": False, "structured_output": True},
         "generation": {"temperature": 0, "max_tokens": 4096,
                        "timeout_seconds": 2, "max_retries": 1},
@@ -82,7 +84,7 @@ def resume_args(*extra):
 
 
 def group(result):
-    return Path(result.get("run_root", result.get("preview_root"))) / sampling_runner.GROUP
+    return Path(result.get("run_root", result.get("preview_root"))) / GROUP
 
 
 class FakeClient:
@@ -314,20 +316,19 @@ def test_shared_voting_integration(setup, sets, expected):
 @pytest.mark.parametrize("after_commit", [False, True])
 def test_checkpoint_interruption_and_output_rebuild(setup, monkeypatch, persisted, after_commit):
     _, source = setup
-    save = sampling_runner._save_checkpoints
+    save = checkpoint_log.append_jsonl
 
-    def interrupt(root, states):
-        finished = sum(s["status"] == "complete" for rows in states.values() for s in rows)
-        if finished == persisted:
+    def interrupt(path, row):
+        if row["sample_id"] == persisted:
             if after_commit:
-                save(root, states)
+                save(path, row)
             raise KeyboardInterrupt()
-        save(root, states)
+        save(path, row)
 
-    monkeypatch.setattr(sampling_runner, "_save_checkpoints", interrupt)
+    monkeypatch.setattr(checkpoint_log, "append_jsonl", interrupt)
     with pytest.raises(KeyboardInterrupt):
         runner.run(args(source, "--samples", "3"), client_factory=lambda **_: FakeClient())
-    monkeypatch.setattr(sampling_runner, "_save_checkpoints", save)
+    monkeypatch.setattr(checkpoint_log, "append_jsonl", save)
     retry = FakeClient()
     result = runner.run(resume_args(), client_factory=lambda **_: retry)
     assert not result["has_errors"]
@@ -361,6 +362,8 @@ def test_snapshot_ignores_unused_retrieval_metadata(setup):
                 demo["consistency"] = {"old_formula": "not used"}
 
     change_json(source / "prompts/records.json", mutate)
+    changed = load_json(source / "prompts/records.json")
+    change_json(source / "manifest.json", lambda m: m.update(header(branch="helpfulness", records=changed)))
     result = runner.run(args(source), preview=True)
     records = load_json(group(result).parent / "input_snapshot.json")["records"]
     assert all(set(demo) == {"idx", "sentence", "pseudo_annotation"}
@@ -490,7 +493,7 @@ def test_checkpoint_integrity_before_credentials(setup, monkeypatch, damage):
     "missing", None, "legacy description", {}, {"message": "failed"},
     {"stage": "unknown", "type": 42, "message": None},
 ])
-def test_resume_does_not_depend_on_error_details(setup, old_error):
+def test_resume_rejects_invalid_checkpoint_error(setup, old_error):
     _, source = setup
     result = runner.run(args(source, "--samples", "2"),
                         client_factory=lambda **_: FakeClient({1: RuntimeError("failed")}))
@@ -500,73 +503,35 @@ def test_resume_does_not_depend_on_error_details(setup, old_error):
         rows[0].pop("error")
     else:
         rows[0]["error"] = old_error
-    rows[1]["error"] = {"message": "stale diagnostic"}
     atomic_write_jsonl(path, rows)
-    retry = FakeClient()
-    assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
-    assert [len(m) for m in retry.messages] == [1, 3, 5]
-    saved = read_jsonl(path)
-    assert len(saved) == 2 and all(row["status"] == "complete" and row["error"] is None for row in saved)
-    assert saved[1]["prediction"] == rows[1]["prediction"]
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="checkpoint"):
+        runner.run(resume_args(), client_factory=lambda **_: pytest.fail("No calls"))
+    assert path.read_bytes() == before
 
 
-def test_frozen_inputs_work_without_template_or_pseudo_label_reaudit(setup, monkeypatch):
+def test_sampling_checks_live_stage3_before_retry(setup, monkeypatch):
     _, source = setup
-
-    def mutate(records):
-        for record in records:
-            record["prompt_version"] = "old-per-record-metadata"
-            record["prompts"]["stage1"] += "\nKeep this source wording."
-            record["prompts"]["stage2"] += "\nKeep this source wording too."
-            record["prompts"]["stage3"] = "An earlier preview template."
-            annotation = record["retrieval"]["demonstrations"][0]["pseudo_annotation"]
-            annotation["has_skill"] = False
-            annotation["spans"] = [{"text": "SQL"}, {"text": "SQL", "start": 999, "end": -1}]
-
-    change_json(source / "prompts/records.json", mutate)
-    stored = next(r for r in load_json(source / "prompts/records.json") if r["idx"] == 1)
-    monkeypatch.setattr(helpful_core, "build_prompts", lambda *a, **kw: pytest.fail("Template regeneration"))
-    monkeypatch.setattr(helpful_core, "_prompt_version", lambda *a: pytest.fail("Per-sample version check"))
     client = FakeClient({4: RuntimeError("retry")})
     result = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: client)
     assert result["has_errors"]
-    assert client.messages[0][0]["content"] == stored["prompts"]["stage1"]
-    assert client.messages[1][-1]["content"] == stored["prompts"]["stage2"]
-    assert 'Pseudo-label: ["SQL", "SQL"]' in client.messages[2][-1]["content"]
-    assert client.messages[2][-1]["content"] != stored["prompts"]["stage3"]
-
-    # A changed current renderer must not block resuming frozen Stage 1/2 text.
-    render = AskQwen_helpfulness.build_stage3_prompt
-    monkeypatch.setattr(AskQwen_helpfulness, "build_stage3_prompt",
-                        lambda *a, **kw: render(*a, **kw) + "\nUpdated renderer wording.")
-    change_json(group(result).parent / "input_snapshot.json",
-                lambda snapshot: snapshot["records"][0].pop("prompt_version"))
-    retry = FakeClient()
-    assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
-    assert [len(m) for m in retry.messages] == [1, 3, 5]
-    assert retry.messages[0][0]["content"] == stored["prompts"]["stage1"]
-    assert retry.messages[1][-1]["content"] == stored["prompts"]["stage2"]
-    assert retry.messages[2][-1]["content"].endswith("Updated renderer wording.")
+    root = group(result).parent
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    render = helpful_core.build_stage3_prompt
+    def changed(query, evidence, stage2=None):
+        return render(query, evidence, stage2) + (" updated" if stage2 is not None else "")
+    monkeypatch.setattr(helpful_core, "build_stage3_prompt", changed)
+    with pytest.raises(ValueError, match="new run-id"):
+        runner.run(resume_args(), client_factory=lambda **_: pytest.fail("No calls"))
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-def test_explicit_stage3_version_and_audited_conversation_still_check_compatibility(setup):
-    _, source = setup
-    record = load_json(source / "prompts/records.json")[0]
-    with pytest.raises(ValueError, match="Unsupported Helpfulness prompt version"):
-        helpful_core.build_stage3_prompt(record, record["retrieval"], prompt_version="unsupported")
-    record["prompt_version"] = "unsupported"
-    client = FakeClient()
-    with pytest.raises(ValueError, match="Unsupported Helpfulness prompt version"):
-        AskQwen_helpfulness.run_conversation(client, record, {"temperature": 0, "max_tokens": 4096})
-    assert client.messages == []
-
-
-@pytest.mark.parametrize("damage", ["version", "missing", "sentence", "empty_prompt", "mapping", "pseudo"])
+@pytest.mark.parametrize("damage", ["schema", "missing", "sentence", "empty_prompt", "mapping", "pseudo"])
 def test_bad_source_does_not_create_run(setup, damage):
     project, source = setup
     path = source / "prompts/records.json"
-    if damage == "version":
-        change_json(source / "manifest.json", lambda m: m["compatibility"].update(prompt_version="old"))
+    if damage == "schema":
+        change_json(source / "manifest.json", lambda m: m.update(schema_version=1))
     elif damage == "missing":
         path.unlink()
     else:
@@ -587,7 +552,7 @@ def test_bad_source_does_not_create_run(setup, damage):
 
 
 @pytest.mark.parametrize("field", [
-    "sampling_version", "prompt_version", "parser_version", "voting_version", "branch",
+    "sampling_version", "template_sha256", "parser_version", "voting_version", "branch",
 ])
 def test_resume_rejects_incompatible_manifest(setup, monkeypatch, field):
     _, source = setup
@@ -642,20 +607,19 @@ def test_powershell_forwards_zero_temperature_and_other_options(setup, tmp_path)
         shell, "-NoProfile", "-NonInteractive", "-File", str(script),
         "-RunId", "capture", "-HelpfulnessRun", str(source), "-Variant", "multi_sample",
         "-Scope", "all", "-Samples", "4", "-Temperature", "0", "-IouThreshold", "0.65",
-        "-Limit", "2", "-MaxTokens", "8192", "-Model", "custom", "-NoProgress",
+        "-Limit", "2", "-MaxTokens", "8192", "-Model", "custom", "-NoProgress", "-Workers", "4",
         "-PythonExecutable", str(capture),
     ], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     cli = json.loads(output.read_text(encoding="utf-8-sig"))
     parsed = runner.parse_args(cli[1:])
+    assert parsed.workers == 4
     assert parsed.samples == 4 and parsed.temperature == 0 and parsed.iou_threshold == 0.65
     assert parsed.limit == 2 and parsed.max_tokens == 8192 and parsed.model == "custom"
     assert parsed.no_progress and parsed.variant == "multi_sample" and parsed.scope == "all"
 
 
-def test_current_real_source_is_readable_without_retrieval():
-    source = PROJECT_ROOT / "output/helpfulness_inference/Helpfulness-1115-f1"
-    if not source.exists():
-        pytest.skip("Local source is unavailable")
-    records = sources.source_inputs(source, 1)
-    assert len(records) == 1 and records[0]["prompt_version"] == PROMPT_VERSION
+def test_current_source_is_readable_without_retrieval(setup):
+    _, source = setup
+    records = sources.source_inputs(source, 1, load_json(source / "manifest.json"))
+    assert len(records) == 1 and "prompt_version" not in records[0]

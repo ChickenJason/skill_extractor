@@ -1,6 +1,6 @@
 # extractor-1030 的 TRF 处理流程
 
-TRF 基线已保存的三阶段结果可通过独立的 [证据交互与多轮自我反思模块](trf_interaction.md) 继续处理。`self_reflection` 保留完整历史，每轮重新执行三个 Stage，支持指定反思次数、保存每轮结果和逐 Stage 恢复；单独全量反思只需 TRF 来源。另有接收 Helpfulness 示例证据或证据加候选答案的两种模式。全部模式支持全量/分歧范围，输出独立保存到 `output/trf_interaction/<run-id>/`；初始基线不重跑。
+TRF 基线可用于[证据交互与多轮自我反思](trf_interaction.md)。`self_reflection` 固定本题的示例、TRF 和目标句，每阶段只发送固定前缀、最新结构化结果与当前任务。每轮先复核候选技能，再推断并校验目标 TRF，最后标注跨度。逐阶段保存断点，最终预测取最后一轮。独立全量反思只需 TRF 来源，分歧筛选和两种证据交互还需要 Helpfulness。输出位于 `output/trf_interaction/<run-id>/`。
 
 ## 总体流程
 
@@ -20,16 +20,16 @@ output/trf_inference/<run-id>/
         └─ process.jsonl：idx、检索/TRF 证据、三轮响应与解析
 ```
 
-TRF 原始输入模式仍调用公共 Python 检索接口；`--retrieval-input` 模式读取已固定的近邻、入选示例及其向量，随后只在 TRF 模块内匹配 top-k TRF。旧 `trf_inference.ranking` 导入路径保留为公共排序模块的兼容导出。TRF 与 Helpfulness 共用 Stage 1 技能词初判提示词和 Stage 3 单字段跨度解析；各自的 Stage 2 保持原有任务。Stage 1、2 及逐句输出形状保持不变；Stage 3 增加共用边界说明。新运行的 TRF 提示词版本为 `skill-trf-three-stage-v4-boundary-guidance`；v1–v3 的旧运行不能用 `--resume`，需使用新 run-id。公共结果和两分支复用命令见 [公共检索说明](demo_retrieval.md)。
+TRF 原始输入模式仍调用公共 Python 检索接口；`--retrieval-input` 模式读取已固定的近邻、入选示例及其向量，随后只在 TRF 模块内匹配 top-k TRF。排序逻辑位于 `demo_retrieval.ranking`。TRF 与 Helpfulness 共用 Stage 1 初判提示词和 Stage 3 单字段跨度解析。TRF 的 Stage 3 模板直接包含边界说明。两分支的共用命令见[公共检索说明](demo_retrieval.md)。
 
 ### 离线快照与提示词预览
 
 ```powershell
-$shared = @("--retrieval-input", "output/demo_retrieval/skill-1106-shared-v1", `
+$shared = @("--retrieval-input", "output/demo_retrieval/skill-shared", `
   "--test-set", "data/raw/synthetic_jd_sentences_100.json")
 python .\code\trf_inference\preview.py --run-id trf-preview @shared `
-  --trf-input output/TRF/extractor-1031/trf.json `
-  --trf-embeddings output/context_embeddings/extractor-1031_trf.pkl --limit 1
+  --trf-input output/TRF/skill-annotations/trf.json `
+  --trf-embeddings output/context_embeddings/skill-annotations_trf.pkl --limit 1
 ```
 
 预览写入 `output/trf_inference/.previews/<run-id>/prompts/records.json`，不读取在线凭据。在线单条验证把 `preview.py` 换成 `runner.py` 并使用新的 run-id；需要 `DASHSCOPE_API_KEY` 与 `DASHSCOPE_BASE_URL`。快照模式不混传 `--example-set`、`--decisions` 或句子向量路径；省略的检索参数沿用快照，显式冲突会报错。
@@ -53,9 +53,9 @@ python .\code\trf_inference\preview.py --run-id trf-preview @shared `
 
 **输出**
 
-- 本项目现有文件：`output/TRF/extractor-1031/trf.json`。
+- 输出路径示例为 `output/TRF/skill-annotations/trf.json`。
 
-**路径说明：** 直接运行 `python code/extract_trf.py` 时，脚本默认写入 `output/TRF/self-annotator-0921/trf.json`；本页快照示例使用已有的 `extractor-1031` 词表。推理入口不设置词表默认路径。若要重新生成已有词表文件，须显式指定 `--output`；操作前应另存现有产物。
+运行 `python code/extract_trf.py --run-id skill-annotations`，读取同名自标注运行的决策。若使用其他数据集，须指定对应的 `--input`。推理时显式传入新词表与对应向量。
 
 ## 2. 将句子和 TRF 向量化
 
@@ -65,7 +65,7 @@ python .\code\trf_inference\preview.py --run-id trf-preview @shared `
 
 - 示例句子：`data/raw/skill_sentences.json`
 - 查询句子：`data/raw/synthetic_jd_sentences_100.json`
-- TRF 词：`output/TRF/extractor-1031/trf.json`
+- TRF 词：`output/TRF/skill-annotations/trf.json`
 
 **输出**
 
@@ -96,15 +96,14 @@ python .\code\trf_inference\preview.py --run-id trf-preview @shared `
 一个字典变量，记录了：
 - demos：示例句子，
 - quaries：测试句子，
-- demo_vextors：示例句子向量，
+- demo_vectors：示例句子向量，
 - query_vectors：测试句子向量，
 - trf_vectors：TRF 向量，
 - trf_words：按 TRF 排名排列的词
 
-
 ## 4. 为每条查询检索示例：先 50 条，再 16 条
 
-**代码：** `code/demo_retrieval/ranking.py` 的 `score_decision()`、`score_span_sets()`、`rank_examples()`；公共 `core.py` 准备示例池并检索。TRF 的旧导入路径继续可用。
+[公共检索模块](code/demo_retrieval/core.py) 准备示例池并检索。TRF 和 Helpfulness 统一从 [demo_retrieval.ranking](code/demo_retrieval/ranking.py) 导入评分和排序函数。
 
 **输入**
 
@@ -191,7 +190,6 @@ $
 
 **最终排序与输出**
 
-
 ## 5. 为每条入选示例匹配 top-5 TRF
 
 **代码：** `core.py` 的 `retrieve()` 后半部分。
@@ -216,6 +214,32 @@ $
 
 - 当前的目标句
 - 和当前目标句最相似的16个例句以及对应的5个TRF词。
+
+### 并发推理
+
+在 `scripts/trf_inference/run.ps1` 的运行命令中加 `-Workers 4`（Python 为 `--workers 4`），最多同时处理 4 条句子。并发数须为正整数，每次省略时使用 1。每个工作线程复用独立客户端，每句从空对话开始，依次执行三个阶段。离线预览不创建线程池。
+
+以下示例在项目根目录执行。恢复时保留原有运行 ID 和输入参数即可调整并发数。
+
+```powershell
+$trfParams = @{
+    RunId = "TRF-parallel-$(Get-Date -Format yyyyMMdd-HHmmss)"
+    ExampleSet = "data/raw/skill_sentences.json"
+    TestSet = "data/raw/skill_sentences.json"
+    Decisions = "output/self_annotator/skill-annotations/selected/decisions.jsonl"
+    TrfInput = "output/TRF/skill-annotations/trf.json"
+    TrfEmbeddings = "output/context_embeddings/skill-annotations_trf.pkl"
+    RankingRule = "span_f1"
+}
+.\scripts\trf_inference\run.ps1 @trfParams -Workers 4
+
+# 如需恢复，使用同一组参数
+.\scripts\trf_inference\run.ps1 @trfParams -Resume -Workers 2
+```
+
+主线程按完成顺序将每句尝试追加到 `attempts.jsonl` 并同步到磁盘。按 Ctrl+C 后停止分派新任务，等待在途请求结束并提交已完成的对话。正常结束或安全中断时才按 idx 排序生成四份逐句结果和汇总，运行中请看终端或日志。使用 `-Resume` 跳过已保存的成功句子，其余句子从 Stage 1 重试。运行目录已存在时须使用 `-Resume` 或指定新 Run ID。详见[基线断点恢复](README.md#trf-和-helpfulness-基线断点恢复)。
+
+`manifest.json` 的 `performance` 汇总最近一次有待处理任务的在线执行，记录并发上限 `workers`、实际耗时 `elapsed_seconds`、成功与失败任务数 `completed_tasks` 和 `failed_tasks`、处理速度 `tasks_per_minute`、各阶段平均请求耗时 `stage_latency_ms`、已知额外重试次数 `retry_count` 和接口报告的 `total_tokens`。恢复时按本次执行重新统计，已全部完成则保留上次统计。基线跨次用量见 `summary.json` 的 `usage_all_attempts`。终端进度包括预计剩余时间，使用 `-NoProgress` 可关闭。
 
 ### Stage 1：初步找出可能的 Skill 词
 
@@ -317,8 +341,8 @@ Target sentence: "On weeks when the numbers disagree, you'll use SQL to trace th
 | `predictions.jsonl` | `idx`、`sentence`、`prediction`                                                 | 最终结果。有技能时例如 `{"has_skill": true, "spans": [{"text": "SQL", "start": 0, "end": 3}]}`；偏移为从 0 开始、右端不包含的字符区间。无技能时为 `{"has_skill": false, "spans": []}`。 |
 | `prompts.jsonl`     | `idx`、`prompts`                                                                  | `prompts` 含 `stage1`、`stage2`、`stage3` 三段实际生成的提示词。                                                                                                                    |
 | `statuses.jsonl`    | `idx`、`status`、`error`                                                        | 成功为 `complete` 且 `error=null`；格式校验失败为 `format_error`，请求失败为 `request_error`，错误对象记录失败阶段、类型和原因；尚未调用模型的查询为 `pending`。                    |
-| `process.jsonl`     | `idx`、`prompt_version`、`retrieval`、`responses`、`parsed`、`created_at` | 保存检索证据、三轮原始模型响应和各轮解析结果；`responses` 与 `parsed` 均按 `stage1`、`stage2`、`stage3` 分组。                                                                    |
+| `process.jsonl`     | `idx`、`retrieval`、`responses`、`parsed`、`created_at` | 保存检索证据、三轮原始模型响应和各轮解析结果；`responses` 与 `parsed` 均按 `stage1`、`stage2`、`stage3` 分组。                                                                    |
 
 例如，对上文的查询 `idx=1`，若 Stage 3 返回含 `<skill>SQL</skill>` 的完整原句，`predictions.jsonl` 的预测为 `{"has_skill": true, "spans": [{"text": "SQL", "start": 47, "end": 50}]}`。只有 Stage 3 的解析结果会进入 `prediction`；Stage 1 和 Stage 2 的原始回答保存在 `process.jsonl`。
 
-同一目录还包含 `summary.json`（查询数、各状态数量、尝试次数、成功阶段调用次数及所有尝试累计的 token 用量）、`manifest.json`（运行配置、输入路径、模型和运行状态），以及内部提示词快照 `prompts/records.json`。TRF 推理不计算或校验 SHA-256。新运行不生成综合 `results.jsonl`；不带 `--resume` 再次使用同一 run-id 会覆盖旧生成文件并全量推理，带 `--resume` 则仅对当前 v4 版本比较提示词快照及关键参数后补跑未完成项。旧版本（包括历史 dry-run）不能续跑；旧版本的独立提示词文件已从 `output/` 清除，其他运行结果保留。请使用新 run-id。
+同一目录还包含 `summary.json`（查询数、各状态数量、尝试次数、成功阶段调用次数及所有尝试累计的 token 用量）、`manifest.json`（运行配置、输入路径、模型和运行状态），以及内部提示词快照 `prompts/records.json`。新建运行须使用新 Run ID。加 `--resume` 后，程序核对运行格式、模板与快照的 SHA-256，并用原始输入重新生成提示词。校验通过后才恢复未完成的查询。

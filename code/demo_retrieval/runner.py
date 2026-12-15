@@ -21,9 +21,9 @@ from demo_retrieval.snapshot import effective_parameters, save_snapshot  # noqa:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--retrieval-id", "--run-id", dest="retrieval_id", required=True)
-    parser.add_argument("--example-set", "--demo-input", dest="demo_input", required=True)
-    parser.add_argument("--test-set", "--query-input", dest="query_input", required=True)
+    parser.add_argument("--retrieval-id", required=True)
+    parser.add_argument("--example-set", dest="demo_input", required=True)
+    parser.add_argument("--test-set", dest="query_input", required=True)
     parser.add_argument(
         "--decisions", help="Override automatic latest completed matching self-annotation run"
     )

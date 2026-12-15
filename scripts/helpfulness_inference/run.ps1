@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$RunId,
-    [Alias("DemoInput")][string]$ExampleSet,
-    [Parameter(Mandatory = $true)][Alias("QueryInput")][string]$TestSet,
+    [string]$ExampleSet,
+    [Parameter(Mandatory = $true)][string]$TestSet,
     [string]$Decisions,
     [string]$RetrievalInput,
     [string]$DemoEmbeddings,
@@ -16,7 +16,8 @@ param(
     [string]$Config,
     [switch]$Resume,
     [switch]$NoProgress,
-    [string]$PythonExecutable = "python"
+    [string]$PythonExecutable = "python",
+    [ValidateRange(1, 2147483647)][Nullable[int]]$Workers
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,6 +45,7 @@ if ($null -ne $Neighbors) { $Cli += @("--neighbors", "$Neighbors") }
 if ($null -ne $Examples) { $Cli += @("--examples", "$Examples") }
 if ($RankingRule) { $Cli += @("--ranking-rule", $RankingRule) }
 if ($null -ne $Limit) { $Cli += @("--limit", "$Limit") }
+if ($null -ne $Workers) { $Cli += @("--workers", "$Workers") }
 if ($null -ne $MaxTokens) { $Cli += @("--max-tokens", "$MaxTokens") }
 if ($Resume) { $Cli += "--resume" }
 if ($NoProgress) { $Cli += "--no-progress" }

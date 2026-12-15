@@ -1,11 +1,11 @@
 """Freeze both inference runs without importing either branch's retrieval machinery."""
 
-from copy import deepcopy
 import math
 from pathlib import Path
 
 from common.io_utils import load_json, read_jsonl
-from bidirectional_interaction.prompts import BRANCHES, STAGES, canonical_prediction, require
+from common.run_contract import read_baseline
+from bidirectional_interaction.prompts import BRANCHES, STAGES, build_task, canonical_prediction, require
 
 
 def indexed(rows, label):
@@ -42,85 +42,72 @@ def validate_settings(settings):
             "Invalid generation bounds")
 
 
-def validate_record(record):
-    sentence = record.get("sentence")
-    require(type(record.get("idx")) is int and isinstance(sentence, str) and bool(sentence.strip()),
-            "Invalid query")
-    require("<skill>" not in sentence and "</skill>" not in sentence,
-            "Target sentence contains reserved Skill tags")
-    require(isinstance(record.get("branches"), dict) and set(record["branches"]) == set(BRANCHES),
-            "Missing source branch")
-    for branch in BRANCHES:
-        source = record["branches"][branch]
-        require(source["status"] in ("complete", "pending", "request_error", "format_error"),
-                f"Unknown {branch} source status")
-        if source["status"] != "complete":
-            require(source["history"] == [] and source["prediction"] is None,
-                    "Incomplete source has a history or prediction")
-            continue
-        require(source["error"] is None, "Completed source contains an error")
-        canonical_prediction(sentence, source["prediction"])
-        history = source["history"]
-        require(isinstance(history, list) and len(history) == 6, "Missing three-stage history")
-        for i, message in enumerate(history):
-            require(isinstance(message, dict) and message.get("role") == ("user" if i % 2 == 0 else "assistant")
-                    and isinstance(message.get("content"), str), "Invalid three-stage message")
-            require(i % 2 == 1 or bool(message["content"].strip()), "Empty original prompt")
-    require(type(record.get("eligible")) is bool and record["eligible"] == all(
-        record["branches"][b]["status"] == "complete" for b in BRANCHES), "Invalid eligibility")
-
-
 def _load_source(root, branch):
-    manifest = load_json(root / "manifest.json")
+    """Read the run once. Only index alignment is global to all samples."""
+    manifest = read_baseline(root, branch)
     compatibility = manifest["compatibility"]
-    settings = {key: deepcopy(compatibility[key]) for key in ("model", "generation")}
+    settings = {key: compatibility[key] for key in ("model", "generation")}
     validate_settings(settings)
     predictions = required_jsonl(root, "predictions.jsonl")
     statuses = required_jsonl(root, "statuses.jsonl")
     process = required_jsonl(root, "process.jsonl")
-    # Helpfulness's actual Stage 3 prompt includes runtime ratings and is stored here.
+    # Helpfulness's actual Stage 3 prompt includes runtime ratings.
     prompts = (indexed(load_json(root / "prompts/records.json"), "TRF prompt snapshot")
                if branch == "trf" else required_jsonl(root, "prompts.jsonl"))
     require(bool(predictions) and predictions.keys() == statuses.keys() == process.keys() == prompts.keys(),
             f"{branch}: source query sets differ or are empty")
-    states = {}
-    for idx, query in predictions.items():
-        status = statuses[idx]["status"]
-        history, prediction = [], None
-        if status == "complete":
-            if "sentence" in prompts[idx]:
-                require(prompts[idx]["sentence"] == query["sentence"], "Prompt sentence differs")
-            prediction = canonical_prediction(query["sentence"], query["prediction"])
-            for stage in STAGES:
-                prompt = prompts[idx]["prompts"][stage]
-                require(isinstance(prompt, str) and bool(prompt.strip()),
-                        f"{branch} idx={idx}: missing actual {stage} prompt; rerun inference")
-                response = process[idx]["responses"][stage]["content"]
-                history.extend([{"role": "user", "content": prompt},
-                                {"role": "assistant", "content": response}])
-        states[idx] = {"status": status, "error": statuses[idx].get("error"),
-                       "prediction": prediction, "history": history}
-    metadata = {"path": str(root.resolve()), "run_id": manifest.get("run_id"),
-                "prompt_version": compatibility.get("prompt_version"),
-                "parser_version": compatibility.get("parser_version")}
-    return predictions, states, settings, metadata
+    return {
+        "predictions": predictions, "statuses": statuses, "process": process, "prompts": prompts,
+        "settings": settings, "provider": manifest["provider"]["resolved"],
+        "metadata": {"path": str(root.resolve()), "run_id": manifest.get("run_id"),
+                     "parser_version": compatibility.get("parser_version")},
+    }
+
+
+def _freeze_branch(source, branch, idx, sentence):
+    status_row = source["statuses"][idx]
+    status = status_row.get("status")
+    require(status in ("complete", "pending", "request_error", "format_error"),
+            f"Unknown {branch} source status idx={idx}")
+    result = {"status": status, "error": status_row.get("error"), "prediction": None,
+              "prefix": [], "task": ""}
+    if status != "complete":
+        return result
+
+    require(result["error"] is None, f"Completed {branch} source contains an error idx={idx}")
+    prompts = source["prompts"][idx]
+    require(prompts.get("sentence", sentence) == sentence, f"Prompt sentence differs idx={idx}")
+    result["prediction"] = canonical_prediction(sentence, source["predictions"][idx].get("prediction"))
+    responses = source["process"][idx]["responses"]
+    for stage in STAGES:
+        prompt = prompts["prompts"].get(stage)
+        response = responses.get(stage, {}).get("content")
+        require(isinstance(prompt, str) and prompt.strip() and isinstance(response, str),
+                f"{branch} idx={idx}: missing actual {stage} prompt or response; rerun inference")
+        result["prefix"].extend([{"role": "user", "content": prompt},
+                                 {"role": "assistant", "content": response}])
+    result["task"] = build_task(branch, sentence)
+    return result
 
 
 def freeze_sources(trf_root: Path, helpfulness_root: Path, limit=None):
-    loaded = {branch: _load_source(root, branch) for branch, root in
-              (("trf", trf_root), ("helpfulness", helpfulness_root))}
-    queries = loaded["trf"][0]
-    require(queries.keys() == loaded["helpfulness"][0].keys(), "Source query sets differ")
+    loaded = {"trf": _load_source(trf_root, "trf"),
+              "helpfulness": _load_source(helpfulness_root, "helpfulness")}
+    queries = loaded["trf"]["predictions"]
+    peers = loaded["helpfulness"]["predictions"]
+    require(queries.keys() == peers.keys(), "Source query sets differ")
+    provider = loaded["trf"]["provider"]
+    require(provider == loaded["helpfulness"]["provider"],
+            "Bidirectional branches must use the same chat provider")
     records = []
-    for idx in sorted(queries):
-        sentence = queries[idx]["sentence"]
-        require(sentence == loaded["helpfulness"][0][idx]["sentence"],
-                f"Source sentences differ idx={idx}")
-        branches = {branch: loaded[branch][1][idx] for branch in BRANCHES}
-        record = {"idx": idx, "sentence": sentence, "branches": branches,
-                  "eligible": all(state["status"] == "complete" for state in branches.values())}
-        validate_record(record)
-        records.append(record)
-    return ({"records": records[:limit] if limit is not None else records},
-            {branch: loaded[branch][2] for branch in BRANCHES},
-            {branch: loaded[branch][3] for branch in BRANCHES})
+    for idx in sorted(queries)[:limit]:
+        sentence = queries[idx].get("sentence")
+        require(isinstance(sentence, str) and sentence.strip(), f"Invalid sentence idx={idx}")
+        require(sentence == peers[idx].get("sentence"), f"Source sentences differ idx={idx}")
+        require("<skill>" not in sentence and "</skill>" not in sentence,
+                f"Target sentence contains reserved Skill tags idx={idx}")
+        branches = {b: _freeze_branch(loaded[b], b, idx, sentence) for b in BRANCHES}
+        records.append({"idx": idx, "sentence": sentence, "branches": branches,
+                        "eligible": all(state["status"] == "complete" for state in branches.values())})
+    return ({"records": records}, {b: loaded[b]["settings"] for b in BRANCHES},
+            {b: loaded[b]["metadata"] for b in BRANCHES}, provider)

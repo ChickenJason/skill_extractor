@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from common.run_contract import RUN_SCHEMA
 from common.io_utils import atomic_write_json, load_json, utc_now
 from demo_retrieval.core import (
     CLOSE_TAG, OPEN_TAG, load_sentences, retrieve, validate_pseudo_annotation,
@@ -13,7 +14,6 @@ from demo_retrieval.core import (
 from demo_retrieval.ranking import RANKING_RULES, RANKING_VERSION
 
 
-SCHEMA_VERSION = 1
 TIE_BREAK = "score_desc, similarity_desc, idx_asc"
 FILES = ("manifest.json", "records.json", "selected_vectors.json")
 
@@ -49,7 +49,7 @@ def save_snapshot(
     selected_ids = {item["idx"] for record in records for item in record["demonstrations"]}
     vectors = {str(idx): list(inputs["demo_vectors"][idx]) for idx in sorted(selected_ids)}
     stable_manifest = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": RUN_SCHEMA, "mode": "retrieval",
         "ranking_version": RANKING_VERSION,
         "parameters": {**params, "tie_break": TIE_BREAK},
         "sources": {key: str(path.resolve()) for key, path in sorted(sources.items())},
@@ -58,17 +58,7 @@ def save_snapshot(
         "vector_dimension": inputs["dimension"],
         "same_dataset": inputs["same_dataset"],
     }
-    existing = [root / name for name in FILES]
-    if any(path.exists() for path in existing):
-        if not all(path.is_file() for path in existing):
-            raise FileExistsError(f"Incomplete retrieval snapshot already exists: {root}")
-        old_manifest = load_json(existing[0])
-        old_stable = {key: value for key, value in old_manifest.items() if key != "created_at"}
-        if (old_stable != stable_manifest or load_json(existing[1]) != records
-                or load_json(existing[2]) != vectors):
-            raise FileExistsError(f"Retrieval snapshot ID already contains different data: {root}")
-        return old_manifest
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "records.json", records)
     atomic_write_json(root / "selected_vectors.json", vectors)
     manifest = {**stable_manifest, "created_at": utc_now()}
@@ -111,7 +101,8 @@ def load_snapshot(
     if not all((root / name).is_file() for name in FILES):
         raise FileNotFoundError(f"Retrieval snapshot is missing required files: {root}")
     manifest = load_json(root / "manifest.json")
-    if (not isinstance(manifest, dict) or manifest.get("schema_version") != SCHEMA_VERSION
+    if (not isinstance(manifest, dict) or manifest.get("schema_version") != RUN_SCHEMA
+            or manifest.get("mode") != "retrieval"
             or manifest.get("ranking_version") != RANKING_VERSION):
         raise ValueError("Unsupported retrieval snapshot structure or ranking version")
     if (not isinstance(manifest.get("sources"), dict)

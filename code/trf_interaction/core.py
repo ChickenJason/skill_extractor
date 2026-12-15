@@ -6,10 +6,8 @@ from copy import deepcopy
 import json
 from typing import Any
 
-from common.skill_prompts import ensure_trf_stage3_boundary_guidance
+from common.skill_prompts import TRF_STAGE3_BOUNDARY_GUIDANCE
 
-SCHEMA_VERSION = 2
-PROMPT_VERSION = "skill-trf-interaction-v6-boundary-guidance"
 VARIANTS = ("evidence", "evidence_answer", "self_reflection")
 SCOPES = ("all", "disagree")
 STAGES = ("stage1", "stage2", "stage3")
@@ -132,29 +130,54 @@ def build_stage4_prompt(record: dict[str, Any], variant: str) -> str:
     )
 
 
+def build_reflection_prefix(record: dict[str, Any]) -> str:
+    demonstrations = record["trf"]["demonstrations"]
+    if not isinstance(demonstrations, list):
+        raise ValueError(f"Missing TRF examples idx={record['idx']}")
+    blocks = []
+    for position, demo in enumerate(demonstrations, 1):
+        if not isinstance(demo, dict):
+            raise ValueError(f"Invalid TRF example idx={record['idx']} example={position}")
+        sentence, trfs = demo.get("sentence"), demo.get("trfs")
+        if (not isinstance(sentence, str) or not sentence.strip() or not isinstance(trfs, list)
+                or any(not isinstance(item, dict) or not isinstance(item.get("word"), str)
+                       or not item["word"].strip() for item in trfs)):
+            raise ValueError(f"Invalid TRF example idx={record['idx']} example={position}")
+        blocks.append(
+            f"Example {position}: {json.dumps(sentence, ensure_ascii=False)}\n"
+            f"TRFs: {json.dumps([item['word'] for item in trfs], ensure_ascii=False)}"
+        )
+    examples = "\n".join(blocks) or "No examples are available."
+    return (
+        "Self-reflection. Update your judgments from the latest structured results in the "
+        "workspace; do not review a full preceding conversation. Skill is the only label. "
+        "The examples contain vector-matched TRFs. Treat them as fallible retrieval cues "
+        "for Skill extraction.\n"
+        + examples + "\n"
+        + f"Target sentence: {json.dumps(record['sentence'], ensure_ascii=False)}"
+    )
+
+
 def build_reflection_prompts(record: dict[str, Any], round_number: int) -> dict[str, str]:
     if type(round_number) is not int or round_number < 1:
         raise ValueError("Reflection round must be a positive integer")
     if not record["trf_eligible"]:
         raise ValueError("Cannot reflect on an incomplete TRF source")
-    common = (
-        f"Self-reflection round {round_number}. Review the preceding conversation; "
-        "retain or revise earlier judgments as warranted.\n"
-    )
+    heading = f"Self-reflection round {round_number}.\n"
     tasks = {
         "stage1": "Reassess possible Skill terms in the target; check for omissions and "
-                  "non-skill text previously included. Skill is the only label.\n",
-        "stage2": "Using this round's Stage 1 assessment and the examples below, reassess "
-                  "relevant TRFs; remove irrelevant cues and check for omissions. "
-                  "TRFs are retrieval cues, not verified Skill spans.\n",
-        "stage3": "Using this round's Stage 1 assessment and Stage 2 TRFs, recheck missing "
-                  "skills, incorrect labels and span boundaries. Skill is the only label.\n",
+                  "non-skill text previously included.\n",
+        "stage2": "Using this round's Stage 1 assessment and the fixed examples, reassess relevant TRFs "
+                  "for the target sentence. Reconsider earlier cues, remove irrelevant ones and "
+                  "check for omissions.\n",
+        "stage3": "Using this round's Stage 1 assessment and the target TRFs in the workspace, "
+                  "recheck missing skills, incorrect labels and span boundaries.\n",
     }
     outputs = {
         "stage1": 'Return only JSON with exactly has_skill (boolean) and skills (string array). '
                   'has_skill must equal whether skills is nonempty; no skills: '
                   '{"has_skill":false,"skills":[]}. No explanation.\n',
-        "stage2": 'Return only JSON with exactly trfs (string array), e.g. {"trfs":["term"]}; '
+        "stage2": 'Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["term"]}; '
                   'use {"trfs":[]} if none. No explanation.\n',
         "stage3": 'Return only JSON with exactly annotated_sentence (string). Copy the entire '
                   'target and only insert <skill>...</skill> around Skill spans. Tags must be '
@@ -162,16 +185,8 @@ def build_reflection_prompts(record: dict[str, Any], round_number: int) -> dict[
                   'including spaces, punctuation and case; removing tags must reproduce the '
                   'target exactly. If no Skill, return the full untagged sentence. No explanation.\n',
     }
-    # Reuse frozen example data without repeating the original task/output instructions.
-    examples = "\n".join(
-        f"Example {position}: {json.dumps(demo['sentence'], ensure_ascii=False)}\n"
-        f"TRFs: {json.dumps([item['word'] for item in demo['trfs']], ensure_ascii=False)}"
-        for position, demo in enumerate(record["trf"]["demonstrations"], 1)
-    ) or "No examples are available."
-    prompts = {stage: common + tasks[stage] + (examples + "\n" if stage == "stage2" else "")
-            + outputs[stage] + f"Target sentence: {json.dumps(record['sentence'], ensure_ascii=False)}"
-            for stage in STAGES}
-    prompts["stage3"] = ensure_trf_stage3_boundary_guidance(prompts["stage3"])
+    prompts = {stage: heading + tasks[stage] + outputs[stage] for stage in STAGES}
+    prompts["stage3"] = TRF_STAGE3_BOUNDARY_GUIDANCE + prompts["stage3"]
     return prompts
 
 
@@ -181,5 +196,5 @@ def prompt_record(record: dict[str, Any], group: str) -> dict[str, Any]:
     prompt = build_stage4_prompt(record, group.rsplit("_", 1)[0]) if status == "pending" else None
     messages = deepcopy(record["trf_history"]) + [{"role": "user", "content": prompt}] if prompt else []
     return {"idx": record["idx"], "sentence": record["sentence"],
-            "prompt_version": PROMPT_VERSION, "scheduled_status": status,
+            "scheduled_status": status,
             "prompts": {"stage4": prompt}, "messages": messages}

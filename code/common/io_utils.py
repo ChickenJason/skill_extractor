@@ -157,11 +157,6 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def default_run_id(prefix: str = "qwen") -> str:
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return f"{prefix}-{timestamp}"
-
-
 def resolve_project_path(project_root: Path, value: str | Path) -> Path:
     path = Path(value)
     return path if path.is_absolute() else project_root / path

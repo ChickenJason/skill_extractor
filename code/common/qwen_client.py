@@ -79,6 +79,19 @@ def _object_value(value: Any, name: str, default: Any = None) -> Any:
     return getattr(value, name, default)
 
 
+def _usage_value(usage: Any) -> dict[str, int]:
+    details = _object_value(usage, "prompt_tokens_details")
+    cached = _object_value(details, "cached_tokens")
+    if cached is None:
+        cached = _object_value(usage, "cached_tokens", 0)
+    return {
+        "prompt_tokens": int(_object_value(usage, "prompt_tokens", 0) or 0),
+        "completion_tokens": int(_object_value(usage, "completion_tokens", 0) or 0),
+        "total_tokens": int(_object_value(usage, "total_tokens", 0) or 0),
+        "cached_tokens": int(cached or 0),
+    }
+
+
 def _safe_error_text(error: BaseException, api_key: str) -> str:
     text = str(error)
     return text.replace(api_key, "<redacted>") if api_key else text
@@ -142,6 +155,13 @@ class QwenClient:
                 max_retries=0,
             )
         return self._client
+
+    def close(self) -> None:
+        """Release an initialized HTTP client without triggering lazy creation."""
+        close = getattr(self._client, "close", None)
+        if callable(close):
+            close()
+        self._client = None
 
     def _retry(self, operation: Callable[[], T], operation_name: str) -> tuple[T, int]:
         delay = self.settings.retry_initial_seconds
@@ -221,11 +241,7 @@ class QwenClient:
             )
         content = _object_value(message, "content", "") or ""
         usage = _object_value(response, "usage")
-        usage_value = {
-            "prompt_tokens": _object_value(usage, "prompt_tokens", 0) or 0,
-            "completion_tokens": _object_value(usage, "completion_tokens", 0) or 0,
-            "total_tokens": _object_value(usage, "total_tokens", 0) or 0,
-        }
+        usage_value = _usage_value(usage)
         return {
             "content": content,
             "finish_reason": _object_value(choice, "finish_reason"),

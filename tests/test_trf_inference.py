@@ -3,10 +3,13 @@ from __future__ import annotations
 import io
 import json
 import pickle
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event, get_ident
 from unittest.mock import patch
 
 
@@ -15,13 +18,17 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from tests.run_fixtures import header
+from common.run_contract import RUN_SCHEMA
 from common.io_utils import read_jsonl, sha256_file  # noqa: E402
-from trf_inference import AskQwen_trf, core, export_run, ranking, runner  # noqa: E402
+from common import inference_outputs, qwen_runtime, skill_spans
+from demo_retrieval import core as retrieval, ranking
+from trf_inference import AskQwen_trf, core, runner  # noqa: E402
 
 
 FIXTURE_PATHS = {
     "demo_input": "data/raw/skill_sentences.json",
-    "decisions": "output/self_annotator/self-annotator-0921/selected/decisions.jsonl",
+    "decisions": "output/self_annotator/annotation-fixture/selected/decisions.jsonl",
     "demo_embeddings": "output/context_embeddings/skill_sentences.pkl",
     "query_input": "data/raw/synthetic_jd_sentences_100.json",
     "query_embeddings": "output/context_embeddings/synthetic_jd_sentences_100.pkl",
@@ -108,25 +115,25 @@ class TrfCoreTests(unittest.TestCase):
                 {"idx": 3, "sentence": "third", "label": "SECRET"},
                 {"idx": 1, "sentence": "first", "gold_spans": ["SECRET"]},
             ])
-            records = core.load_sentences(source)
+            records = retrieval.load_sentences(source)
             self.assertEqual(records, [
                 {"idx": 1, "sentence": "first"}, {"idx": 3, "sentence": "third"}
             ])
             embeddings = root / "embeddings.pkl"
             write_pickle(embeddings, {3: [0, 1], 1: [1, 0]})
-            vectors, dim = core.load_embeddings(embeddings, {1, 3}, name="test")
+            vectors, dim = retrieval.load_embeddings(embeddings, {1, 3}, name="test")
             self.assertEqual(dim, 2)
             self.assertEqual(vectors[1], (1.0, 0.0))
             for bad in ({1: [1, 0]}, {1: [1, 0], 3: [0, 1], 4: [1, 1]}):
                 write_pickle(embeddings, bad)
                 with self.assertRaisesRegex(ValueError, "align"):
-                    core.load_embeddings(embeddings, {1, 3}, name="test")
+                    retrieval.load_embeddings(embeddings, {1, 3}, name="test")
             write_pickle(embeddings, {True: [1, 0], 3: [0, 1]})
             with self.assertRaisesRegex(ValueError, "wrong type"):
-                core.load_embeddings(embeddings, {1, 3}, name="test")
+                retrieval.load_embeddings(embeddings, {1, 3}, name="test")
             write_json(source, [{"idx": 1, "sentence": "a"}, {"idx": 1, "sentence": "b"}])
             with self.assertRaisesRegex(ValueError, "duplicate idx"):
-                core.load_sentences(source)
+                retrieval.load_sentences(source)
 
     def test_decision_alignment_and_consistency_formula(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -137,23 +144,23 @@ class TrfCoreTests(unittest.TestCase):
             digest = sha256_file(source)
             positive = decision(1, "SQL", digest, exact_votes=3, existence_votes=5)
             negative = decision(2, "none", digest, status="negative", existence_votes=4)
-            self.assertAlmostEqual(core.score_decision(positive)["score"], 3.0)
-            self.assertAlmostEqual(core.score_decision(negative)["score"], 4.0)
+            self.assertAlmostEqual(ranking.score_decision(positive)["score"], 3.0)
+            self.assertAlmostEqual(ranking.score_decision(negative)["score"], 4.0)
             decisions = root / "decisions.jsonl"
             decisions.write_text(json.dumps(negative) + "\n" + json.dumps(positive) + "\n")
-            loaded = core.load_decisions(decisions, records)
+            loaded = retrieval.load_decisions(decisions, records)
             self.assertEqual(set(loaded), {1, 2})
             self.assertEqual(loaded[1]["score_source"]["accepted_span_exact_votes"], [3])
             negative["source_sha256"] = "outdated source hash"
             decisions.write_text(json.dumps(negative) + "\n" + json.dumps(positive) + "\n")
-            self.assertEqual(set(core.load_decisions(decisions, records)), {1, 2})
+            self.assertEqual(set(retrieval.load_decisions(decisions, records)), {1, 2})
             decisions.write_text(json.dumps(positive) + "\n")
             with self.assertRaisesRegex(ValueError, "cover every"):
-                core.load_decisions(decisions, records)
+                retrieval.load_decisions(decisions, records)
             wrong = {**negative, "sentence": "different"}
             decisions.write_text(json.dumps(positive) + "\n" + json.dumps(wrong) + "\n")
             with self.assertRaisesRegex(ValueError, "does not match"):
-                core.load_decisions(decisions, records)
+                retrieval.load_decisions(decisions, records)
 
     def test_retrieval_ties_self_exclusion_shortage_and_trf_top_k(self) -> None:
         score = {"score": 1.0}
@@ -212,11 +219,11 @@ class TrfCoreTests(unittest.TestCase):
             for vector in ([1, 2, 3], [0, 0], [float("nan"), 1]):
                 write_pickle(path, {1: vector})
                 with self.assertRaisesRegex(ValueError, "dimension|zero|non-finite"):
-                    core.load_embeddings(path, {1}, name="query", dimension=2)
+                    retrieval.load_embeddings(path, {1}, name="query", dimension=2)
 
     def test_stage3_strict_spans_and_no_skill(self) -> None:
         sentence = "SQL and SQL"
-        valid = core.parse_response(
+        valid = skill_spans.parse_response(
             "stage3",
             '{"annotated_sentence":"<skill>SQL</skill> and <skill>SQL</skill>"}',
             sentence,
@@ -224,7 +231,7 @@ class TrfCoreTests(unittest.TestCase):
         self.assertTrue(valid["has_skill"])
         self.assertEqual([item["start"] for item in valid["spans"]], [0, 8])
         self.assertEqual(
-            core.parse_response("stage3", '{"annotated_sentence":"SQL and SQL"}', sentence),
+            skill_spans.parse_response("stage3", '{"annotated_sentence":"SQL and SQL"}', sentence),
             {"has_skill": False, "spans": []},
         )
         bad_values = [
@@ -240,10 +247,10 @@ class TrfCoreTests(unittest.TestCase):
         ]
         for raw in bad_values:
             with self.subTest(raw=raw), self.assertRaises((ValueError, TypeError)):
-                core.parse_response("stage3", raw, sentence)
+                skill_spans.parse_response("stage3", raw, sentence)
 
     def test_stage3_recovers_only_known_mojibake_outside_unique_tags(self) -> None:
-        exact, audit = core.parse_response_with_reconstruction(
+        exact, audit = skill_spans.parse_response_with_reconstruction(
             "stage3", '{"annotated_sentence":"<skill>SQL</skill> ready"}',
             "SQL ready",
         )
@@ -261,11 +268,11 @@ class TrfCoreTests(unittest.TestCase):
                 content = json.dumps({
                     "annotated_sentence": f"<skill>SQL</skill> {repaired} ready"
                 })
-                prediction, audit = core.parse_response_with_reconstruction(
+                prediction, audit = skill_spans.parse_response_with_reconstruction(
                     "stage3", content, sentence
                 )
                 self.assertEqual(prediction, exact)
-                self.assertEqual(core.parse_response("stage3", content, sentence), exact)
+                self.assertEqual(skill_spans.parse_response("stage3", content, sentence), exact)
                 self.assertEqual(audit, {
                     "status": "projected",
                     "replacements": [{"offset": 4, "source": original, "model": repaired}],
@@ -285,7 +292,7 @@ class TrfCoreTests(unittest.TestCase):
         for sentence, annotated in cases:
             with self.subTest(sentence=ascii(sentence), annotated=annotated):
                 with self.assertRaises((ValueError, TypeError)):
-                    core.parse_response(
+                    skill_spans.parse_response(
                         "stage3", json.dumps({"annotated_sentence": annotated}), sentence
                     )
 
@@ -293,7 +300,6 @@ class TrfCoreTests(unittest.TestCase):
         prompts = core.build_prompts(
             {"idx": 1, "sentence": "Use SQL ."}, {"demonstrations": []}
         )
-        self.assertEqual(core.PROMPT_VERSION, "skill-trf-three-stage-v4-boundary-guidance")
         self.assertIn("<skill>", prompts["stage3"])
         self.assertIn("annotated_sentence", prompts["stage3"])
         self.assertNotIn("\"start\"", prompts["stage3"])
@@ -429,20 +435,20 @@ class AskQwenTrfTests(unittest.TestCase):
     def test_credentials_and_client_settings(self) -> None:
         with patch.dict("os.environ", {}, clear=True):
             with self.assertRaisesRegex(ValueError, "DASHSCOPE_API_KEY"):
-                AskQwen_trf.require_credentials()
+                qwen_runtime.require_credentials()
         with patch.dict("os.environ", {
             "DASHSCOPE_API_KEY": "test-key",
             "DASHSCOPE_BASE_URL": "https://example.invalid",
         }, clear=True):
             self.assertEqual(
-                AskQwen_trf.require_credentials(),
+                qwen_runtime.require_credentials(),
                 ("test-key", "https://example.invalid"),
             )
         captured: dict = {}
         def fake_factory(**kwargs):
             captured.update(kwargs)
             return object()
-        client = AskQwen_trf.create_client(
+        client = qwen_runtime.create_client(
             api_key="test-key", base_url="https://example.invalid",
             model={"name": "qwen-test", "enable_thinking": False,
                    "structured_output": True},
@@ -475,7 +481,6 @@ class TrfRunTests(unittest.TestCase):
         def record(idx: int) -> dict:
             return {
                 "idx": idx, "sentence": f"sentence {idx}",
-                "prompt_version": core.PROMPT_VERSION,
                 "prompts": {"stage1": "one", "stage2": "two", "stage3": "three"},
                 "retrieval": {"nearest": [], "demonstrations": []},
                 "status": "complete", "error": None,
@@ -483,7 +488,7 @@ class TrfRunTests(unittest.TestCase):
                 "parsed": dict.fromkeys(runner.STAGES),
                 "prediction": {"has_skill": False, "spans": []},
             }
-        split = runner.split_result_records(
+        split = inference_outputs.split_result_records(
             [record(2), record(1)], created_at_by_idx={1: "time-1", 2: "time-2"}
         )
         self.assertEqual(list(split), [
@@ -497,16 +502,15 @@ class TrfRunTests(unittest.TestCase):
         self.assertEqual(set(split["statuses.jsonl"][0]),
                          {"idx", "status", "error"})
         self.assertEqual(set(split["process.jsonl"][0]), {
-            "idx", "prompt_version", "retrieval", "responses", "parsed", "created_at"
+            "idx", "retrieval", "responses", "parsed", "created_at"
         })
         self.assertEqual(split["process.jsonl"][0]["created_at"], "time-1")
         with self.assertRaisesRegex(ValueError, "duplicate idx"):
-            runner.split_result_records([record(1), record(1)])
+            inference_outputs.split_result_records([record(1), record(1)])
 
     def test_pending_results_keep_all_query_indexes_aligned(self) -> None:
         prompts = [
             {"idx": idx, "sentence": f"sentence {idx}",
-             "prompt_version": core.PROMPT_VERSION,
              "prompts": {stage: stage for stage in runner.STAGES},
              "retrieval": {"nearest": [], "demonstrations": []}}
             for idx in (1, 2)
@@ -522,7 +526,7 @@ class TrfRunTests(unittest.TestCase):
             root = Path(directory)
             summary = runner._write_outputs(root, prompts, [attempt], {1: attempt})
             self.assertEqual(summary["statuses"], {"complete": 1, "pending": 1})
-            for name in runner.RESULT_FILE_NAMES:
+            for name in inference_outputs.RESULT_FILE_NAMES:
                 self.assertEqual([row["idx"] for row in read_jsonl(root / name)], [1, 2])
             self.assertEqual(read_jsonl(root / "statuses.jsonl")[1]["status"], "pending")
             self.assertIsNone(read_jsonl(root / "predictions.jsonl")[1]["prediction"])
@@ -543,6 +547,7 @@ class TrfRunTests(unittest.TestCase):
              "status": "unsolved"},
         ]
         decision_path = root / FIXTURE_PATHS["decisions"]
+        write_json(decision_path.parent.parent / "manifest.json", {**header("self_annotation"), "status": "completed"})
         decision_path.parent.mkdir(parents=True, exist_ok=True)
         decision_path.write_text("\n".join(json.dumps(item) for item in decisions) + "\n")
         audit_path = decision_path.parent.parent / "aggregated/uncertainty_audit.jsonl"
@@ -562,7 +567,7 @@ class TrfRunTests(unittest.TestCase):
         write_json(root / FIXTURE_PATHS["query_input"], [
             {"idx": 1, "sentence": "SQL", "label": "SECRET GOLD"}
         ])
-        write_json(root / FIXTURE_PATHS["trf_input"], {"trfs": [
+        write_json(root / FIXTURE_PATHS["trf_input"], {"schema_version": RUN_SCHEMA, "mode": "trf", "trfs": [
             {"rank": 1, "word": "sql"}, {"rank": 2, "word": "skill"}
         ]})
         write_pickle(root / FIXTURE_PATHS["demo_embeddings"], {
@@ -660,7 +665,7 @@ class TrfRunTests(unittest.TestCase):
                         "--resume"
                     ))
 
-    def test_old_prompt_versions_cannot_resume(self) -> None:
+    def test_old_schema_cannot_resume(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.make_fixture(root)
@@ -671,20 +676,14 @@ class TrfRunTests(unittest.TestCase):
                            client_factory=lambda **_: FakeClient())
                 manifest_path = root / "output/trf_inference/legacy/manifest.json"
                 manifest = json.loads(manifest_path.read_text())
-                for version in ("skill-trf-three-stage-v1", "skill-trf-three-stage-v2-inline",
-                                "skill-trf-three-stage-v3-shared-stage1"):
-                    manifest["compatibility"]["prompt_version"] = version
-                    write_json(manifest_path, manifest)
-                    with self.subTest(version=version), self.assertRaisesRegex(
-                        ValueError, "Cannot resume TRF run with prompt version"
-                    ):
-                        runner.run(self.args("--run-id", "legacy", "--resume"))
-                    self.assertEqual(
-                        json.loads(manifest_path.read_text())["compatibility"]["prompt_version"],
-                        version,
-                    )
+                manifest["schema_version"] = 1
+                write_json(manifest_path, manifest)
+                before = manifest_path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "new run-id"):
+                    runner.run(self.args("--run-id", "legacy", "--resume"))
+                self.assertEqual(manifest_path.read_bytes(), before)
 
-    def test_legacy_dry_run_resumes_and_pending_rows_align(self) -> None:
+    def test_interrupted_run_resumes_and_pending_rows_align(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.make_fixture(root)
@@ -693,10 +692,6 @@ class TrfRunTests(unittest.TestCase):
             }):
                 self.make_unattempted_run(self.args("--run-id", "fixture"))
                 run_root = root / "output/trf_inference/fixture"
-                manifest_path = run_root / "manifest.json"
-                manifest = json.loads(manifest_path.read_text())
-                manifest["status"] = "dry_run"  # Existing runs retain their old status.
-                write_json(manifest_path, manifest)
                 prompts = json.loads((run_root / "prompts/records.json").read_text())
                 summary = runner._write_outputs(run_root, prompts, [], {})
                 self.assertEqual(summary["statuses"], {"pending": 1})
@@ -742,7 +737,7 @@ class TrfRunTests(unittest.TestCase):
                 ):
                     runner.run(online, client_factory=lambda **_: self.fail("should skip"))
 
-    def test_same_run_id_replaces_old_results_after_input_change(self) -> None:
+    def test_same_run_id_preserves_results_after_input_change(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.make_fixture(root)
@@ -752,38 +747,15 @@ class TrfRunTests(unittest.TestCase):
                 args = self.args("--run-id", "repeat")
                 runner.run(args, client_factory=lambda **_: FakeClient())
                 run_root = root / "output/trf_inference/repeat"
-                old_manifest = (run_root / "manifest.json").read_bytes()
-                with patch.dict("os.environ", {}, clear=True):
-                    with self.assertRaisesRegex(ValueError, "DASHSCOPE_API_KEY"):
-                        runner.run(args)
-                self.assertEqual((run_root / "manifest.json").read_bytes(), old_manifest)
-                (run_root / "results.jsonl").write_text("stale legacy result\n")
-                write_json(root / FIXTURE_PATHS["query_input"], [
-                    {"idx": 1, "sentence": "SQL!"}
-                ])
-                client = FakeClient(responses=[
-                    '{"has_skill":true,"skills":["SQL"]}',
-                    '{"trfs":["sql"]}',
-                    '{"annotated_sentence":"<skill>SQL</skill>!"}',
-                ])
-                result = runner.run(args, client_factory=lambda **_: client)
-                self.assertEqual(result["statuses"], {"complete": 1})
-                self.assertEqual(len(client.messages), 3)
-                self.assertEqual(len(read_jsonl(run_root / "attempts.jsonl")), 1)
-                self.assertEqual(read_jsonl(run_root / "predictions.jsonl")[0], {
-                    "idx": 1, "sentence": "SQL!",
-                    "prediction": {"has_skill": True,
-                                   "spans": [{"text": "SQL", "start": 0, "end": 3}]},
-                })
-                self.assertFalse((run_root / "results.jsonl").exists())
-                manifest = json.loads((run_root / "manifest.json").read_text())
-                self.assertNotIn("prompt_sha256", manifest)
-                self.assertTrue(all(
-                    "sha256" not in item
-                    for item in manifest["compatibility"]["inputs"].values()
-                ))
+                before = {p: p.read_bytes() for p in run_root.rglob("*") if p.is_file()}
+                write_json(root / FIXTURE_PATHS["query_input"], [{"idx": 1, "sentence": "SQL!"}])
+                with self.assertRaises(FileExistsError):
+                    runner.run(args)
+                with self.assertRaisesRegex(ValueError, "new run-id"):
+                    runner.run(self.args("--run-id", "repeat", "--resume"))
+                self.assertEqual(before, {p: p.read_bytes() for p in run_root.rglob("*") if p.is_file()})
 
-    def test_resume_compares_prompt_records_without_path_or_hash_gate(self) -> None:
+    def test_resume_compares_prompt_content_independent_of_input_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.make_fixture(root)
@@ -793,11 +765,6 @@ class TrfRunTests(unittest.TestCase):
                 "DASHSCOPE_API_KEY": "test", "DASHSCOPE_BASE_URL": "https://example.invalid"
             }):
                 self.make_unattempted_run(self.args("--run-id", "same-prompts"))
-                manifest_path = root / "output/trf_inference/same-prompts/manifest.json"
-                manifest = json.loads(manifest_path.read_text())
-                manifest["prompt_sha256"] = "stale historical hash"
-                manifest["compatibility"]["inputs"]["query_input"]["sha256"] = "stale"
-                write_json(manifest_path, manifest)
                 moved = self.args(
                     "--run-id", "same-prompts", "--resume",
                     "--test-set", str(alternate),
@@ -806,7 +773,7 @@ class TrfRunTests(unittest.TestCase):
                 result = runner.run(moved, client_factory=lambda **_: FakeClient())
                 self.assertEqual(result["statuses"], {"complete": 1})
                 write_json(alternate, [{"idx": 1, "sentence": "SQL!"}])
-                with self.assertRaisesRegex(ValueError, "prompts differ; omit --resume"):
+                with self.assertRaisesRegex(ValueError, "prompts differ"):
                     runner.run(moved)
 
     def test_historical_preview_artifacts_are_untouched(self) -> None:
@@ -913,7 +880,7 @@ class TrfRunTests(unittest.TestCase):
             manifest_path = run_root / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(
-                manifest["compatibility"]["parser_version"], core.PARSER_VERSION
+                manifest["compatibility"]["parser_version"], skill_spans.PARSER_VERSION
             )
             manifest["compatibility"]["parser_version"] = "older-parser"
             write_json(manifest_path, manifest)
@@ -943,67 +910,89 @@ class TrfRunTests(unittest.TestCase):
             self.assertEqual(process["responses"]["stage1"]["response_id"], "id-1")
             self.assertIsNone(process["responses"]["stage2"])
 
-    def test_legacy_export_is_offline_and_preserves_original(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            project_root = Path(directory)
-            run_root = project_root / "output/trf_inference/TRF-1101"
-            run_root.mkdir(parents=True)
-            rows = []
-            attempts = []
-            for idx in (2, 1):
-                rows.append({
-                    "idx": idx, "sentence": f"sentence {idx}",
-                    "prompt_version": core.PROMPT_VERSION,
-                    "prompts": {"stage1": "one", "stage2": "two", "stage3": "three"},
-                    "retrieval": {"nearest": [], "demonstrations": []},
-                    "status": "complete", "error": None,
-                    "responses": dict.fromkeys(runner.STAGES),
-                    "parsed": dict.fromkeys(runner.STAGES),
-                    "prediction": {"has_skill": False, "spans": []},
-                })
-                attempts.append({"idx": idx, "created_at": f"time-{idx}"})
-            source = run_root / "results.jsonl"
-            source.write_text("".join(json.dumps(row) + "\n" for row in rows),
-                              encoding="utf-8")
-            audit = run_root / "attempts.jsonl"
-            audit.write_text("".join(json.dumps(row) + "\n" for row in attempts),
-                             encoding="utf-8")
-            original_hashes = (sha256_file(source), sha256_file(audit))
-            with patch.object(export_run, "PROJECT_ROOT", project_root), patch.object(
-                AskQwen_trf, "QwenClient", side_effect=AssertionError("network")
-            ):
-                result = export_run.export_run("TRF-1101")
-                self.assertEqual(result["records"], 2)
-                export_run.export_run("TRF-1101")
-            self.assertEqual((sha256_file(source), sha256_file(audit)), original_hashes)
-            for name in runner.RESULT_FILE_NAMES:
-                self.assertEqual([row["idx"] for row in read_jsonl(run_root / name)], [1, 2])
-            self.assertEqual(
-                read_jsonl(run_root / "process.jsonl")[0]["created_at"], "time-1"
-            )
-            self.assertEqual(
-                read_jsonl(run_root / "predictions.jsonl")[0]["prediction"],
-                rows[1]["prediction"],
-            )
-
-    def test_legacy_schema_resume_keeps_combined_file_current(self) -> None:
+    def test_concurrent_inference_writes_in_completion_order_and_resumes_serially(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.make_fixture(root)
-            with patch.object(runner, "PROJECT_ROOT", root), patch.dict("os.environ", {
-                "DASHSCOPE_API_KEY": "test", "DASHSCOPE_BASE_URL": "https://example.invalid"
-            }):
-                self.make_unattempted_run(self.args("--run-id", "legacy-schema"))
-                run_root = root / "output/trf_inference/legacy-schema"
-                manifest_path = run_root / "manifest.json"
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                manifest["schema_version"] = 1
-                write_json(manifest_path, manifest)
-                runner.run(self.args(
-                    "--run-id", "legacy-schema", "--resume"
-                ), client_factory=lambda **_: FakeClient())
-            self.assertEqual(read_jsonl(run_root / "results.jsonl")[0]["status"],
-                             read_jsonl(run_root / "statuses.jsonl")[0]["status"])
+            write_json(root / FIXTURE_PATHS["query_input"], [
+                {"idx": 1, "sentence": "SQL"}, {"idx": 2, "sentence": "Python"},
+                {"idx": 3, "sentence": "SQL failed"},
+            ])
+            write_pickle(root / FIXTURE_PATHS["query_embeddings"],
+                         {i: [1., 0.] for i in (1, 2, 3)})
+            caller, released = get_ident(), Event()
+            append = runner.append_jsonl
+
+            def save(path, row):
+                self.assertEqual(get_ident(), caller)
+                append(path, row)
+                if row["idx"] == 2:
+                    released.set()
+
+            class Client:
+                def __init__(self, **kwargs):
+                    self.owner = get_ident()
+
+                def chat(self, messages, **kwargs):
+                    assert get_ident() == self.owner
+                    sentence = json.loads(messages[0]["content"].split("Target sentence: ")[1])
+                    if sentence == "SQL":
+                        assert released.wait(5)
+                    if sentence == "SQL failed":
+                        raise RuntimeError("fake-secret")
+                    if len(messages) > 1:
+                        assert sentence in messages[1]["content"]
+                    response = {
+                        1: {"has_skill": True, "skills": [sentence]},
+                        3: {"trfs": [sentence]},
+                        5: {"annotated_sentence": f"<skill>{sentence}</skill>"},
+                    }[len(messages)]
+                    return {"content": json.dumps(response), "usage": {"total_tokens": 5}}
+
+            with patch.object(runner, "PROJECT_ROOT", root), patch.object(
+                runner, "require_credentials", return_value=("fake-secret", "https://invalid.local")
+            ), patch.object(runner, "append_jsonl", save):
+                argv = ["--run-id", "parallel"]
+                result = runner.run(self.args(*argv, "--workers", "2"), client_factory=Client)
+                path = Path(result["run_root"])
+                self.assertEqual(result["statuses"], {"complete": 2, "request_error": 1})
+                self.assertEqual(read_jsonl(path / "attempts.jsonl")[0]["idx"], 2)
+                self.assertNotIn("fake-secret", (path / "attempts.jsonl").read_text())
+                for name in inference_outputs.RESULT_FILE_NAMES:
+                    self.assertEqual([r["idx"] for r in read_jsonl(path / name)], [1, 2, 3])
+                manifest = json.loads((path / "manifest.json").read_text())
+                self.assertNotIn("workers", manifest["compatibility"])
+                stats = manifest.pop("performance")
+                self.assertEqual((stats["workers"], stats["completed_tasks"],
+                                  stats["failed_tasks"], stats["total_tokens"]), (2, 2, 1, 30))
+                # A pre-concurrency manifest has no performance block.
+                write_json(path / "manifest.json", manifest)
+                retry = FakeClient()
+                retry.responses[-1] = '{"annotated_sentence":"<skill>SQL</skill> failed"}'
+                resumed = runner.run(self.args(*argv, "--resume"), client_factory=lambda **_: retry)
+                self.assertEqual(resumed["statuses"], {"complete": 3})
+                self.assertEqual(resumed["usage_all_attempts"]["total_tokens"], 45)
+                self.assertEqual(len(retry.messages), 3)
+                stats = json.loads((path / "manifest.json").read_text())["performance"]
+                self.assertEqual((stats["workers"], stats["completed_tasks"]), (1, 1))
+
+    def test_workers_validation_and_powershell_forwarding(self):
+        for value in ("0", "-1", "1.5"):
+            with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                self.args("--run-id", "invalid", "--workers", value)
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if not shell:
+            self.skipTest("PowerShell unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "capture.ps1"
+            capture.write_text("$args | ConvertTo-Json -Compress\n$global:LASTEXITCODE = 0\n")
+            script = PROJECT_ROOT / "scripts/trf_inference/run.ps1"
+            result = subprocess.run([
+                shell, "-NoProfile", "-NonInteractive", "-File", str(script), "-RunId", "test",
+                "-ExampleSet", "a", "-TestSet", "b", "-Decisions", "c", "-TrfInput", "d",
+                "-TrfEmbeddings", "e", "-Workers", "4", "-PythonExecutable", str(capture),
+            ], capture_output=True, text=True, check=True)
+            self.assertEqual(runner.parse_args(json.loads(result.stdout)[1:]).workers, 4)
 
     def test_cli_progress_uses_stderr_and_keeps_stdout_json(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

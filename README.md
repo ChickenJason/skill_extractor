@@ -10,11 +10,39 @@
 
 公共检索可先离线保存一次快照，再由两个分支读取同一批示例。详见 [公共检索](demo_retrieval.md)、[TRF 流程](TRF.md) 和 [Helpfulness 流程](helpfulness.md)。
 
-已有结果可继续用于 [TRF 证据交互与多轮自我反思](trf_interaction.md)：`evidence` 接收 Helpfulness 示例证据，`evidence_answer` 额外接收其候选答案，`self_reflection` 携带完整 TRF 历史重复执行三个 Stage。`--reflection-rounds` 控制额外反思轮数（默认 1，允许 0），每个 Stage 保存最小当前断点，支持逐 Stage 恢复；只输出最终预测和状态，不再生成逐轮审计或成本统计。反思提示词保留阶段复核指令、明确输出要求和一次目标句，Stage 2 继续使用原有示例及 TRF。单独全量反思只需 TRF 来源；证据模式和分歧范围需要 Helpfulness。在线入口为 `scripts/trf_interaction/run.ps1`，离线入口为 `code/trf_interaction/preview.py`。反思当前提示词版本为 `skill-trf-interaction-v6-boundary-guidance`，每轮 Stage 3 使用同一边界说明。恢复检查提示词版本并沿用冻结文本，只支持当前版本的 checkpoints.jsonl；旧运行需要新建 run-id。
+## 新建与恢复实验
 
-同一入口提供 `-Variant multi_sample -Samples N`：每条句子独立执行 N 次完整 TRF 三阶段流程。N 为任意正整数，默认 5；温度默认 0.7，可用 `-Temperature` 调整。最终采用跨度共识，相关支持门槛统一为 `M=ceil(N/2)`；家族边界改用对称字符区间 IoU，固定门槛由 `-IouThreshold` / `--iou-threshold` 配置，默认 0.5。候选按精确票数、最小 IoU、平均 IoU 降序，最早支持样本和起止位置升序选择，不再按长度偏向短跨度。共识不足或跨度冲突时使用最高票完整答案，平票按平均跨度集合 Jaccard、最早 sample_id 决胜。全部采样失败时使用合法 TRF 基线。运行只保存冻结输入、配置、每个 sample 的当前断点及最终预测和状态，不再导出尝试历史、票数明细、半数标记和成本统计。恢复跳过成功 sample，失败或未执行 sample 从 Stage 1 重跑。仅支持当前 `skill-trf-half-consensus-fallback-v4-iou` 运行的恢复；`-ReaggregateFrom <当前版本采样运行目录> -RunId <新ID>` 可离线重新聚合。新采样版本为 `skill-trf-multi-sample-v2-stage3-boundaries`：创建运行时给来源 Stage 3 补充一次共用说明，实际提示词冻结到当前快照，来源文件不变，恢复不再拼接说明。旧采样版本（含 v3 覆盖率聚合）、旧快照和 attempts 日志均不兼容，需新建运行。原有 `-Variant all` 仍仅运行原来的六个实验组。完整说明见 [多次独立采样与答案投票](trf_interaction.md#9-多次独立采样与答案投票)。
+历史实验（包括 1215）留在原目录归档。新代码只读取当前格式的运行，不迁移、不覆盖历史数据。原始句子和与输入完全匹配的向量 PKL 可以继续使用。
 
-Helpfulness 也可从已有结果启动 [多次采样与多轮自我反思](helpfulness_interaction.md)。`scripts/helpfulness_interaction/run.ps1 -RunId <新ID> -HelpfulnessRun <来源目录>` 默认执行 5 次独立三阶段对话、温度 0.7，复用 TRF 投票，采样来源仍须为当前 v7；增加 `-Variant self_reflection -ReflectionRounds R` 则承接基线完整历史，追加 R 轮三阶段反思并取最后一轮结果。每轮重新评分和动态生成 Stage 3，反思不限制来源版本、不检查运行版本标签，支持逐阶段恢复；采样保留原有版本约束、sample 级恢复及离线重新聚合。
+1. 用新 Run ID 生成自标注决策。下文默认数据集的示例使用 `.\scripts\self_annotator\run.ps1 -RunId skill-annotations`。
+2. 需要 TRF 时，从这次决策提取词表。生成检索快照后，分别创建 `trf-baseline` 和 `helpfulness-baseline`，再启动采样、反思、双向交互或汇聚。示例中的运行名可以替换。
+3. 同一运行只用 `-Resume` 继续。程序先检查运行类型、分支、服务商和参数，再校验当前模板内容与冻结快照的 SHA-256。检查通过后才恢复断点和写入结果。模板正文、动态任务或快照发生变化时，请用新 Run ID。仅重命名自标注模板并同步修改配置路径，或调整支持的并发数，可以继续运行。
+
+`manifest.json` 通过 `mode` 标识运行类型，单分支推理和交互另有 `branch`。`template_sha256` 和 `prompts_sha256` 用于校验提示词内容。详见[运行和提示词校验](code/common/run_contract.py)。模板选择见[自标注配置](code/self_annotator/README.md#配置与提示词)。
+
+TRF 和 Helpfulness 的基线推理、多次采样、独立自我反思和双向交互均支持 `-Workers 4`（Python 为 `--workers 4`）。此时每个进程最多同时发出 4 个模型请求，默认串行，恢复时可以调整并发数。运行速度和请求耗时见 `manifest.json` 的 `performance`。
+
+交互脚本用 `-Variant self_reflection -Workers 4` 开启[TRF 并发反思](trf_interaction.md#独立反思并发)或 [Helpfulness 并发反思](helpfulness_interaction.md#独立反思并发)。不同句子可以并行，每个任务按轮次、阶段依次执行，每阶段保存断点。多次采样用 `-Variant multi_sample`，同一句的不同采样也可以并行。TRF 证据模式和 `-Variant all` 混合实验保持串行。
+
+**中途迁移或备份实验时，请保留整个运行目录。** 自我反思每个阶段、独立采样每个 sample 返回后，都会把结果追加到运行根目录的 `checkpoint_updates.jsonl` 并同步到磁盘。使用原 `-RunId` 加 `-Resume` 先合并日志，再补未成功的任务。执行中可看终端或增量日志，完整结果在结束、可安全保存的中断或恢复时刷新。详见[断点恢复](trf_reflection_sampling_flow.md#5-保存与恢复)。
+
+[TRF 证据交互与多轮自我反思](trf_interaction.md) 提供三个模式。`evidence` 接收 Helpfulness 示例证据，`evidence_answer` 额外接收候选答案，`self_reflection` 逐轮复核技能、目标 TRF 与跨度。独立全量反思只需 TRF 来源，证据模式和分歧筛选需要 Helpfulness。在线入口为 `scripts/trf_interaction/run.ps1`，离线入口为 `code/trf_interaction/preview.py`。
+
+两个分支的自我反思都按每题固定前缀、各阶段最新有效结果、当前任务发送三条消息。`--reflection-rounds` 默认追加 1 轮，设为 0 时沿用基线。每轮执行三个阶段，最终取最后一轮标注。初判格式无效时保留此前有效初判，Stage 2 或 3 格式错误时保存断点，`--resume` 从失败阶段继续。
+
+同一入口提供 `-Variant multi_sample -Samples N`：每条句子独立执行 N 次完整 TRF 三阶段流程。N 为任意正整数，默认 5；温度默认 0.7，可用 `-Temperature` 调整。最终采用跨度共识，相关支持门槛统一为 `M=ceil(N/2)`；家族边界改用对称字符区间 IoU，固定门槛由 `-IouThreshold` / `--iou-threshold` 配置，默认 0.5。候选按精确票数、最小 IoU、平均 IoU 降序，最早支持样本和起止位置升序选择，不再按长度偏向短跨度。共识不足或跨度冲突时使用最高票完整答案，平票按平均跨度集合 Jaccard、最早 sample_id 决胜。全部采样失败时使用合法 TRF 基线。运行保存冻结输入、配置、每个 sample 的当前断点、最终预测与状态，并在 manifest 中汇总本次在线执行的耗时和用量。恢复跳过成功 sample，失败或未执行 sample 从 Stage 1 重跑。采样逐字复用来源的三阶段提示词。用 `-ReaggregateFrom <采样运行目录> -RunId <新ID>` 可离线重新聚合。完整说明见 [多次独立采样与答案投票](trf_interaction.md#9-多次独立采样与答案投票)。
+
+[Helpfulness 交互](helpfulness_interaction.md) 的 `scripts/helpfulness_interaction/run.ps1 -RunId <新ID> -HelpfulnessRun <来源目录>` 默认执行 5 次独立三阶段对话，温度 0.7，复用 TRF 投票，采样来源须为当前格式的 Helpfulness 基线。加上 `-Variant self_reflection -ReflectionRounds R` 可启动反思。每轮重新评估全部固定示例，分数与理由写入工作区。TRF 在相同位置推断目标句的 TRF 线索，并在 Stage 3 保留专用跨度边界说明。
+
+[TRF 与 Helpfulness 双向交互](code/bidirectional_interaction/README.md) 使用独立入口 `scripts/bidirectional_interaction/run.ps1`。指定 `-TrfRun` 和 `-HelpfulnessRun` 两个基线目录，`-InteractionRounds K` 设置交互轮数，默认 1。每轮每侧只做一次标注，输入固定为本方原始六条消息、上一轮双方最终答案及轮次、五项复核任务，共 8 条消息。双方在调用前同时冻结工作区，完成 K 轮后分别输出最终预测。`-Preview` 可离线检查，`usage.jsonl` 和 `manifest.json` 记录按样本、分支和轮次统计的用量与缓存命中情况。参见[流程图和两轮示例](自我反思_双向交互_多次采样流程图.md#双向交互示例)。
+
+双向交互加上 [`-Workers 4`](code/bidirectional_interaction/README.md#并发请求) 后，所有句子的 TRF 和 Helpfulness 共用 4 个请求名额。同轮双方可以并发，每句只需等自己的两份结果都成功保存即可进入下一轮。每侧返回后追加一条[增量断点](code/bidirectional_interaction/README.md#文件与恢复)，结束时合并为完整快照。中途复制运行目录时请保留 `checkpoint_updates.jsonl`。可用 `-Resume -Workers 2` 降低并发数继续运行。
+
+### 单阶段汇聚
+
+[Fusion Agent](Fusion_Agent.md) 从 TRF 和 Helpfulness 各读取一份最终预测。每位专家可独立选择基础推理、多次采样、自我反思或双向交互。模型只看到原句和按专家列出的最终技能跨度，具体策略记录在运行清单中。每句有一位专家给出有效结果就复核一次，双方都判断无技能时也会复核。
+
+[来源清单](config/fusion_sources.example.json) 只填 `trf` 和 `helpfulness` 两个运行目录。可在项目根目录执行 `.\scripts\fusion_agent\run.ps1 -RunId fusion-preview-01 -SourcesConfig config/fusion_sources.example.json -Limit 5 -Preview` 离线检查三条消息。[运行与恢复说明](code/fusion_agent/README.md) 包含混合策略和共用双向交互目录的示例。
 
 ## 目录
 
@@ -23,12 +51,14 @@ Helpfulness 也可从已有结果启动 [多次采样与多轮自我反思](help
 - `code/demo_retrieval/`：独立的示例加载、评分、50→16 检索与快照。
 - `code/trf_inference/`、`code/helpfulness_inference/`：两个 Skill 跨度推理分支及离线提示词预览。
 - `code/helpfulness_interaction/`：固定示例的 Helpfulness 多次采样、多轮反思、断点恢复及采样离线重新聚合。
+- `code/bidirectional_interaction/` 负责双方同步交换最终答案、独立复核、断点恢复及用量统计。
+- `code/fusion_agent/` 负责双专家最终预测对齐、单阶段裁决和断点恢复。
 - `code/common/`：标注器所需的文件、哈希和 Qwen 聊天客户端。
-- `config/`：Qwen、GPT-6 Luna、GPT-6 Sol 三份自我标注配置，温度均为 0.7；默认使用 `self_annotator_qwen.json`。通过 `scripts/self_annotator/run.ps1` 的 `-ConfigPath` 切换，详见 [自我标注器说明](code/self_annotator/README.md)。
+- `config/`：Qwen、GPT-6 Luna、GPT-6 Sol 标准和极简四份自我标注配置，温度均为 0.7；默认使用 `self_annotator_qwen.json`。通过 `scripts/self_annotator/run.ps1` 的 `-ConfigPath` 切换，详见 [自我标注器说明](code/self_annotator/README.md)。
 - `data/raw/skill_sentences.json`：默认输入，326 条句子。
 - `data/raw/synthetic_jd_sentences_100.json`：可选输入，100 条句子。
 - `data/raw/synthetic_jd_sentences_100_subtle.json`：另一个独立的 100 条英文岗位句子测试集，表达更含蓄，仅含 `idx` 和 `sentence`，没有人工标签。
-- `output/self_annotator/self-annotator-0921/`：已完成的 326 条历史运行，包含原始响应、审计、标注、日志和 manifest。
+- `output/` 保存各阶段运行目录，历史结果只供查阅。
 
 按“总体流程—全局参数—各阶段输入、处理、输出”整理的说明见 [自我标注流程梳理](自我标注.md)；更细的算法说明见 [自我标注器流程](自我标注器流程.md) 和 [模块说明](code/self_annotator/README.md)。
 
@@ -38,27 +68,25 @@ Helpfulness 也可从已有结果启动 [多次采样与多轮自我反思](help
 
 ```powershell
 py -3.10 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install "openai>=2,<3"
+.\.venv\Scripts\python.exe -m pip install "openai>=2,<3" "pytest>=8,<9"
 ```
 
 在线运行前设置 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL` 环境变量。以 100 条输入为例：
 
 ```powershell
 .\scripts\self_annotator\run.ps1 `
-  -RunId synthetic100-self-v1 `
-  -Input .\data\raw\synthetic_jd_sentences_100.json `
+  -RunId synthetic100-self `
+  -InputPath .\data\raw\synthetic_jd_sentences_100.json `
   -PythonExecutable .\.venv\Scripts\python.exe
 ```
 
-新的运行 ID 不得覆盖现有目录。中断后可用同一 ID 加 `-Resume`。不调用模型的历史重聚合使用 `-ReaggregateFrom`，详见模块说明。
+自我标注默认串行。加上 [`-Workers 4`](code/self_annotator/README.md#句子级并发) 可同时处理最多 4 句，每句内部仍依次请求 5 次。新的运行 ID 不得覆盖现有目录。中断后可用同一 ID 加 `-Resume -Workers 2` 调低并发数，跳过已完成的句子。当前格式的离线重聚合使用 `-ReaggregateFrom`，详见模块说明。
 
-离线检查、测试和已有运行验证：
+用以下命令校验默认数据集和模板，并在临时目录运行离线测试。
 
 ```powershell
 .\scripts\run-tests.ps1 -PythonExecutable .\.venv\Scripts\python.exe
 ```
-
-历史运行的 `manifest.json` 记录了当时原项目的绝对路径。这些路径作为来源记录原样保留；副本的只读验证和离线重聚合读取本目录中的运行文件。
 
 ## 句子向量化
 
@@ -80,23 +108,23 @@ python .\code\embedding\embed_sentences.py --input .\data\raw\synthetic_jd_sente
 
 该命令会在线调用 embedding 模型，默认写入 `output/context_embeddings/synthetic_jd_sentences_100_subtle.pkl`。
 
-TRF 词向量化默认读取 `output/TRF/self-annotator-0921/trf.json`：
+先按下节提取 TRF 词表，再将它转成向量。
 
 ```powershell
-python .\code\embedding\embed_trfs.py --input .\output\TRF\self-annotator-0921\trf.json
+python .\code\embedding\embed_trfs.py --input .\output\TRF\skill-annotations\trf.json
 ```
 
-默认输出为 `output/context_embeddings/self-annotator-0921_trf.pkl`，文件内容是按 TRF 排名插入的 `{word: embedding}` 字典。两个批量脚本都只写入 PKL；读取自己生成的文件可使用 `pickle.load()`。
+默认输出为 `output/context_embeddings/skill-annotations_trf.pkl`，文件内容是按 TRF 排名插入的 `{word: embedding}` 字典。两个批量脚本都只写入 PKL；读取自己生成的文件可使用 `pickle.load()`。
 
 ## 技能词 TRF 提取
 
 `code/extract_trf.py` 使用自我标注器 `selected/decisions.jsonl` 中的已接受技能跨度，计算候选词的词频比例、与技能标签的互信息，以及正向提升率 `lift = P(含技能|词出现) / P(含技能)`。仅保留 `lift > 1` 且至少出现在 2 个含技能句子中的候选词，再按互信息排序。未解决和弃权的句子不参与计算。默认保留 40 个词；不额外过滤停用词。
 
 ```powershell
-python .\code\extract_trf.py
+python .\code\extract_trf.py --run-id skill-annotations
 ```
 
-默认读取 `data/raw/skill_sentences.json` 和历史运行 `self-annotator-0921` 的决策，写入 `output/TRF/self-annotator-0921/trf.json`。可用 `--run-id`、`--input`、`--rho`、`--num-per-domain`、`--min-positive-documents`、`--output` 修改运行和参数。词按空格切分，统一小写并去除两端标点后统计。
+`--run-id` 指定已完成的自标注运行，`--input` 须与自标注数据一致。默认读取 `data/raw/skill_sentences.json`，写入 `output/TRF/<run-id>/trf.json`。已有目标文件时请用 `--output` 指定新文件。可用 `--rho`、`--num-per-domain`、`--min-positive-documents` 调整筛选条件。词按空格切分，统一小写并去除两端标点后统计。
 
 ## 一次检索，两个分支复用
 
@@ -104,23 +132,34 @@ python .\code\extract_trf.py
 
 Helpfulness 原始输入现在只需示例集和测试集两个文件路径。向量按 JSON 文件名在 `output/context_embeddings/` 下查找；决策自动取与示例集全部 idx、句子匹配的最新完成自标注运行，跨度审计取该运行的 `aggregated/uncertainty_audit.jsonl`。可显式覆盖这些路径。PowerShell 示例及选择规则见 [Helpfulness 流程](helpfulness.md)。TRF 原始输入参数保持原约定。
 
-Helpfulness 新运行的 Stage 1 与 TRF 共用技能词初判提示词，回答如 `{"has_skill":true,"skills":["SQL"]}`；Stage 2 仍逐条评估示例帮助度，TRF 的 Stage 2 仍推断目标 TRF。Helpfulness 的 Stage 2 在示例之后给出固定字段模板与编号自检，Stage 3 在示例之后重列目标原句和字符核对要求。Helpfulness 与 TRF 的 Stage 3 都只返回 `{"annotated_sentence":"Use <skill>SQL</skill> ."}`，共用单字段跨度解析。Stage 1 只作参考，最终预测只来自 Stage 3。新运行的 Helpfulness 提示词版本为 v7，TRF 为 v4；旧运行均不支持 `--resume`，须使用新 run-id。旧版本在 `output/` 下的独立提示词文件已清除，旧 Helpfulness 尝试记录中的 Stage 3 提示词字段也已移除；其他结果和原始响应保留。
+Helpfulness 新运行的 Stage 1 与 TRF 共用技能词初判提示词，回答如 `{"has_skill":true,"skills":["SQL"]}`；Stage 2 仍逐条评估示例帮助度，TRF 的 Stage 2 仍推断目标 TRF。Helpfulness 的 Stage 2 在示例之后给出固定字段模板与编号自检，Stage 3 在示例之后重列目标原句和字符核对要求。Helpfulness 与 TRF 的 Stage 3 都只返回 `{"annotated_sentence":"Use <skill>SQL</skill> ."}`，共用单字段跨度解析。Stage 1 只作参考，最终预测只来自 Stage 3。
 
 ```powershell
-python .\code\demo_retrieval\runner.py --retrieval-id skill-shared-1106 `
+python .\code\demo_retrieval\runner.py --retrieval-id skill-shared `
   --example-set data/raw/skill_sentences.json `
   --test-set data/raw/synthetic_jd_sentences_100.json `
-  --decisions output/self_annotator/extractor-1031/selected/decisions.jsonl
+  --decisions output/self_annotator/skill-annotations/selected/decisions.jsonl
 
-$shared = @("--retrieval-input", "output/demo_retrieval/skill-shared-1106", `
+$shared = @("--retrieval-input", "output/demo_retrieval/skill-shared", `
   "--test-set", "data/raw/synthetic_jd_sentences_100.json")
 python .\code\helpfulness_inference\preview.py --run-id helpfulness-preview @shared --limit 1
 python .\code\trf_inference\preview.py --run-id trf-preview @shared `
-  --trf-input output/TRF/extractor-1031/trf.json `
-  --trf-embeddings output/context_embeddings/extractor-1031_trf.pkl --limit 1
+  --trf-input output/TRF/skill-annotations/trf.json `
+  --trf-embeddings output/context_embeddings/skill-annotations_trf.pkl --limit 1
 ```
 
 在线单条验证需设置 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`，分别运行两个分支的 `runner.py --run-id <新 ID> @shared --limit 1`；TRF 同时传上面的 `--trf-input`、`--trf-embeddings`。不要将无人工真值数据上的预测数或与伪标签的一致率称为准确率或 F1。
+
+## TRF 和 Helpfulness 基线断点恢复
+
+两个基线都按**整句**保存断点。每次三阶段对话成功或失败后，主线程向运行目录的 `attempts.jsonl` 追加一行，并执行 `flush` 和 `fsync`。这份日志保留所有尝试。备份时请保留整个运行目录，包括 `manifest.json`、`prompts/records.json` 和 `attempts.jsonl`。
+
+- 运行中可查看终端或 `attempts.jsonl`。正常结束或按 Ctrl+C 安全退出时，程序按每个 idx 的最后一次尝试生成四份逐句结果和 `summary.json`。在此之前，这些文件可能尚未生成或仍是上次的内容。
+- 恢复时在原命令上加 `-Resume`（Python 用 `--resume`），沿用原 RunId、输入和推理配置，可调整 `-Workers`。程序先核对配置与提示词快照，再跳过已保存为 `complete` 的句子。失败、未开始或中断时未完整保存的句子从 Stage 1 重试。省略 `-Resume` 时，已有目录会触发错误。
+- 强制退出后，恢复时会截去日志末尾未写完的 JSON，完整但缺少末尾换行的记录会保留。已换行的记录若解析或校验失败，程序会报错。若全部成功记录已落盘，即使最后导出中断，也可用 `-Resume` 重建结果，无需再次请求模型。
+- `summary.json` 的 `usage_all_attempts` 累计所有已记录尝试的用量，包括失败和重试。`manifest.json` 的 `performance.checkpoint_writes` 与 `checkpoint_seconds` 统计本次在线执行的日志追加次数和耗时，不含最终导出。
+
+恢复命令示例见 [TRF 并发推理](TRF.md#并发推理)和 [Helpfulness 并发推理](helpfulness.md#并发推理)。
 
 ## TRF 辅助技能跨度抽取
 
@@ -128,17 +167,17 @@ python .\code\trf_inference\preview.py --run-id trf-preview @shared `
 
 `code/trf_inference/runner.py` 将相近的 TRF 推理机制适配到 **Skill** 跨度抽取；这不是对原论文 WikiGold 指标的复现。`runner.py` 负责输入、检索、进度与落盘，`code/trf_inference/AskQwen_trf.py` 负责三轮模型对话；后者是供运行器导入的模块，不单独作为 CLI 使用。原始输入模式**不预设数据路径**：必须提供示例集 `--example-set`、测试集 `--test-set`、自我标注决策 `--decisions`、TRF 词表 `--trf-input` 和 TRF 向量 `--trf-embeddings`；快照模式改为 `--retrieval-input`、`--test-set` 和两项 TRF 文件。示例集只使用 `accepted` 与 `negative` 决策；查询文件中的人工标签即使存在也会在加载时丢弃。
 
-示例集和测试集的句子向量会自动从项目的 `output/context_embeddings/` 查找：输入 `.../skill_sentences.json` 对应 `output/context_embeddings/skill_sentences.pkl`，不受 JSON 所在目录影响。找不到同名 `.pkl` 时会报出预期路径；特殊文件名可分别用 `--demo-embeddings`、`--query-embeddings` 显式覆盖。最终解析出的输入与向量文件路径会写入运行的 `manifest.json`；TRF 推理不计算或校验 SHA-256。
+示例集和测试集的句子向量会自动从项目的 `output/context_embeddings/` 查找：输入 `.../skill_sentences.json` 对应 `output/context_embeddings/skill_sentences.pkl`，不受 JSON 所在目录影响。找不到同名 `.pkl` 时会报出预期路径；特殊文件名可分别用 `--demo-embeddings`、`--query-embeddings` 显式覆盖。最终解析出的输入与向量文件路径会写入运行的 `manifest.json`；恢复时校验模板和快照。
 
-以下命令在项目根目录运行，使用当前已有文件。先设置公共输入参数：
+以下命令使用前面生成的自标注决策、TRF 词表与向量。先在项目根目录设置公共输入参数。
 
 ```powershell
 $trfInputs = @(
   "--example-set", "data/raw/skill_sentences.json",
   "--test-set", "data/raw/synthetic_jd_sentences_100.json",
-  "--decisions", "output/self_annotator/extractor-1031/selected/decisions.jsonl",
-  "--trf-input", "output/TRF/extractor-1031/trf.json",
-  "--trf-embeddings", "output/context_embeddings/extractor-1031_trf.pkl"
+  "--decisions", "output/self_annotator/skill-annotations/selected/decisions.jsonl",
+  "--trf-input", "output/TRF/skill-annotations/trf.json",
+  "--trf-embeddings", "output/context_embeddings/skill-annotations_trf.pkl"
 )
 ```
 
@@ -148,15 +187,15 @@ $trfInputs = @(
 python .\code\trf_inference\runner.py --run-id "trf-inline-smoke-$(Get-Date -Format yyyyMMdd-HHmmss)" @trfInputs --limit 1
 ```
 
-也可以使用 `scripts/trf_inference/run.ps1`，传入 `-ExampleSet`、`-TestSet`、`-Decisions`、`-TrfInput`、`-TrfEmbeddings` 和 `-RunId`。旧参数名 `--demo-input`/`--query-input`（PowerShell 中 `-DemoInput`/`-QueryInput`）仍是示例集/测试集参数的别名。`--neighbors`、`--examples`、`--trf-top-k` 默认分别为 50、16、5；还可指定 `--limit`、`--model` 和 `--resume`。不带 `--resume` 再次使用同一 run-id 会全量重跑并覆盖该运行的旧生成文件；带 `--resume` 则仅补跑未完成项。
+也可以使用 `scripts/trf_inference/run.ps1`，传入 `-ExampleSet`、`-TestSet`、`-Decisions`、`-TrfInput`、`-TrfEmbeddings` 和 `-RunId`。`--neighbors`、`--examples`、`--trf-top-k` 默认分别为 50、16、5；还可指定 `--limit`、`--model` 和 `--resume`。同一运行需加 `--resume` 才能续跑。
 
 运行时默认在 stderr 显示输入校验、提示词生成计数，以及在线推理每条查询的 Stage 1/2/3 和结果；最终 JSON 摘要仍输出到 stdout。自动化脚本可传 `--no-progress`（PowerShell 为 `-NoProgress`）关闭进度。
 
-`code/demo_retrieval/ranking.py` 独立负责示例检索和评分，`code/trf_inference/ranking.py` 保留旧导入兼容：先按句子向量余弦相似度取前 `--neighbors` 条（默认 50），再按 `--ranking-rule` 的分数降序、相似度降序、idx 升序取 `--examples` 条（默认 16）。三种规则是：`exact_votes`（默认；正例取已接受跨度 `exact_votes` 的平均值，负例取 `no_skill_votes`）、`span_f1`（逐次标注的完整跨度集合与最终保留集合的 F1 平均值）、`span_jaccard`（对应的 Jaccard 平均值）。后两种把无效回答计 0，需读取自标注运行的 `aggregated/uncertainty_audit.jsonl`；默认从 `--decisions` 的同一运行目录自动寻找，也可用 `--uncertainty-audit` 指定，PowerShell 参数为 `-RankingRule`、`-UncertaintyAudit`。与查询属于同一数据集或 idx/句子完全相同的示例会被排除。每条入选示例再与全部 TRF 向量比较，选出最相近的 top-k TRF。Stage 2 仅向模型展示示例句子和 TRF，不提供任何示例的人工标签或自标注结果。
+`code/demo_retrieval/ranking.py` 独立负责示例检索和评分。先按句子向量余弦相似度取前 `--neighbors` 条（默认 50），再按 `--ranking-rule` 的分数降序、相似度降序、idx 升序取 `--examples` 条（默认 16）。三种规则是：`exact_votes`（默认；正例取已接受跨度 `exact_votes` 的平均值，负例取 `no_skill_votes`）、`span_f1`（逐次标注的完整跨度集合与最终保留集合的 F1 平均值）、`span_jaccard`（对应的 Jaccard 平均值）。后两种把无效回答计 0，需读取自标注运行的 `aggregated/uncertainty_audit.jsonl`；默认从 `--decisions` 的同一运行目录自动寻找，也可用 `--uncertainty-audit` 指定，PowerShell 参数为 `-RankingRule`、`-UncertaintyAudit`。与查询属于同一数据集或 idx/句子完全相同的示例会被排除。每条入选示例再与全部 TRF 向量比较，选出最相近的 top-k TRF。Stage 2 仅向模型展示示例句子和 TRF，不提供任何示例的人工标签或自标注结果。
 
-例如，使用 `extractor-1031` 决策时可在命令末尾加 `--ranking-rule span_f1` 或 `--ranking-rule span_jaccard`。评分方式、分数来源及审计文件路径会写入运行产物；旧排序版本的运行快照不能用新代码 `--resume`，可去掉 `--resume`，使用同一 run-id 全量重跑。
+例如，使用 `skill-annotations` 决策时可在命令末尾加 `--ranking-rule span_f1` 或 `--ranking-rule span_jaccard`。评分方式、分数来源及审计文件路径会写入运行产物。
 
-三个阶段在每条查询的独立对话中顺序执行，分别生成可能的技能词、目标 TRF 和最终 Skill 跨度。当前提示词版本为 `skill-trf-three-stage-v4-boundary-guidance`，旧版本推理需新建 run-id。Stage 3 共用说明要求结合上下文和 TRF 辅助线索，保留技能对象、领域、工具或方法的必要限定，排除仅描述经验、程度或任职要求的外围措辞；TRF 不是已验证的边界。Stage 3 要求模型只返回 `{"annotated_sentence":"Use <skill>SQL</skill> ."}`：复制完整原句，并仅在 Skill 两端插入标记；无技能时返回未加标记的完整原句。程序严格核对去掉标记后与原句逐字符一致，再生成最终 `prediction` 的 `has_skill` 和 `spans`；`start`、`end` 是 Python 字符串的零基半开偏移。输入原句含字面量 `<skill>` 或 `</skill>` 时会在调用前报错。标记格式错误、原句被删改以及请求失败会保留原始响应和错误状态，预测保持 `null`。
+三个阶段在每条查询的独立对话中顺序执行，分别生成可能的技能词、目标 TRF 和最终 Skill 跨度。Stage 3 共用说明要求结合上下文和 TRF 辅助线索，保留技能对象、领域、工具或方法的必要限定，排除仅描述经验、程度或任职要求的外围措辞；TRF 不是已验证的边界。Stage 3 要求模型只返回 `{"annotated_sentence":"Use <skill>SQL</skill> ."}`：复制完整原句，并仅在 Skill 两端插入标记；无技能时返回未加标记的完整原句。程序严格核对去掉标记后与原句逐字符一致，再生成最终 `prediction` 的 `has_skill` 和 `spans`；`start`、`end` 是 Python 字符串的零基半开偏移。输入原句含字面量 `<skill>` 或 `</skill>` 时会在调用前报错。标记格式错误、原句被删改以及请求失败会保留原始响应和错误状态，预测保持 `null`。
 
 运行产物位于 `output/trf_inference/<run-id>/`。新运行的逐句结果分为四个 JSONL 文件，每行对应同一 `idx`，按 idx 升序排列：
 
@@ -165,12 +204,6 @@ python .\code\trf_inference\runner.py --run-id "trf-inline-smoke-$(Get-Date -For
 | `predictions.jsonl` | `idx`、`sentence`、最终 `prediction` |
 | `prompts.jsonl` | `idx`、三轮 `prompts` |
 | `statuses.jsonl` | `idx`、`status`、`error` |
-| `process.jsonl` | `idx`、`prompt_version`、`retrieval`、三轮原始 `responses`、`parsed`、调用 `created_at` |
+| `process.jsonl` | `idx`、`retrieval`、三轮原始 `responses`、`parsed`、调用 `created_at` |
 
-尚未调用模型的查询状态为 `pending`、`prediction` 为 `null`；失败记录的预测也为 `null`，原始错误响应仍在 `process.jsonl`。新运行不生成综合 `results.jsonl`。内部 `prompts/records.json` 保留完整提示词与检索快照以便恢复运行，`attempts.jsonl` 追加每次在线尝试；`summary.json` 与 `manifest.json` 保存状态、输入路径、模型配置及所有尝试的用量。重新运行同一 run-id 时，程序会先准备输入、提示词和凭据，再清理该运行的旧生成文件并全量推理。`--resume` 只接受当前提示词版本，并比较提示词快照及影响推理的参数；匹配时跳过完成项，并从 Stage 1 重试失败项。旧版本报错时请用新的 run-id，保留旧产物供查看。历史预览目录不会被新运行使用或清理。
-
-`TRF-1101` 已按此格式离线导出 100 条记录。下列命令可重复核验；它不调用模型，保留原始 `results.jsonl`、`attempts.jsonl` 和 manifest：
-
-```powershell
-python .\code\trf_inference\export_run.py --run-id TRF-1101
-```
+尚未调用模型的查询状态为 `pending`、`prediction` 为 `null`；失败记录的预测也为 `null`，原始错误响应仍在 `process.jsonl`。内部 `prompts/records.json` 保留完整提示词与检索快照以便恢复运行，`attempts.jsonl` 追加每次在线尝试；`summary.json` 与 `manifest.json` 保存状态、输入路径、模型配置及所有尝试的用量。

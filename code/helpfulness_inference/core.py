@@ -6,17 +6,6 @@ import json
 from typing import Any
 
 from common.skill_prompts import build_skill_terms_stage1_prompt
-from common.skill_spans import PARSER_VERSION
-
-
-PROMPT_VERSION = "skill-helpfulness-three-stage-v7-output-check-target-last"
-
-
-def _prompt_version(value: str | None) -> str:
-    version = value or PROMPT_VERSION
-    if version != PROMPT_VERSION:
-        raise ValueError(f"Unsupported Helpfulness prompt version: {version}")
-    return version
 
 
 def annotate_example(sentence: str, spans: list[dict[str, Any]]) -> str:
@@ -40,13 +29,8 @@ def _skill_terms(demo: dict[str, Any]) -> str:
 def build_stage3_prompt(
     query: dict[str, Any], evidence: dict[str, Any],
     stage2: dict[str, Any] | None = None,
-    *, prompt_version: str | None = None,
 ) -> str:
     """Render an offline template or the actual prompt from parsed Stage 2 ratings."""
-    # Without an explicit version, render the current template. Run entry points
-    # have already checked compatibility, so samples need no repeated check.
-    if prompt_version is not None:
-        _prompt_version(prompt_version)
     demonstrations = evidence["demonstrations"]
     ratings: dict[int, dict[str, Any]] = {}
     if stage2 is not None:
@@ -103,9 +87,8 @@ def build_stage3_prompt(
 
 
 def build_prompts(
-    query: dict[str, Any], evidence: dict[str, Any], *, prompt_version: str | None = None,
+    query: dict[str, Any], evidence: dict[str, Any],
 ) -> dict[str, Any]:
-    _prompt_version(prompt_version)
     stage1 = build_skill_terms_stage1_prompt(query["sentence"])
     mapping = []
     blocks = []
@@ -141,6 +124,19 @@ def build_prompts(
     stage3 = build_stage3_prompt(query, evidence)
     return {"prompts": {"stage1": stage1, "stage2": stage2, "stage3": stage3},
             "example_id_map": mapping}
+
+
+def template_material():
+    """Include the live Stage 3 renderer as well as the frozen preview."""
+    query = {"sentence": "<target>"}
+    demo = {"idx": 1, "sentence": "<example>", "pseudo_annotation": {"spans": [{"text": "<skill>"}]}}
+    rating = {"example_id": 1, "score": 4, "reason": "<reason>"}
+    material = []
+    for demos, ratings in (([], []), ([demo], [rating])):
+        evidence = {"demonstrations": demos}
+        material.append(build_prompts(query, evidence)["prompts"])
+        material.append(build_stage3_prompt(query, evidence, {"helpfulness": ratings}))
+    return material
 
 
 def parse_stage1(content: Any) -> dict[str, Any]:

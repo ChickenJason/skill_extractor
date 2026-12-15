@@ -14,7 +14,8 @@ param(
     [string]$ReaggregateFrom,
     [switch]$Resume,
     [switch]$NoProgress,
-    [string]$PythonExecutable = "python"
+    [string]$PythonExecutable = "python",
+    [ValidateRange(1, 2147483647)][Nullable[int]]$Workers
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +39,7 @@ foreach ($Entry in $Optional.GetEnumerator()) {
     if ($Entry.Value) { $Cli += @("--$($Entry.Key)", $Entry.Value) }
 }
 if ($null -ne $Limit) { $Cli += @("--limit", "$Limit") }
+if ($null -ne $Workers) { $Cli += @("--workers", "$Workers") }
 if ($null -ne $MaxTokens) { $Cli += @("--max-tokens", "$MaxTokens") }
 if ($null -ne $ReflectionRounds) { $Cli += @("--reflection-rounds", "$ReflectionRounds") }
 if ($null -ne $Samples) { $Cli += @("--samples", "$Samples") }

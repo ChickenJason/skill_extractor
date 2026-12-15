@@ -13,6 +13,8 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from tests.run_fixtures import header
+from self_annotator.validator import validate
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
     atomic_write_jsonl,
@@ -90,18 +92,32 @@ class PromptAndPathTests(unittest.TestCase):
         )
 
     def test_prompt_contract_is_unchanged(self) -> None:
-        self.assertEqual(
-            self.config["prompt"]["version"], "skill-inline-annotation-qwen"
-        )
+        self.assertEqual(set(self.config["prompt"]), {"template"})
         self.assertEqual(self.template.count("<sentence_json>"), 1)
         self.assertIn('"annotated_sentence"', self.template)
         self.assertIn("<skill>", self.template)
         self.assertIn("character-for-character identical", self.template)
 
+    def test_only_active_templates_and_configs(self):
+        template_root = PROJECT_ROOT / "code/self_annotator/prompt_template"
+        expected = {
+            "qwen": "skill_annotation_qwen.txt",
+            "gpt6_luna": "skill_annotation_gpt.txt",
+            "gpt6_sol": "skill_annotation_gpt.txt",
+            "gpt6_sol_minimal": "skill_annotation_minimal.txt",
+        }
+        self.assertEqual({p.name for p in template_root.glob("*.txt")}, set(expected.values()))
+        for name, filename in expected.items():
+            config = load_json(PROJECT_ROOT / "config" / f"self_annotator_{name}.json")
+            self.assertNotIn("version", config)
+            self.assertEqual(config["prompt"], {"template": f"code/self_annotator/prompt_template/{filename}"})
+            prompts = generate_prompts([{"idx": 1, "sentence": "SQL"}], load_prompt_template(template_root / filename))
+            self.assertEqual(set(prompts[0]), {"idx", "sentence", "prompt"})
+
     def test_prompt_generation_json_quotes_sentence(self) -> None:
         records = validate_records([{"idx": 7, "sentence": 'Use "C++".'}])
         prompts = generate_prompts(
-            records, self.template, self.config["prompt"]["version"]
+            records, self.template
         )
         self.assertIn(json.dumps('Use "C++".', ensure_ascii=False), prompts[0]["prompt"])
 
@@ -176,7 +192,6 @@ class InlineParserTests(unittest.TestCase):
         raw = [{
             "idx": 9,
             "sentence": sentence,
-            "prompt_version": "skill-inline-annotation-qwen",
             "model": "fake",
             "samples": [{
                 "sample_index": sample_index,
@@ -424,7 +439,6 @@ def _raw_record(idx: int, sentence: str, positive: bool) -> dict:
         "idx": idx,
         "sentence": sentence,
         "prompt": "unchanged prompt",
-        "prompt_version": "skill-inline-annotation-qwen",
         "model": "fake-model",
         "status": "complete",
         "samples": [
@@ -452,11 +466,12 @@ class OfflineReplayTests(unittest.TestCase):
             atomic_write_json(
                 source / "manifest.json",
                 {
-                    "run_id": "source-five",
+                    **header("self_annotation"), "run_id": "source-five",
                     "status": "completed",
                     "compatibility": {
                         "annotation_schema": "skill-inline-span-v1",
-                        "selected_count": 2,
+                        "selected_count": 2, "generation": {"samples": 5},
+                        "dataset_id": "fixture", "input_sha256": "a" * 64,
                     },
                 },
             )
@@ -467,6 +482,8 @@ class OfflineReplayTests(unittest.TestCase):
                 source_root=source, run_id="offline-test", config=config
             )
             target = root / "derived" / "offline-test"
+            atomic_write_json(root / "config.json", config)
+            self.assertEqual(validate(root / "config.json", "offline-test")["dataset_id"], "fixture")
             self.assertEqual(manifest["status"], "completed")
             self.assertFalse(manifest["network_called"])
             self.assertTrue(manifest["source_unchanged"])

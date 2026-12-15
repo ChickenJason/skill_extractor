@@ -16,13 +16,6 @@ TRF_STAGE3_BOUNDARY_GUIDANCE = (
 )
 
 
-def ensure_trf_stage3_boundary_guidance(prompt: str) -> str:
-    """Add guidance once when preparing new prompts, never when resuming a run."""
-    if TRF_STAGE3_BOUNDARY_GUIDANCE.rstrip() in prompt:
-        return prompt
-    return TRF_STAGE3_BOUNDARY_GUIDANCE + prompt
-
-
 def build_skill_terms_stage1_prompt(sentence: str) -> str:
     """Return the original TRF preliminary Skill-term prompt unchanged."""
     target = json.dumps(sentence, ensure_ascii=False)

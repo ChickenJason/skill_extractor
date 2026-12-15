@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,51 +16,25 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from common.inference_outputs import (  # noqa: E402
-    GENERATED_FILE_NAMES,
-    RESULT_FILE_NAMES,
-    RESUME_COMPATIBILITY_FIELDS,
-    clear_generated_files,
-    latest_attempts,
-    same_resume_settings,
-    split_result_records as _split_result_records,
-    write_result_artifacts,
-    write_split_result_files as _write_split_result_files,
-)
-from common.io_utils import (  # noqa: E402
-    append_jsonl,
-    atomic_write_json,
-    load_json,
-    resolve_project_path,
-    utc_now,
-    validate_run_id,
-)
+from common.inference_lifecycle import execute_inference, prepare_inference  # noqa: E402
+from common.inference_outputs import write_result_artifacts  # noqa: E402
+from common.io_utils import append_jsonl, resolve_project_path, validate_run_id  # noqa: E402
+from self_annotator.config import load_inference_config  # noqa: E402
+from common.qwen_runtime import create_client, require_credentials, resolve_provider  # noqa: E402
+from common.skill_spans import PARSER_VERSION  # noqa: E402
+from demo_retrieval.cli import check_inputs  # noqa: E402
 from demo_retrieval.runtime import resolve_retrieval  # noqa: E402
-from common.qwen_runtime import (  # noqa: E402
-    apply_resolved_provider,
-    require_resume_provider,
-)
-from helpfulness_inference.AskQwen_helpfulness import (  # noqa: E402
-    STAGES,
-    create_client,
-    require_credentials,
-    resolve_provider,
-    run_conversation,
-)
+from helpfulness_inference.AskQwen_helpfulness import STAGES, run_conversation  # noqa: E402
 from helpfulness_inference.core import (  # noqa: E402
-    PARSER_VERSION,
-    PROMPT_VERSION,
+    template_material,
     build_prompts,
 )
 from demo_retrieval.ranking import RANKING_RULES, RANKING_VERSION  # noqa: E402
 
 
-_latest_attempts = latest_attempts
-_clear_generated_files = clear_generated_files
-_same_resume_settings = same_resume_settings
 _RESULT_REQUIRED_FIELDS = {
     "idx", "sentence", "prediction", "prompts", "status", "error",
-    "prompt_version", "retrieval", "responses", "parsed", "example_id_map",
+    "retrieval", "responses", "parsed", "example_id_map",
     "retrieval_source", "ranking_version",
 }
 _PROCESS_EXTRA_FIELDS = (
@@ -83,11 +58,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--config", default="config/self_annotator_qwen.json")
     parser.add_argument(
-        "--example-set", "--demo-input", dest="demo_input",
+        "--example-set", dest="demo_input",
         help="Example sentence JSON; its embedding is matched by filename",
     )
     parser.add_argument(
-        "--test-set", "--query-input", dest="query_input",
+        "--test-set", dest="query_input",
         help="Test sentence JSON; its embedding is matched by filename",
     )
     parser.add_argument(
@@ -104,6 +79,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Sample span-set audit; inferred beside --decisions for span_f1/span_jaccard",
     )
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Maximum simultaneous conversations (default: 1)")
     parser.add_argument("--model")
     parser.add_argument(
         "--max-tokens", type=int,
@@ -112,21 +89,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--no-progress", action="store_true", help="Suppress progress on stderr")
     args = parser.parse_args(argv)
-    required = ["query_input"] if args.retrieval_input else ["demo_input", "query_input"]
-    missing = [name.replace("_", "-") for name in required if not getattr(args, name)]
-    if missing:
-        parser.error(f"required input arguments are missing: {', '.join(missing)}")
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    check_inputs(parser, args)
     return args
 
 
 def _compatibility(
     args: argparse.Namespace, paths: dict[str, Path], config_path: Path,
-    model: dict[str, Any], generation: dict[str, Any], *,
-    prompt_version: str = PROMPT_VERSION,
+    model: dict[str, Any], generation: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "parser_version": PARSER_VERSION,
-        "prompt_version": prompt_version,
         "inputs": {
             name: {"path": str(path)}
             for name, path in paths.items()
@@ -165,7 +139,6 @@ def _same_prompt_snapshot(saved: Any, generated: Any) -> bool:
 
 def _prompt_records(
     inputs: dict[str, Any], args: argparse.Namespace, progress: ProgressCallback | None = None,
-    *, prompt_version: str = PROMPT_VERSION,
 ) -> list[dict[str, Any]]:
     queries = inputs["queries"][:args.limit] if args.limit is not None else inputs["queries"]
     records = []
@@ -173,11 +146,10 @@ def _prompt_records(
     interval = max(1, total // 10)
     for position, query in enumerate(queries, start=1):
         evidence = inputs["by_idx"][query["idx"]]
-        prepared = build_prompts(query, evidence, prompt_version=prompt_version)
+        prepared = build_prompts(query, evidence)
         records.append({
             "idx": query["idx"],
             "sentence": query["sentence"],
-            "prompt_version": prompt_version,
             "prompts": prepared["prompts"],
             "example_id_map": prepared["example_id_map"],
             "retrieval": evidence,
@@ -189,32 +161,9 @@ def _prompt_records(
     return records
 
 
-def split_result_records(
-    records: list[dict[str, Any]], *,
-    created_at_by_idx: dict[int, str | None] | None = None,
-) -> dict[str, list[dict[str, Any]]]:
-    """Partition current query results into four idx-aligned JSONL datasets."""
-
-    return _split_result_records(
-        records, created_at_by_idx=created_at_by_idx,
-        required_fields=_RESULT_REQUIRED_FIELDS, process_extra_fields=_PROCESS_EXTRA_FIELDS,
-    )
-
-
-def write_split_result_files(
-    root: Path, records: list[dict[str, Any]], *,
-    created_at_by_idx: dict[int, str | None] | None = None,
-    refuse_mismatch: bool = False,
-) -> None:
-    _write_split_result_files(
-        root, records, created_at_by_idx=created_at_by_idx, refuse_mismatch=refuse_mismatch,
-        required_fields=_RESULT_REQUIRED_FIELDS, process_extra_fields=_PROCESS_EXTRA_FIELDS,
-    )
-
-
 def _write_outputs(
     root: Path, prompts: list[dict[str, Any]], attempts: list[dict[str, Any]],
-    latest: dict[int, dict[str, Any]], *, write_legacy_results: bool = False,
+    latest: dict[int, dict[str, Any]],
 ) -> dict[str, Any]:
     results = []
     for prompt in prompts:
@@ -233,7 +182,7 @@ def _write_outputs(
             "error": attempt["error"] if attempt else None,
         })
     return write_result_artifacts(
-        root, results, attempts, latest, write_legacy_results=write_legacy_results,
+        root, results, attempts, latest,
         required_fields=_RESULT_REQUIRED_FIELDS, process_extra_fields=_PROCESS_EXTRA_FIELDS,
     )
 
@@ -243,12 +192,17 @@ def run(
     progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     validate_run_id(args.run_id)
+    root = PROJECT_ROOT / "output" / "helpfulness_inference" / args.run_id
+    if root.exists() and not args.resume:
+        raise FileExistsError(f"Run ID already exists: {root}. Use --resume or a new run-id.")
+    if args.workers < 1:
+        raise ValueError("--workers must be positive")
     if args.limit is not None and args.limit < 1:
         raise ValueError("--limit must be positive")
     if args.max_tokens is not None and args.max_tokens < 1:
         raise ValueError("--max-tokens must be positive")
     config_path = resolve_project_path(PROJECT_ROOT, args.config).resolve()
-    config = load_json(config_path)
+    config = load_inference_config(config_path)
     model = {
         "name": args.model or config["model"]["name"],
         "enable_thinking": False,
@@ -282,122 +236,19 @@ def run(
         f"eligible_examples={inputs['eligible_examples']}, "
         f"dimension={inputs['dimension']}",
     )
-    root = PROJECT_ROOT / "output" / "helpfulness_inference" / args.run_id
-    snapshot_path = root / "prompts" / "records.json"
-    manifest_path = root / "manifest.json"
-    prompt_version = PROMPT_VERSION
-    if args.resume and manifest_path.is_file():
-        saved = load_json(manifest_path)
-        saved_settings = saved.get("compatibility") if isinstance(saved, dict) else None
-        saved_version = (saved_settings.get("prompt_version")
-                         if isinstance(saved_settings, dict) else None)
-        if saved_version != PROMPT_VERSION:
-            raise ValueError(
-                f"Cannot resume Helpfulness run with prompt version {saved_version!r}; "
-                f"current version is {PROMPT_VERSION!r}. Use a new run-id."
-            )
-    compatibility = _compatibility(
-        args, paths, config_path, model, generation, prompt_version=prompt_version
+    prompts, manifest = prepare_inference(
+        root, "helpfulness", _prompt_records(inputs, args, progress), template_material(),
+        _compatibility(args, paths, config_path, model, generation), inputs, client_model, config,
+        resume=args.resume, same_snapshot=_same_prompt_snapshot,
     )
-    generated = _prompt_records(inputs, args, progress, prompt_version=prompt_version)
-    if args.resume:
-        if not manifest_path.is_file() or not snapshot_path.is_file():
-            raise FileNotFoundError(f"Cannot resume without manifest and prompt snapshot: {root}")
-        manifest = load_json(manifest_path)
-        if (manifest.get("run_id") != args.run_id
-                or not _same_resume_settings(manifest.get("compatibility"), compatibility)):
-            raise ValueError("Resume settings differ; omit --resume to rerun this run-id")
-        require_resume_provider(manifest, client_model, config)
-        prompts = load_json(snapshot_path)
-        if not _same_prompt_snapshot(prompts, generated):
-            raise ValueError("Resume prompts differ; omit --resume to rerun this run-id")
-        manifest["resumed_at"] = utc_now()
-    else:
-        _clear_generated_files(root)
-        prompts = generated
-        atomic_write_json(snapshot_path, prompts)
-        manifest = {
-            "schema_version": 2,
-            "run_id": args.run_id,
-            "created_at": utc_now(),
-            "status": "running",
-            "compatibility": compatibility,
-            "provider": {
-                "name": config["provider"]["name"],
-                "base_url": None,
-                "api_key": "<redacted>",
-            },
-            "vector_dimension": inputs["dimension"],
-            "eligible_examples": inputs["eligible_examples"],
-        }
-        apply_resolved_provider(
-            manifest, client_model, config, name=config["provider"]["name"],
-        )
-    atomic_write_json(manifest_path, manifest)
-    write_legacy_results = manifest.get("schema_version") == 1
-    attempt_path = root / "attempts.jsonl"
-    expected = {record["idx"] for record in prompts}
-    latest, attempts = _latest_attempts(attempt_path, expected)
-    pending = [
-        prompt for prompt in prompts
-        if latest.get(prompt["idx"], {}).get("status") != "complete"
-    ]
-    _report(
-        progress,
-        f"Online inference: total={len(prompts)}, "
-        f"already_complete={len(prompts) - len(pending)}, pending={len(pending)}",
+    return execute_inference(
+        root, prompts, manifest, workers=args.workers,
+        credentials=lambda: credentials if credentials is not None else require_credentials(client_model),
+        create_client=partial(create_client, model=client_model, generation=generation,
+                              client_factory=client_factory),
+        run_conversation=run_conversation, write_outputs=_write_outputs,
+        append_attempt=append_jsonl, progress=progress,
     )
-    if not pending:
-        summary = _write_outputs(
-            root, prompts, attempts, latest, write_legacy_results=write_legacy_results
-        )
-        manifest["status"] = "completed"
-        manifest["summary"] = summary
-        atomic_write_json(manifest_path, manifest)
-        _report(progress, f"All queries already complete; output={root}")
-        return {"run_root": str(root), **summary}
-
-    api_key, base_url = credentials if credentials is not None else require_credentials(client_model)
-    client = create_client(
-        api_key=api_key, base_url=base_url, model=client_model,
-        generation=generation, client_factory=client_factory,
-    )
-    manifest["provider"]["base_url"] = base_url
-    manifest["status"] = "running"
-    atomic_write_json(manifest_path, manifest)
-    for position, prompt in enumerate(pending, start=1):
-        idx = prompt["idx"]
-        attempt = run_conversation(
-            client, prompt, generation, secrets=[api_key],
-            on_stage=lambda stage, position=position, idx=idx: _report(
-                progress,
-                f"Online {position}/{len(pending)} idx={idx} Stage {stage[-1]}/3 requesting...",
-            ),
-        )
-        append_jsonl(attempt_path, attempt)
-        attempts.append(attempt)
-        latest[prompt["idx"]] = attempt
-        summary = _write_outputs(
-            root, prompts, attempts, latest, write_legacy_results=write_legacy_results
-        )
-        manifest["summary"] = summary
-        atomic_write_json(manifest_path, manifest)
-        _report(
-            progress,
-            f"Online {position}/{len(pending)} idx={idx} status={attempt['status']}",
-        )
-    summary = _write_outputs(
-        root, prompts, attempts, latest, write_legacy_results=write_legacy_results
-    )
-    manifest["status"] = (
-        "completed" if summary["statuses"].get("complete") == len(prompts)
-        else "completed_with_errors"
-    )
-    manifest["completed_at"] = utc_now()
-    manifest["summary"] = summary
-    atomic_write_json(manifest_path, manifest)
-    _report(progress, f"Run finished: statuses={summary['statuses']}; output={root}")
-    return {"run_root": str(root), **summary}
 
 
 def main(argv: list[str] | None = None) -> int:

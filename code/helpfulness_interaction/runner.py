@@ -28,11 +28,13 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--helpfulness-run",
-                        help="Source directory (new runs only; multi_sample requires current v7)")
+                        help="Source directory (new runs only)")
     # Preserve omitted values so resume can distinguish overrides from defaults.
     parser.add_argument("--variant", choices=("multi_sample", "self_reflection"), help="Default: multi_sample")
     parser.add_argument("--scope", choices=("all",), help="Default: all")
     parser.add_argument("--samples", type=int, help="Complete samples per query (default: 5)")
+    parser.add_argument("--workers", type=int,
+                        help="Maximum simultaneous sampling or reflection conversations (default: 1)")
     parser.add_argument("--reflection-rounds", type=int,
                         help="Additional three-stage reflection rounds (default: 1; 0 keeps baseline)")
     parser.add_argument("--temperature", type=float, help="Sampling temperature (default: 0.7)")
@@ -44,7 +46,7 @@ def parse_args(argv=None):
     parser.add_argument("--reaggregate-from", help="Offline re-vote a Helpfulness sampling run")
     parser.add_argument("--no-progress", action="store_true")
     args = parser.parse_args(argv)
-    for name in ("samples", "limit", "max_tokens"):
+    for name in ("samples", "workers", "limit", "max_tokens"):
         value = getattr(args, name)
         if value is not None and value < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
@@ -66,7 +68,7 @@ def parse_args(argv=None):
 
 def run(args, *, client_factory=None, progress=None, preview=False):
     if args.reaggregate_from:
-        return sampling_runner.reaggregate(
+        return sampling_runner.run(
             args, project_root=PROJECT_ROOT, progress=progress, preview=preview,
         )
     saved = None
@@ -75,7 +77,8 @@ def run(args, *, client_factory=None, progress=None, preview=False):
         require(not preview, "Offline preview does not accept --resume")
         validate_run_id(args.run_id)
         saved = load_json(PROJECT_ROOT / "output/helpfulness_interaction" / args.run_id / "manifest.json")
-        variant = saved["mode"]
+        variant = saved.get("mode")
+        require(variant in ("multi_sample", "self_reflection"), "Invalid run mode. Use a new run-id.")
         require(args.variant is None or args.variant == variant, "Resume variant conflicts")
         error = mode_option_error(args, variant)
         require(error is None, error)

@@ -6,9 +6,9 @@ import json
 from typing import Any
 
 from self_annotator.parse_answers import (
-    recover_exact_tag_payloads,
+    inline_annotation_text,
+    project_tagged_spans,
     scan_inline_tags,
-    validate_inline_annotation,
 )
 
 PARSER_VERSION = "skill-trf-stage3-mojibake-v1"
@@ -44,28 +44,33 @@ def parse_response_with_reconstruction(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if stage != "stage3":
         raise ValueError(f"Unknown stage: {stage}")
+    prediction, reconstruction, _ = parse_stage3_with_annotation(content, sentence)
+    return prediction, reconstruction
+
+
+def parse_stage3_with_annotation(
+    content: str, sentence: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
+    """Return the prediction, audit and original decoded annotation in one pass."""
     try:
         value = json.loads(content)
     except (TypeError, json.JSONDecodeError) as error:
-        raise ValueError(f"{stage} is not a JSON object: {error}") from error
+        raise ValueError(f"stage3 is not a JSON object: {error}") from error
     if not isinstance(value, dict):
-        raise ValueError(f"{stage} must be a JSON object")
-    try:
-        spans = validate_inline_annotation(value, sentence)["spans"]
+        raise ValueError("stage3 must be a JSON object")
+    reconstructed, spans = scan_inline_tags(inline_annotation_text(value))
+    if reconstructed == sentence:
         reconstruction = {"status": "exact", "replacements": []}
-    except ValueError as error:
-        if str(error) != "Removing skill tags must reconstruct the original sentence exactly":
-            raise
+    else:
         # Handle cases where the source contains mojibake and the LLM silently repairs it.
-        reconstructed, tagged_spans = scan_inline_tags(value["annotated_sentence"])
         replacements = _allowed_mojibake_repairs(sentence, reconstructed)
-        if any(sentence[span["start"]:span["end"]] != span["text"] for span in tagged_spans):
-            raise ValueError("Stage 3 changed text inside a Skill tag") from error
-        spans, _ = recover_exact_tag_payloads(value["annotated_sentence"], sentence)
+        if any(sentence[span["start"]:span["end"]] != span["text"] for span in spans):
+            raise ValueError("Stage 3 changed text inside a Skill tag")
+        spans = project_tagged_spans(spans, sentence)
         reconstruction = {"status": "projected", "replacements": replacements}
     if any(not span["text"].strip() for span in spans):
         raise ValueError("stage3 Skill tags cannot contain only whitespace")
-    return {"has_skill": bool(spans), "spans": spans}, reconstruction
+    return {"has_skill": bool(spans), "spans": spans}, reconstruction, value
 
 
 def parse_response(stage: str, content: str, sentence: str) -> dict[str, Any]:

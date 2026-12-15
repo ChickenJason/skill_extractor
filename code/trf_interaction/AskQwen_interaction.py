@@ -7,7 +7,8 @@ import time
 from typing import Any
 
 from common.io_utils import redact_secrets, utc_now
-from common.skill_spans import parse_response_with_reconstruction
+from common.reflection_render import normalized_usage
+from common.skill_spans import parse_response_with_reconstruction, parse_stage3_with_annotation
 
 
 def run_stage4(client: Any, prompt: dict[str, Any], generation: dict[str, Any],
@@ -28,11 +29,15 @@ def run_reflection_step(client: Any, prompt: dict[str, Any], generation: dict[st
         content = raw["content"]
         if not isinstance(content, str):
             raise ValueError("Missing model response text")
-        prediction = parse_response_with_reconstruction("stage3", content, prompt["sentence"])[0] if stage == "stage3" else None
+        prediction = workspace_payload = None
+        if stage == "stage3":
+            prediction, _, workspace_payload = parse_stage3_with_annotation(content, prompt["sentence"])
     except (ValueError, TypeError, KeyError) as error:
         return {"status": "format_error", "error": {"stage": stage, "type": type(error).__name__,
                 "message": redact_secrets(str(error), secrets or [])}}
-    return {"status": "complete", "content": content, "prediction": prediction, "error": None}
+    return {"status": "complete", "content": content, "prediction": prediction, "error": None,
+            "workspace_payload": workspace_payload,
+            "usage": normalized_usage((raw or {}).get("usage"))}
 
 
 def _run_step(client: Any, prompt: dict[str, Any], generation: dict[str, Any],

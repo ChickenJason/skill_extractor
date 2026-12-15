@@ -7,18 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from common.io_utils import load_json
-from common.skill_prompts import build_skill_terms_stage1_prompt, ensure_trf_stage3_boundary_guidance
-from common.skill_spans import (
-    PARSER_VERSION, parse_response, parse_response_with_reconstruction,
-)
+from common.skill_prompts import build_skill_terms_stage1_prompt, TRF_STAGE3_BOUNDARY_GUIDANCE
 from demo_retrieval.core import (
-    Vector, load_decisions, load_embeddings, load_sentences, retrieve as retrieve_examples,
-    load_inputs as load_retrieval_inputs, normalize_vector as _normalize_vector,
+    load_embeddings, retrieve as retrieve_examples, load_inputs as load_retrieval_inputs,
 )
-from demo_retrieval.ranking import RANKING_RULES, cosine, score_decision  # compatibility exports
+from demo_retrieval.ranking import cosine
 from embedding.embed_trfs import validate_trfs
-
-PROMPT_VERSION = "skill-trf-three-stage-v4-boundary-guidance"
 
 
 def load_trf_inputs(paths: dict[str, Path], dimension: int) -> dict[str, Any]:
@@ -37,7 +31,7 @@ def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") ->
 def attach_trfs(
     evidence: dict[str, Any], inputs: dict[str, Any], *, trf_top_k: int,
 ) -> dict[str, Any]:
-    """Return the legacy TRF evidence shape without mutating shared retrieval data."""
+    """Keep pseudo-labels out of TRF evidence without mutating shared retrieval data."""
     trf_rank = {word: rank for rank, word in enumerate(inputs["trf_words"])}
     demonstrations = []
     for demo in evidence["demonstrations"]:
@@ -47,10 +41,10 @@ def attach_trfs(
             for word in inputs["trf_words"]
         ]
         trfs.sort(key=lambda item: (-item["similarity"], trf_rank[item["word"]], item["word"]))
-        legacy = {key: demo[key] for key in (
+        fields = {key: demo[key] for key in (
             "idx", "sentence", "decision_status", "similarity", "consistency"
         )}
-        demonstrations.append({**legacy, "trfs": trfs[:trf_top_k]})
+        demonstrations.append({**fields, "trfs": trfs[:trf_top_k]})
     nearest = [
         {key: demo[key] for key in (
             "idx", "sentence", "decision_status", "similarity", "consistency"
@@ -84,7 +78,7 @@ def build_prompts(query: dict[str, Any], evidence: dict[str, Any]) -> dict[str, 
         f"Target sentence: {sentence}\n"
         f"{examples if examples else 'No examples are available.'}"
     )
-    stage3 = ensure_trf_stage3_boundary_guidance(
+    stage3 = TRF_STAGE3_BOUNDARY_GUIDANCE + (
         "Using the earlier Skill-term assessment and inferred TRFs, mark only Skill "
         "spans in the target sentence. Copy the target sentence character for character "
         "and only insert <skill> immediately before each Skill span and </skill> "
@@ -102,3 +96,8 @@ def build_prompts(query: dict[str, Any], evidence: dict[str, Any]) -> dict[str, 
     return {"stage1": stage1, "stage2": stage2, "stage3": stage3}
 
 
+def template_material():
+    """Render the two example layouts with fixed slots, independent of run data."""
+    demo = {"sentence": "<example>", "trfs": [{"word": "<term>"}]}
+    return [build_prompts({"sentence": "<target>"}, {"demonstrations": demos})
+            for demos in ([], [demo])]

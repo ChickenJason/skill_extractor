@@ -16,15 +16,13 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.config import ANNOTATION_SCHEMA, load_annotation_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
     atomic_write_jsonl,
-    build_self_annotation_run_paths,
-    load_json,
     read_jsonl,
     resolve_project_path,
     utc_now,
-    validate_run_id,
 )
 OPEN_TAG = "<skill>"
 CLOSE_TAG = "</skill>"
@@ -217,6 +215,13 @@ def recover_exact_tag_payloads(
     reconstructed, tagged_spans = scan_inline_tags(annotated_sentence)
     if reconstructed == sentence:
         raise ValueError("Exact reconstruction does not require payload projection")
+    return project_tagged_spans(tagged_spans, sentence), _source_edit_summary(sentence, reconstructed)
+
+
+def project_tagged_spans(
+    tagged_spans: list[dict[str, Any]], sentence: str
+) -> list[dict[str, Any]]:
+    """Project already scanned payloads without reading the annotated text again."""
     if not tagged_spans:
         raise ValueError("A modified negative response cannot be recovered safely")
 
@@ -226,16 +231,14 @@ def recover_exact_tag_payloads(
         raise ValueError(
             "Tagged payloads do not have one unique ordered exact mapping in the source sentence"
         )
-    spans = [
+    return [
         {"text": payload, "start": start, "end": end}
         for payload, (start, end) in zip(payloads, assignment)
     ]
-    return spans, _source_edit_summary(sentence, reconstructed)
 
 
-def validate_inline_annotation(
-    value: dict[str, Any], sentence: str
-) -> dict[str, Any]:
+def inline_annotation_text(value: dict[str, Any]) -> str:
+    """Validate the single-field response envelope and return its text."""
     if set(value) != {"annotated_sentence"}:
         missing = {"annotated_sentence"} - set(value)
         unexpected = set(value) - {"annotated_sentence"}
@@ -249,7 +252,13 @@ def validate_inline_annotation(
     annotated_sentence = value["annotated_sentence"]
     if not isinstance(annotated_sentence, str):
         raise TypeError("annotated_sentence must be a string")
-    _, spans = extract_inline_spans(annotated_sentence, sentence)
+    return annotated_sentence
+
+
+def validate_inline_annotation(
+    value: dict[str, Any], sentence: str
+) -> dict[str, Any]:
+    _, spans = extract_inline_spans(inline_annotation_text(value), sentence)
     return {
         "has_skill": 1 if spans else 0,
         "spans": spans,
@@ -380,7 +389,6 @@ def parse_raw_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 {
                     "idx": idx,
                     "sentence": sentence,
-                    "prompt_version": record.get("prompt_version"),
                     "model": record.get("model"),
                     "sample_index": sample_index,
                     "parse_status": parse_status,
@@ -412,7 +420,7 @@ def build_parse_summary(parsed_records: list[dict[str, Any]]) -> dict[str, Any]:
         errors[error] = errors.get(error, 0) + 1
     return {
         "updated_at": utc_now(),
-        "annotation_schema": "skill-inline-span-v1",
+        "annotation_schema": ANNOTATION_SCHEMA,
         "parser_version": PARSER_VERSION,
         "records": len(parsed_records),
         "statuses": {
@@ -430,15 +438,6 @@ def build_parse_summary(parsed_records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _validate_active_run_schema(config: dict[str, Any], manifest: dict[str, Any]) -> None:
-    expected = config.get("annotation_schema")
-    actual = manifest.get("compatibility", {}).get("annotation_schema")
-    if expected != "skill-inline-span-v1" or actual != expected:
-        raise ValueError(
-            "Run manifest is not compatible with the active skill-inline-span-v1 pipeline"
-        )
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
@@ -451,11 +450,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
-    run_id = validate_run_id(args.run_id)
-    config_path = resolve_project_path(PROJECT_ROOT, args.config)
-    config = load_json(config_path)
-    paths = build_self_annotation_run_paths(PROJECT_ROOT, config["output"], run_id)
-    _validate_active_run_schema(config, load_json(paths.manifest))
+    config, paths, _ = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
     input_path = (
         resolve_project_path(PROJECT_ROOT, args.input)
         if args.input is not None

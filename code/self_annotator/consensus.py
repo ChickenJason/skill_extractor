@@ -16,15 +16,12 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.config import CONSENSUS_SCHEMA, load_annotation_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
     atomic_write_jsonl,
-    build_self_annotation_run_paths,
-    load_json,
     read_jsonl,
-    resolve_project_path,
     utc_now,
-    validate_run_id,
 )
 from self_annotator.hard_span_matcher import (  # noqa: E402
     hard_match_family,
@@ -32,7 +29,6 @@ from self_annotator.hard_span_matcher import (  # noqa: E402
 )
 
 
-CONSENSUS_SCHEMA = "span-xmlc-majority-anchor-overlap-v2"
 EXPECTED_SAMPLE_INDEXES = list(range(5))
 DECISION_STATUSES = ("accepted", "unsolved", "abstained", "negative")
 
@@ -519,18 +515,6 @@ def write_aggregation_outputs(
     atomic_write_json(output_dir / "summary.json", build_summary(consensus_records))
 
 
-def _validate_active_run_schema(config: dict[str, Any], manifest: dict[str, Any]) -> None:
-    compatibility = manifest.get("compatibility", {})
-    if config.get("consensus_schema") != CONSENSUS_SCHEMA:
-        raise ValueError(f"Active config consensus_schema must be {CONSENSUS_SCHEMA}")
-    if compatibility.get("annotation_schema") != config.get("annotation_schema"):
-        raise ValueError("Run annotation schema does not match the active configuration")
-    if compatibility.get("consensus_schema") != config.get("consensus_schema"):
-        raise ValueError("Run consensus schema does not match the active configuration")
-    if compatibility.get("aggregation") != config.get("aggregation"):
-        raise ValueError("Run aggregation config does not match the active configuration")
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
@@ -539,11 +523,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    run_id = validate_run_id(args.run_id)
-    config_path = resolve_project_path(PROJECT_ROOT, args.config)
-    config = load_json(config_path)
-    paths = build_self_annotation_run_paths(PROJECT_ROOT, config["output"], run_id)
-    _validate_active_run_schema(config, load_json(paths.manifest))
+    config, paths, _ = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
     records = read_jsonl(paths.parsed / "samples.jsonl")
     consensus, audit, uncertainty = aggregate_records(records, config["aggregation"])
     write_aggregation_outputs(paths.aggregated, consensus, audit, uncertainty)

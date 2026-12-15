@@ -1,4 +1,4 @@
-"""Overlap-family matching with legacy anchor coverage or symmetric character IoU."""
+"""Overlap-family matching with anchor coverage or symmetric character IoU."""
 
 from __future__ import annotations
 

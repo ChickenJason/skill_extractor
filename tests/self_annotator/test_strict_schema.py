@@ -26,7 +26,7 @@ from self_annotator import ask_qwen as ASK  # noqa: E402
 EXPECTED_FORMAT = {
     "type": "json_schema",
     "json_schema": {
-        "name": "skill_inline_annotation_v1",
+        "name": "skill_inline_annotation",
         "strict": True,
         "schema": {
             "type": "object",
@@ -40,7 +40,6 @@ QUERY = {
     "idx": 1,
     "sentence": "Synthetic test sentence.",
     "prompt": "Return the synthetic annotation as JSON.",
-    "prompt_version": "synthetic-test-v1",
 }
 
 
@@ -49,11 +48,10 @@ def config_fixture() -> dict:
     return {
         "schema_version": 1,
         "module": "self_annotator",
-        "version": "synthetic-test-v1",
         "annotation_schema": "skill-inline-span-v1",
         "consensus_schema": "span-xmlc-majority-anchor-overlap-v2",
         "input": "unused.json",
-        "prompt": {},
+        "prompt": {"template": "template.txt"},
         "provider": {
             "name": "openai", "api_key": "test-key",
             "base_url": "https://example.invalid/v1",
@@ -283,7 +281,7 @@ class ManifestSchemaTests(unittest.TestCase):
 
     def compatibility(self, config=None):
         return ASK.compatibility_payload(
-            input_path=self.input_path, records=[],
+            input_path=self.input_path, records=[], template="<sentence_json>",
             config=self.config if config is None else config, limit=None,
         )
 
@@ -297,7 +295,7 @@ class ManifestSchemaTests(unittest.TestCase):
         compatibility = self.compatibility()
         self.assertEqual(compatibility["model"], {
             "name": "test-model", "enable_thinking": False, "structured_output": True,
-            "strict_schema": True, "response_schema_name": "skill_inline_annotation_v1",
+            "strict_schema": True, "response_schema_name": "skill_inline_annotation",
             "response_schema_sha256": sha256_json(EXPECTED_FORMAT["json_schema"]["schema"]),
         })
         manifest = self.manifest(compatibility)
@@ -353,7 +351,7 @@ class ManifestSchemaTests(unittest.TestCase):
         changed_schema = deepcopy(ASK.ANNOTATION_RESPONSE_SCHEMA)
         changed_schema["properties"]["annotated_sentence"]["minLength"] = 1
         for name, value in (
-            ("ANNOTATION_RESPONSE_SCHEMA_NAME", "skill_inline_annotation_v2"),
+            ("ANNOTATION_RESPONSE_SCHEMA_NAME", "changed_response_name"),
             ("ANNOTATION_RESPONSE_SCHEMA", changed_schema),
         ):
             with self.subTest(field=name), patch.object(ASK, name, value):

@@ -1,4 +1,4 @@
-"""Reparse and reaggregate an archived five-sample run without network access."""
+"""Reparse and reaggregate a completed five-sample run without network access."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from common.run_contract import RUN_SCHEMA, require_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
     atomic_write_jsonl,
@@ -21,7 +22,6 @@ from common.io_utils import (  # noqa: E402
     resolve_project_path,
     sha256_file,
     utc_now,
-    validate_run_id,
 )
 from self_annotator.ask_qwen import validate_config  # noqa: E402
 from self_annotator.parse_answers import (  # noqa: E402
@@ -48,19 +48,21 @@ def _validate_source(
         raise FileNotFoundError(f"Source manifest is missing: {manifest_path}")
     if not raw_path.is_file():
         raise FileNotFoundError(f"Source raw responses are missing: {raw_path}")
-    source_manifest = load_json(manifest_path)
+    source_manifest = require_run(load_json(manifest_path), "self_annotation")
     if source_manifest.get("status") not in {"completed", "completed_with_errors"}:
         raise ValueError("Source run must be completed before offline reaggregation")
     source_compatibility = source_manifest.get("compatibility", {})
     source_schema = source_compatibility.get("annotation_schema")
     if source_schema != config["annotation_schema"]:
         raise ValueError("Source annotation schema is incompatible with the active config")
-    if source_compatibility.get("generation", {}).get("samples") not in (None, 5):
+    if source_compatibility.get("generation", {}).get("samples") != 5:
         raise ValueError("Source run must use the fixed five-sample protocol")
 
+    if not all(source_compatibility.get(k) for k in ("dataset_id", "input_sha256")):
+        raise ValueError("Missing source dataset identity")
     records = latest_raw_records(raw_path)
     expected = source_manifest.get("compatibility", {}).get("selected_count")
-    if isinstance(expected, int) and len(records) != expected:
+    if type(expected) is not int or len(records) != expected:
         raise ValueError(
             f"Source manifest expects {expected} records but raw file contains {len(records)}"
         )
@@ -87,18 +89,20 @@ def reaggregate_run(
     """Create an immutable derived run from archived raw responses."""
 
     validate_config(config)
+    paths = build_self_annotation_run_paths(PROJECT_ROOT, config["output"], run_id)
     source_root = source_root.resolve()
     raw_path, raw_records, source_manifest = _validate_source(source_root, config)
     source_manifest_path = source_root / "manifest.json"
     raw_sha_before = sha256_file(raw_path)
     manifest_sha_before = sha256_file(source_manifest_path)
 
-    paths = build_self_annotation_run_paths(PROJECT_ROOT, config["output"], run_id)
-    if paths.root.exists() and any(paths.root.iterdir()):
+    if paths.root.exists():
         raise FileExistsError(f"Target run directory is not empty: {paths.root}")
-    paths.root.mkdir(parents=True, exist_ok=True)
+    paths.root.mkdir(parents=True, exist_ok=False)
     compatibility = {
-        "config_version": config["version"],
+        "selected_count": len(raw_records),
+        "dataset_id": source_manifest["compatibility"]["dataset_id"],
+        "input_sha256": source_manifest["compatibility"]["input_sha256"],
         "annotation_schema": config["annotation_schema"],
         "consensus_schema": config["consensus_schema"],
         "generation": config["generation"],
@@ -111,9 +115,13 @@ def reaggregate_run(
         "network_called": False,
     }
     manifest: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": RUN_SCHEMA,
+        "mode": "self_annotation",
+        "provider": {"resolved": source_manifest["provider"]["resolved"]},
         "run_id": run_id,
         "run_kind": "offline_reaggregation",
+        "template_sha256": source_manifest["template_sha256"],
+        "prompts_sha256": source_manifest["prompts_sha256"],
         "status": "running",
         "created_at": utc_now(),
         "network_called": False,
@@ -147,12 +155,8 @@ def reaggregate_run(
             decisions,
             annotation_schema=config["annotation_schema"],
             consensus_schema=config["consensus_schema"],
-            dataset_id=source_manifest.get("compatibility", {}).get(
-                "dataset_id", f"sentence-dataset-{raw_sha_before[:16]}"
-            ),
-            source_sha256=source_manifest.get("compatibility", {}).get(
-                "input_sha256", raw_sha_before
-            ),
+            dataset_id=compatibility["dataset_id"],
+            source_sha256=compatibility["input_sha256"],
         )
 
         if (
@@ -190,9 +194,7 @@ def reaggregate_run(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-run-root", type=Path, required=True)
-    parser.add_argument(
-        "--run-id", default="span-xmlc-base5-replay-majority3-anchor-v1"
-    )
+    parser.add_argument("--run-id", required=True)
     parser.add_argument(
         "--config", type=Path, default=PROJECT_ROOT / "config" / "self_annotator_qwen.json"
     )
@@ -201,13 +203,10 @@ def main() -> None:
     config_path = resolve_project_path(PROJECT_ROOT, args.config)
     config = load_json(config_path)
     source_root = resolve_project_path(PROJECT_ROOT, args.source_run_root)
-    run_id = validate_run_id(args.run_id)
     manifest = reaggregate_run(
-        source_root=source_root, run_id=run_id, config=config
+        source_root=source_root, run_id=args.run_id, config=config
     )
-    output_root = build_self_annotation_run_paths(
-        PROJECT_ROOT, config["output"], run_id
-    ).root
+    output_root = resolve_project_path(PROJECT_ROOT, config["output"]["runs_root"]) / manifest["run_id"]
     print(
         f"offline reaggregation completed: {manifest['summary']['consensus_records']} "
         f"sentences -> {output_root}"

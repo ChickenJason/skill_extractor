@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from common.io_utils import load_json, read_jsonl, resolve_project_path
+from common.run_contract import annotation_source
+from common.io_utils import read_jsonl, resolve_project_path
 from demo_retrieval.core import load_sentences
 
 
@@ -25,8 +26,8 @@ def auto_decisions_path(project_root: Path, demo_input: Path) -> Path:
         if not manifest_path.is_file():
             continue
         try:
-            manifest = load_json(manifest_path)
-            if not isinstance(manifest, dict) or manifest.get("status") != "completed":
+            manifest = annotation_source(path)
+            if manifest.get("status") != "completed":
                 continue
             completed_at = datetime.fromisoformat(manifest["completed_at"])
             if completed_at.tzinfo is None:
@@ -107,8 +108,19 @@ def raw_paths(project_root: Path, args: Any, *, ranking_rule: str) -> dict[str, 
     return paths
 
 
+def check_inputs(parser, args, *, decisions_required=False):
+    required = {"--test-set": args.query_input}
+    if not args.retrieval_input:
+        required["--example-set"] = args.demo_input
+        if decisions_required:
+            required["--decisions"] = args.decisions
+    missing = [flag for flag, value in required.items() if not value]
+    if missing:
+        parser.error(f"required input arguments are missing: {', '.join(missing)}")
+
+
 def reject_raw_only(args: Any) -> None:
-    present = [f"--{name.replace('_', '-')}" for name in RAW_ONLY_FIELDS
+    present = ["--example-set" if name == "demo_input" else f"--{name.replace('_', '-')}" for name in RAW_ONLY_FIELDS
                if getattr(args, name, None) is not None]
     if present:
         raise ValueError(f"Raw retrieval inputs cannot accompany --retrieval-input: {present}")

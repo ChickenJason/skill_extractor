@@ -31,6 +31,7 @@ def run(args):
     inputs = {**view, **load_trf_inputs(paths, view["dimension"])}
     records = _prompt_records(inputs, args)
     root = PROJECT_ROOT / "output" / "trf_inference" / ".previews" / args.run_id
+    root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "prompts" / "records.json", records)
     return {"preview_root": str(root), "queries": len(records)}
 

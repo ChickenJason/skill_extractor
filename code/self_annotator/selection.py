@@ -13,15 +13,12 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.config import load_annotation_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
     atomic_write_jsonl,
-    build_self_annotation_run_paths,
-    load_json,
     read_jsonl,
-    resolve_project_path,
     utc_now,
-    validate_run_id,
 )
 
 
@@ -109,6 +106,16 @@ def write_selection_outputs(
     ]
     atomic_write_json(output_dir / "annotations.json", formal)
     atomic_write_jsonl(output_dir / "decisions.jsonl", decisions)
+    write_selection_summary(output_dir, formal, decisions, annotation_schema, consensus_schema)
+
+
+def write_selection_summary(
+    output_dir: Path,
+    formal: list[dict[str, Any]],
+    decisions: list[dict[str, Any]],
+    annotation_schema: str,
+    consensus_schema: str,
+) -> None:
     counts = {
         status: sum(item["status"] == status for item in decisions)
         for status in DECISION_STATUSES
@@ -131,14 +138,6 @@ def write_selection_outputs(
     )
 
 
-def _validate_active_run_schema(config: dict[str, Any], manifest: dict[str, Any]) -> None:
-    compatibility = manifest.get("compatibility", {})
-    if compatibility.get("annotation_schema") != config.get("annotation_schema"):
-        raise ValueError("Run annotation schema does not match the active configuration")
-    if compatibility.get("consensus_schema") != config.get("consensus_schema"):
-        raise ValueError("Run consensus schema does not match the active configuration")
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
@@ -149,12 +148,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    run_id = validate_run_id(args.run_id)
-    config_path = resolve_project_path(PROJECT_ROOT, args.config)
-    config = load_json(config_path)
-    paths = build_self_annotation_run_paths(PROJECT_ROOT, config["output"], run_id)
-    manifest = load_json(paths.manifest)
-    _validate_active_run_schema(config, manifest)
+    config, paths, manifest = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
     formal, decisions = select_annotations(
         read_jsonl(paths.aggregated / "consensus.jsonl")
     )

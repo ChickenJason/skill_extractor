@@ -72,7 +72,8 @@ def require_resume_provider(
     """Reject a resume that would switch the recorded chat provider."""
 
     current = resolve_provider(*current_sources)
-    saved = resolve_provider(manifest)
+    provider = manifest.get("provider")
+    saved = provider.get("resolved") if isinstance(provider, dict) else None
     if saved != current:
         raise ValueError(
             f"Cannot resume with chat provider {current!r}; "

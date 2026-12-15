@@ -25,6 +25,7 @@ def run(args):
         setattr(args, field, view["parameters"][field])
     records = _prompt_records(view, args)
     root = PROJECT_ROOT / "output" / "helpfulness_inference" / ".previews" / args.run_id
+    root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "prompts" / "records.json", records)
     return {"preview_root": str(root), "queries": len(records),
             "resolved_inputs": {key: str(path) for key, path in view["paths"].items()}}

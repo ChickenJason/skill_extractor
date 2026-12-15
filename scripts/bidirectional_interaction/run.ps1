@@ -7,14 +7,13 @@ param(
     [switch]$Resume,
     [switch]$Preview,
     [switch]$NoProgress,
-    [string]$PythonExecutable = "python"
+    [string]$PythonExecutable = "python",
+    # Validate before integer conversion so PowerShell cannot round fractional limits.
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Workers
 )
 
 $ErrorActionPreference = "Stop"
 if ($Preview -and $Resume) { throw "-Preview cannot be combined with -Resume" }
-if (-not $Resume -and (-not $TrfRun -or -not $HelpfulnessRun)) {
-    throw "New runs require both -TrfRun and -HelpfulnessRun"
-}
 $ProjectRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
 $Entry = if ($Preview) { "preview.py" } else { "runner.py" }
 $Runner = Join-Path $ProjectRoot "code\bidirectional_interaction\$Entry"
@@ -24,6 +23,7 @@ if ($TrfRun) { $Cli += @("--trf-run", $TrfRun) }
 if ($HelpfulnessRun) { $Cli += @("--helpfulness-run", $HelpfulnessRun) }
 if ($null -ne $InteractionRounds) { $Cli += @("--interaction-rounds", "$InteractionRounds") }
 if ($null -ne $Limit) { $Cli += @("--limit", "$Limit") }
+if ($PSBoundParameters.ContainsKey("Workers")) { $Cli += @("--workers", $Workers) }
 if ($Resume) { $Cli += "--resume" }
 if ($NoProgress) { $Cli += "--no-progress" }
 & $PythonExecutable $Runner @Cli

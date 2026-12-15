@@ -1,10 +1,11 @@
-"""Run cumulative, synchronous TRF/Helpfulness prediction exchange."""
+"""Review TRF/Helpfulness predictions using private prefixes and a one-round workspace."""
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
-from copy import deepcopy
+from functools import partial
+from itertools import islice
 import json
 from pathlib import Path
 import sys
@@ -14,22 +15,26 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from common.run_contract import RUN_SCHEMA, check_prompts, prompt_hashes, read_baseline, require_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json, atomic_write_jsonl, load_json, redact_secrets,
-    resolve_project_path, utc_now, validate_run_id,
+    resolve_project_path, sha256_json, utc_now, validate_run_id,
 )
 from common.qwen_runtime import (  # noqa: E402
     apply_resolved_provider, create_client, require_credentials,
-    require_resume_provider, resolve_provider,
+    resolve_provider,
 )
+from common.reflection_render import empty_usage, normalized_usage  # noqa: E402
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction  # noqa: E402
-from bidirectional_interaction.prompts import BRANCHES, PROMPT_VERSION, require  # noqa: E402
+from bidirectional_interaction import checkpoints  # noqa: E402
+from bidirectional_interaction.executor import InteractionPerformance, execute_interactions  # noqa: E402
+from bidirectional_interaction.prompts import BRANCHES, require, template_material  # noqa: E402
 from bidirectional_interaction.sources import (  # noqa: E402
-    freeze_sources, indexed, required_jsonl, validate_record, validate_settings,
+    freeze_sources, indexed, required_jsonl, validate_settings,
 )
-from bidirectional_interaction.state import QueryState, pair_complete  # noqa: E402
+from bidirectional_interaction.state import QueryState  # noqa: E402
+from bidirectional_interaction.usage import add_usage, usage_rows, usage_summary  # noqa: E402
 
-SCHEMA_VERSION = 1
 
 
 def parse_args(argv=None):
@@ -39,10 +44,12 @@ def parse_args(argv=None):
     parser.add_argument("--helpfulness-run", help="Completed Helpfulness inference source directory")
     parser.add_argument("--interaction-rounds", type=int, help="Additional exchange rounds (default: 1)")
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Maximum concurrent requests across both branches (default: 1)")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     args = parser.parse_args(argv)
-    for key in ("interaction_rounds", "limit"):
+    for key in ("interaction_rounds", "limit", "workers"):
         if getattr(args, key) is not None and getattr(args, key) < 1:
             parser.error(f"--{key.replace('_', '-')} must be positive")
     if not args.resume and (not args.trf_run or not args.helpfulness_run):
@@ -50,12 +57,9 @@ def parse_args(argv=None):
     return args
 
 
-def _validate_manifest(manifest):
-    require(manifest.get("schema_version") == SCHEMA_VERSION
-            and manifest.get("prompt_version") == PROMPT_VERSION
-            and manifest.get("parser_version") == PARSER_VERSION
-            and manifest.get("mode") == "bidirectional",
-            "Unsupported interaction version; use a new run-id")
+def _validate_resume_manifest(manifest):
+    require_run(manifest, "bidirectional")
+    require(manifest.get("parser_version") == PARSER_VERSION, "Unsupported parser. Use a new run-id.")
     settings = manifest["settings"]
     require(type(settings.get("interaction_rounds")) is int and settings["interaction_rounds"] >= 1,
             "Invalid interaction round count")
@@ -64,15 +68,22 @@ def _validate_manifest(manifest):
     require(set(settings["branches"]) == set(BRANCHES) and set(manifest["sources"]) == set(BRANCHES),
             "Missing branch configuration")
     for branch in BRANCHES:
-        validate_settings(settings["branches"][branch])
+        config = settings["branches"][branch]
+        validate_settings(config)
+        source = Path(manifest["sources"][branch]["path"]) / "manifest.json"
+        provider = resolve_provider(config["model"], read_baseline(source.parent, branch) if source.is_file() else manifest)
+        require(provider == manifest["provider"]["resolved"],
+                f"Cannot resume {branch} with a different chat provider; use a new run-id")
 
 
-def _save_checkpoints(root, states):
-    # Commit first. All other output files are projections that resume can repair.
-    atomic_write_jsonl(root / "checkpoints.jsonl", [state.checkpoint() for state in states])
-
-
-def _write_outputs(root, states):
+def _write_outputs(root, states, manifest, *, resume=False):
+    # A checkpoint can be newer than every projection, including the manifest.
+    rows = list(usage_rows(states, restoring=resume))
+    if resume:
+        manifest["usage_summary"] = usage_summary(rows)
+    # Validate the entire recovered usage stream before changing any files.
+    if (root / checkpoints.UPDATES).exists():
+        checkpoints.save_snapshot(root, states)
     atomic_write_jsonl(root / "statuses.jsonl", [state.status_record() for state in states])
     for branch in BRANCHES:
         atomic_write_jsonl(root / branch / "predictions.jsonl", [
@@ -83,7 +94,9 @@ def _write_outputs(root, states):
          "trf_prediction": step["trf"]["prediction"],
          "helpfulness_prediction": step["helpfulness"]["prediction"],
          "agrees": step["trf"]["prediction"] == step["helpfulness"]["prediction"]}
-        for state in states for step in state.rounds if pair_complete(step)])
+        for state in states for step in islice(state.rounds, state.completed_rounds)])
+    atomic_write_jsonl(root / "usage.jsonl", rows)
+    atomic_write_json(root / "manifest.json", manifest)
 
 
 def _prepare(args, preview):
@@ -93,23 +106,8 @@ def _prepare(args, preview):
     root = (base / ".previews" if preview else base) / args.run_id
     if args.resume:
         manifest = load_json(root / "manifest.json")
-        _validate_manifest(manifest)
+        _validate_resume_manifest(manifest)
         require(manifest["run_id"] == args.run_id, "Run ID differs")
-        source_providers = {}
-        for branch in BRANCHES:
-            source_manifest = Path(manifest["sources"][branch]["path"]) / "manifest.json"
-            if source_manifest.is_file():
-                source_providers[branch] = resolve_provider(
-                    manifest["settings"]["branches"][branch]["model"],
-                    load_json(source_manifest),
-                )
-        if source_providers:
-            if len(set(source_providers.values())) != 1:
-                raise ValueError(
-                    "Bidirectional branches must use the same chat provider; "
-                    f"got {source_providers}"
-                )
-            require_resume_provider(manifest, next(iter(source_providers.values())))
         for key in ("interaction_rounds", "limit"):
             require(getattr(args, key) is None or getattr(args, key) == manifest["settings"][key],
                     f"Resume {key} conflicts with frozen configuration")
@@ -118,61 +116,55 @@ def _prepare(args, preview):
             require(arg is None or str(resolve_project_path(PROJECT_ROOT, arg).resolve()) ==
                     manifest["sources"][branch]["path"], "Resume source path conflicts")
         snapshot = load_json(root / "input_snapshot.json")
-        records = snapshot["records"]
-        indexed_records = indexed(records, "Frozen inputs")
+        require(sha256_json(snapshot) == manifest.get("input_sha256"), "Frozen inputs changed")
+        check_prompts(manifest, template_material(manifest["settings"]["interaction_rounds"]), snapshot["records"])
+        records = indexed(snapshot["records"], "Frozen inputs")
         require(bool(records), "Empty frozen inputs")
-        for record in records:
-            validate_record(record)
         saved = required_jsonl(root, "checkpoints.jsonl")
-        require(saved.keys() == indexed_records.keys(), "Checkpoint queries differ from frozen inputs")
-        states = [QueryState(record, manifest["settings"]["interaction_rounds"], saved[record["idx"]])
-                  for record in sorted(records, key=lambda row: row["idx"])]
-        return root, manifest, states
+        require(saved.keys() == records.keys(), "Checkpoint queries differ from frozen inputs")
+        states = {idx: QueryState(record, manifest["settings"]["interaction_rounds"], saved[idx])
+                  for idx, record in records.items()}
+        checkpoints.replay_updates(root, states)
+        return root, manifest, list(states.values())
     if root.exists():
         raise FileExistsError(f"Run ID already exists: {root}. Use --resume or a new run-id.")
-    require(args.trf_run and args.helpfulness_run, "New runs require both inference sources")
     rounds = 1 if args.interaction_rounds is None else args.interaction_rounds
     trf_root = resolve_project_path(PROJECT_ROOT, args.trf_run)
     helpfulness_root = resolve_project_path(PROJECT_ROOT, args.helpfulness_run)
-    snapshot, branches, sources = freeze_sources(trf_root, helpfulness_root, args.limit)
+    snapshot, branches, sources, provider = freeze_sources(trf_root, helpfulness_root, args.limit)
     manifest = {
-        "schema_version": SCHEMA_VERSION, "mode": "bidirectional", "run_id": args.run_id,
-        "prompt_version": PROMPT_VERSION, "parser_version": PARSER_VERSION,
+        "schema_version": RUN_SCHEMA, "mode": "bidirectional", "run_id": args.run_id,
+        "parser_version": PARSER_VERSION, **prompt_hashes(template_material(rounds), snapshot["records"]),
         "settings": {"interaction_rounds": rounds, "limit": args.limit, "branches": branches},
-        "sources": sources, "created_at": utc_now(), "status": "preview" if preview else "prepared",
+        "sources": sources, "input_sha256": sha256_json(snapshot),
+        "created_at": utc_now(), "status": "preview" if preview else "prepared",
+        "usage_summary": usage_summary(),
     }
-    source_providers = {
-        branch: resolve_provider(branches[branch]["model"], load_json(root / "manifest.json"))
-        for branch, root in (("trf", trf_root), ("helpfulness", helpfulness_root))
-    }
-    if len(set(source_providers.values())) != 1:
-        raise ValueError(
-            "Bidirectional branches must use the same chat provider; "
-            f"got {source_providers}"
-        )
-    apply_resolved_provider(manifest, next(iter(source_providers.values())))
-    _validate_manifest(manifest)
+    apply_resolved_provider(manifest, provider)
     states = [QueryState(record, rounds) for record in snapshot["records"]]
     for state in states:
         state.prepare_round()
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", snapshot)
-    _save_checkpoints(root, states)
+    checkpoints.save_snapshot(root, states)
     atomic_write_json(root / "manifest.json", manifest)
     return root, manifest, states
 
 
 def _call(client, messages, sentence, generation, secrets):
-    result = {"status": "complete", "content": None, "prediction": None, "error": None}
+    result = {"status": "complete", "content": None, "prediction": None, "error": None,
+              "usage": empty_usage()}
     try:
-        raw = client.chat(deepcopy(messages), temperature=float(generation["temperature"]),
+        raw = client.chat(messages, temperature=float(generation["temperature"]),
                           max_tokens=int(generation["max_tokens"]))
     except Exception as error:
         result.update(status="request_error", error={
             "type": type(error).__name__, "message": redact_secrets(str(error), secrets)})
         return result
     try:
-        content = raw.get("content") if isinstance(raw, dict) else None
+        require(isinstance(raw, dict), "Missing model response")
+        result["usage"] = normalized_usage(raw.get("usage"))
+        content = raw.get("content")
         require(isinstance(content, str), "Missing model response text")
         result["content"] = content
         result["prediction"], _ = parse_response_with_reconstruction("stage3", content, sentence)
@@ -188,65 +180,57 @@ def _summary(root, manifest, states, preview=False):
             "interaction_rounds": manifest["settings"]["interaction_rounds"], "statuses": statuses,
             "planned_logical_calls": sum(state.record["eligible"] for state in states)
                                      * 2 * manifest["settings"]["interaction_rounds"],
-            "has_errors": any(state.status not in (("complete", "pending") if preview else ("complete",))
-                              for state in states)}
+            "has_errors": bool(statuses.keys() - ({"complete", "pending"} if preview else {"complete"}))}
 
 
 def run(args, *, client_factory=None, progress=None, preview=False):
     root, manifest, states = _prepare(args, preview)
-    _write_outputs(root, states)
+    _write_outputs(root, states, manifest, resume=args.resume)
     if preview:
         return _summary(root, manifest, states, preview=True)
     pending = [state for state in states if state.status not in ("complete", "skipped_source_invalid")]
     if pending:
         branch_settings = manifest["settings"]["branches"]
-        providers = {
-            branch: resolve_provider(settings["model"], manifest)
-            for branch, settings in branch_settings.items()
-        }
-        if len(set(providers.values())) != 1:
-            raise ValueError(
-                "Bidirectional branches must use the same chat provider; "
-                f"got {providers}"
-            )
-        provider = next(iter(providers.values()))
-        apply_resolved_provider(manifest, provider)
+        provider = manifest["provider"]["resolved"]
         api_key, base_url = require_credentials(provider)
-        clients = {}
+        stats = InteractionPerformance(args.workers)
+
+        def new_client(branch):
+            settings = branch_settings[branch]
+            return create_client(
+                api_key=api_key, base_url=base_url, model={**settings["model"], "provider": provider},
+                generation=settings["generation"], client_factory=client_factory)
+
+        def call(client, branch, messages, sentence):
+            return _call(client, messages, sentence, branch_settings[branch]["generation"], [api_key])
+
+        def record_usage(number, branch, usage):
+            add_usage(manifest["usage_summary"], number, branch, usage)
+
+        def refresh(*, interrupted=False):
+            manifest["performance"] = stats.snapshot()
+            if interrupted:
+                _write_outputs(root, states, manifest)
+            else:
+                # Keep live counters visible without walking every sentence and round.
+                atomic_write_json(root / "manifest.json", manifest)
+
         manifest["status"] = "running"
+        manifest.pop("completed_at", None)
+        manifest["performance"] = stats.snapshot()
         atomic_write_json(root / "manifest.json", manifest)
-        for state in pending:
-            while state.status != "complete":
-                if state.prepare_round():
-                    _save_checkpoints(root, states)
-                for branch in BRANCHES:
-                    step = state.rounds[-1]
-                    if step[branch]["status"] == "complete":
-                        continue
-                    settings = branch_settings[branch]
-                    if branch not in clients:
-                        client_model = {**settings["model"], "provider": provider}
-                        clients[branch] = create_client(
-                            api_key=api_key, base_url=base_url, model=client_model,
-                            generation=settings["generation"], client_factory=client_factory)
-                    if progress:
-                        progress(f"idx={state.record['idx']} round={step['round']}/"
-                                 f"{state.total_rounds} {branch} requesting...")
-                    result = _call(clients[branch], state.messages(branch), state.record["sentence"],
-                                   settings["generation"], [api_key])
-                    state.accept(branch, result)
-                    _save_checkpoints(root, states)
-                    _write_outputs(root, states)
-                    if progress:
-                        progress(f"idx={state.record['idx']} round={step['round']} "
-                                 f"{branch} status={result['status']}")
-                # A failed side does not block the other side, but blocks the next round.
-                if not pair_complete(state.rounds[-1]):
-                    break
+        execute_interactions(
+            pending, stats=stats, new_client=new_client, call=call,
+            save=partial(checkpoints.save_update, root), record_usage=record_usage,
+            refresh=refresh, progress=progress)
+        manifest["performance"] = stats.snapshot()
     manifest["status"] = ("completed" if all(state.status == "complete" for state in states)
                           else "completed_with_errors")
     manifest["completed_at"] = utc_now()
-    atomic_write_json(root / "manifest.json", manifest)
+    if pending:
+        _write_outputs(root, states, manifest)
+    else:
+        atomic_write_json(root / "manifest.json", manifest)
     return _summary(root, manifest, states)
 
 
