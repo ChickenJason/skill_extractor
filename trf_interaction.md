@@ -39,11 +39,15 @@
 
 ## 2. 来源与冻结输入
 
+新建运行时，程序按上游清单中的 `results_sha256` 校验所需的预测、状态和过程文件。只使用已核对的记录，不额外读取与该模式无关的文件。
+
 独立反思先读 TRF 的 `manifest.json`、`predictions.jsonl` 和 `statuses.jsonl`，按范围确定哪些句子需要反思。各来源必须是分支匹配、格式有效的基线。分歧筛选另读 Helpfulness 的预测和状态。零轮或没有入选句子时无需原始对话、示例和模型凭据。
 
 有待执行的句子时，再从 TRF 的 `prompts/records.json` 和 `process.jsonl` 读取原始三阶段问答、示例及向量匹配的 TRF。按原顺序冻结示例和目标句。工作区只从模型回复提取字段。恢复使用本次 `input_snapshot.json` 和组断点，如原始 manifest 仍存在，还会核对模型服务提供方。
 
-证据模式仍沿用 sources.py 的完整来源校验；混合 variant=all 因证据组需要而保留完整来源快照，但反思使用精简断点。multi_sample 只读取模型配置、目标句、原始三个提示词和基线状态／预测，不读取上游 process 或核对检索评分与示例元数据。
+证据模式仍沿用 sources.py 的完整来源校验；混合 variant=all 因证据组需要而保留完整来源快照，但反思使用精简断点。multi_sample 读取模型配置、目标句、三个阶段的提示词、示例原句及匹配词、基线状态和预测。它不读取上游 process 或检索评分。
+
+证据组从已校验的快照复用消息。每次请求结束后立即追加并同步 `attempts.jsonl`。每 32 次请求及退出时刷新有变化的组和汇总。恢复时先校验并回放日志，已提交的成功请求会被跳过。
 
 ## 3. 多轮反思的三条消息
 
@@ -98,7 +102,7 @@ Stage 3 使用 `common/skill_prompts.py` 的边界说明，要求区分技能概
 
 | 文件 | 内容 |
 | --- | --- |
-| checkpoints.jsonl | 每句的 idx、成功回复 responses、已提交的 stage3_prompts、status、当前 error 和最终 prediction |
+| checkpoints.jsonl | 每句的 idx、成功回复 responses、已提交的 stage3_prompts、status、当前 error、最终 prediction 和 checkpoint_sha256 |
 | predictions.jsonl | idx、sentence、最终 prediction |
 | statuses.jsonl | idx、status、当前 error |
 
@@ -125,13 +129,15 @@ TRF 和 Helpfulness 独立反思都在 `manifest.json` 的 `performance` 中记�
 
 **中途复制或迁移独立反思、混合反思和多次采样运行时，请保留根目录的 `checkpoint_updates.jsonl` 和各组的 `checkpoints.jsonl`。** 主线程每追加一行就执行 `flush` 和 `fsync`。执行中以终端进度和增量日志为准。预测、状态及清单统计可能滞后。正常结束、可安全保存的 Ctrl+C 或恢复时，程序合并已提交记录、刷新输出。合并完成后清除日志。增量日志已合并时直接读取完整断点。
 
+完整断点和增量日志的 `checkpoint_sha256` 绑定运行、模式、组、冻结记录、提示词与配置。混合模式在内存中检查所有反思组和证据组的 `attempts.jsonl`，包括证据消息、回复、预测和用量字段。任一组异常时，其他组的文件、结果和日志均保持原样。校验全部通过后才合并、修复并继续执行。
+
 `-Resume` 先按顺序重放完整行，忽略文件末尾未换行的残片。已换行的无效 JSON 会报错。反思将 Stage 2 回复和冻结的 Stage 3 任务一起保存。采样按原 `(idx, sample_id)` 恢复，每个位置最多贡献一票。详见[断点测试](tests/common/test_interaction_checkpoints.py)。
 
 并发反思按 Ctrl+C 后停止分派，取消尚未开始的任务，等待在途请求返回或超时并保存已返回的阶段。如果正在写断点，默认命令行会先完成本阶段的保存和用量更新。恢复时可以省略 `-Variant`，用 `-Resume -Workers 2` 降低并发。`Workers` 不参与恢复时的参数校验，每次省略均按 1 执行。
 
 每个 Stage 返回后，主线程先追加该阶段的增量断点，再调度后续阶段。请求失败或 Stage 2、3 格式错误时记录当前错误，停止该句并继续其他句子。失败回复不进入工作区或成功回复列表。
 
-同一 run-id 加 `--resume` 从首个未成功的阶段继续。恢复时核对模板与快照的 SHA-256、断点位置、查询对应关系和显式参数，沿用冻结的提示词。只有待执行的题目需要重建一次 W。程序按阶段读取最近有效回复，缺少时使用基线。若下一步是 Stage 3，当轮已提交的 Stage 2 必须有效。已成功的 Stage 3 只提取标注文本，不重新计算跨度。
+同一 run-id 加 `--resume` 从首个未成功的阶段继续。恢复时核对模板与快照的 SHA-256、断点位置、查询对应关系和显式参数，沿用冻结的提示词。只有待执行的题目需要重建一次 W。程序按阶段读取最近有效回复，缺少时使用基线。若下一步是 Stage 3，当轮已提交的 Stage 2 必须有效。完整反思的最终预测必须与最后一条 Stage 3 回复解析出的跨度一致。零轮和跳过项必须与对应基线一致。
 
 缺少凭据的 prepared 运行可以恢复；没有待执行阶段时不读取凭据。若远端已返回但断点尚未写入，该 Stage 可能重发；断点已提交但预测文件未更新时，恢复会重建预测文件而不重复调用。
 
@@ -254,7 +260,7 @@ python -B -m pytest -p no:cacheprovider tests -q
 | --- | --- |
 | `manifest.json` | 运行标识、模板与快照校验值、模型／生成／投票设置、来源路径和运行状态 |
 | `input_snapshot.json` | 每句 idx、sentence、实际使用的三个 prompts（Stage 3 已补充说明）、baseline_status、baseline_prediction |
-| `multi_sample_all/checkpoints.jsonl` | 每个 idx + sample_id 的当前 status、prediction、error；只保留最新状态 |
+| `multi_sample_all/checkpoints.jsonl` | 每个 idx + sample_id 的当前 status、prediction、error 和 checkpoint_sha256 |
 | `multi_sample_all/predictions.jsonl` | 每句 idx、sentence、最终 prediction |
 | `multi_sample_all/statuses.jsonl` | 每句 idx、status、has_errors |
 
@@ -272,7 +278,7 @@ python -B -m pytest -p no:cacheprovider tests -q
 
 ### 对已有采样离线重新聚合
 
-使用 `--reaggregate-from <采样运行目录>` / `-ReaggregateFrom`，配合新的 RunId。读取当前格式运行的完整断点和未合并日志。所有位置都尝试过后，按同一投票规则生成上述五个文件。源目录保持不变，不需要凭据或模型调用。归档来源直接拒绝，不生成目标目录。
+使用 `--reaggregate-from <采样运行目录>` / `-ReaggregateFrom`，配合新的 RunId。读取当前格式运行的完整断点和未合并日志。所有位置都尝试过后，按同一投票规则生成上述五个文件。重聚合继承冻结的提示词摘要，无需加载当前模板。源目录保持不变，不需要凭据或模型调用。归档来源直接拒绝，不生成目标目录。
 
 全部 sample 位置必须至少尝试过一次，允许有失败；尚有未执行位置时应先恢复原运行。此入口不能修改 N、IoU 门槛、温度、模型或 limit；沿用来源运行冻结的门槛与提示词。目标标记 `offline_reaggregation=true`，不能 Resume 启动采样；补跑失败 sample 应恢复原运行，再新建离线聚合结果。
 

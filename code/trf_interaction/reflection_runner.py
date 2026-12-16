@@ -1,30 +1,37 @@
 """Standalone TRF reflection inputs and the serial reflection loop for mixed runs."""
 
-from copy import deepcopy
 from pathlib import Path
 
-from common.run_contract import RUN_SCHEMA, check_snapshot, check_template, prompt_hashes, read_baseline
-from common.io_utils import atomic_write_json, load_json, resolve_project_path
-from common.qwen_runtime import apply_resolved_provider, require_credentials, require_resume_provider
+from common.skill_spans import PARSER_VERSION
+from common.run_contract import (
+    REFLECTION_CHECKPOINT, RUN_SCHEMA, STAGES, baseline_prompts, check_prompts, checkpoint_identity,
+    prompt_hashes, published_result, read_baseline, require_run,
+)
+from common.reflection_state import validate_reflection_metadata
+from common.io_utils import (
+    atomic_write_json, indexed, load_json, require, resolve_project_path,
+)
+from common.qwen_runtime import (
+    apply_resolved_provider, check_resume_request, inherited_request, require_credentials, require_resume_provider, validate_settings,
+)
 from common.reflection_executor import execute_reflections
 from common.checkpoint_log import CheckpointLog
 from common.reflection_checkpoints import commit_stage, publish_groups
 from common.reflection_render import empty_usage
-from trf_interaction.core import STAGES, groups, schedule, span_keys
+from trf_interaction.core import groups, schedule, span_keys
 from trf_interaction.reflection import (
-    CHECKPOINT_VERSION, template_material, freeze_prompts, prepare_group_states,
-    run_reflection_step, validate_reflection_manifest,
+    template_material, freeze_prompts, prepare_group_states,
+    run_reflection_step,
 )
-from trf_interaction.sources import indexed, required_jsonl, require, validate_generation
 
 
-def _source_records(trf_root, peer_root, limit, rounds, scope="all"):
-    predictions = required_jsonl(trf_root, "predictions.jsonl")
-    statuses = required_jsonl(trf_root, "statuses.jsonl")
+def _source_records(trf_root, peer_root, limit, rounds, scope, manifest, peer_manifest):
+    predictions = published_result(trf_root, manifest, "predictions.jsonl")
+    statuses = published_result(trf_root, manifest, "statuses.jsonl")
     require(bool(predictions), "Empty TRF source")
     selected = groups("self_reflection", scope)
-    peer_predictions = required_jsonl(peer_root, "predictions.jsonl") if peer_root else {}
-    peer_statuses = required_jsonl(peer_root, "statuses.jsonl") if peer_root else {}
+    peer_predictions = published_result(peer_root, peer_manifest, "predictions.jsonl") if peer_root else {}
+    peer_statuses = published_result(peer_root, peer_manifest, "statuses.jsonl") if peer_root else {}
     records = []
     for idx in sorted(predictions)[:limit]:
         query = predictions[idx]
@@ -45,8 +52,8 @@ def _source_records(trf_root, peer_root, limit, rounds, scope="all"):
     # Resolve scheduling first. Zero rounds and skipped queries need only baseline outputs.
     active = [r for r in records if rounds and any(schedule(r, g) == "pending" for g in selected)]
     if active:
-        process = required_jsonl(trf_root, "process.jsonl")
-        prompts = indexed(load_json(trf_root / "prompts/records.json"), "TRF prompts")
+        process = published_result(trf_root, manifest, "process.jsonl")
+        prompts = indexed(baseline_prompts(trf_root, manifest), "TRF prompts")
         for record in active:
             idx = record["idx"]
             require(idx in prompts and idx in process, f"Missing original TRF conversation idx={idx}")
@@ -66,23 +73,21 @@ def _source_records(trf_root, peer_root, limit, rounds, scope="all"):
     return records
 
 
-def prepare(args, project_root, preview):
+def prepare(args, project_root, preview, saved_manifest):
     base = project_root / "output/trf_interaction"
     root = (base / ".previews" if preview else base) / args.run_id
     def path(value):
         return resolve_project_path(project_root, value).resolve()
     if args.resume:
         require(not preview, "Offline preview does not accept --resume")
-        manifest = load_json(root / "manifest.json")
-        validate_reflection_manifest(manifest, mixed=False)
+        manifest = require_run(saved_manifest, "self_reflection", "trf")
+        validate_reflection_metadata(manifest)
         require(manifest["run_id"] == args.run_id, "Run ID differs")
         settings = manifest["settings"]
+        validate_settings(settings)
         require(settings["variant"] == "self_reflection", "Not a standalone reflection run")
         require(manifest["groups"] == groups("self_reflection", settings["scope"]), "Resume group list differs")
-        for name in ("variant", "scope", "limit", "reflection_rounds"):
-            require(getattr(args, name) is None or getattr(args, name) == settings[name], f"Resume {name} conflicts")
-        for name, saved in (("model", settings["model"]["name"]), ("max_tokens", settings["generation"]["max_tokens"])):
-            require(getattr(args, name) is None or getattr(args, name) == saved, f"Resume {name} conflicts")
+        check_resume_request(args, settings, "variant", "scope", "reflection_rounds")
         for name, branch in (("trf_run", "trf"), ("helpfulness_run", "helpfulness")):
             if branch == "helpfulness" and settings["scope"] == "all":
                 continue
@@ -100,10 +105,10 @@ def prepare(args, project_root, preview):
         if source_manifests:
             require_resume_provider(manifest, settings["model"], *source_manifests)
         records = load_json(root / "input_snapshot.json")["records"]
-        check_snapshot(manifest, records)
-        check_template(manifest, template_material(records, settings["reflection_rounds"]))
+        check_prompts(manifest, template_material(records, settings["reflection_rounds"]), records)
         states = prepare_group_states(root, records, manifest["groups"], settings["reflection_rounds"],
-                                      resume_manifest=manifest)
+                                      manifest, resume=True)
+        publish_groups(root, states, manifest, recovering=True)
         return root, manifest, states
     require(args.trf_run is not None, "New runs require --trf-run")
     require(args.limit is None or args.limit > 0, "--limit must be positive")
@@ -117,18 +122,13 @@ def prepare(args, project_root, preview):
     trf_root = path(args.trf_run)
     peer_root = path(args.helpfulness_run) if scope != "all" else None
     source_manifest = read_baseline(trf_root, "trf")
-    if peer_root:
-        read_baseline(peer_root, "helpfulness")
+    peer_manifest = read_baseline(peer_root, "helpfulness") if peer_root else None
     inherited = source_manifest["compatibility"]
-    model, generation = deepcopy(inherited["model"]), deepcopy(inherited["generation"])
-    if args.model is not None:
-        model["name"] = args.model
-    if args.max_tokens is not None:
-        generation["max_tokens"] = args.max_tokens
-    validate_generation(model, generation)
-    records = _source_records(trf_root, peer_root, args.limit, rounds, scope)
-    manifest = {"mode": "self_reflection", "reflection_version": CHECKPOINT_VERSION, "run_id": args.run_id,
-                "schema_version": RUN_SCHEMA, "branch": "trf",
+    model, generation = inherited_request(inherited, args)
+    validate_settings({"model": model, "generation": generation})
+    records = _source_records(trf_root, peer_root, args.limit, rounds, scope, source_manifest, peer_manifest)
+    manifest = {"mode": "self_reflection", "reflection_version": REFLECTION_CHECKPOINT, "run_id": args.run_id,
+                "schema_version": RUN_SCHEMA, "parser_version": PARSER_VERSION, "branch": "trf",
                 **prompt_hashes(template_material(records, rounds), records),
                 "status": "preview" if preview else "prepared", "groups": selected,
                 "settings": {"variant": "self_reflection", "scope": scope, "limit": args.limit,
@@ -138,10 +138,11 @@ def prepare(args, project_root, preview):
     if peer_root:
         manifest["sources"]["helpfulness"] = {"path": str(peer_root)}
     apply_resolved_provider(manifest, model, source_manifest)
+    manifest["config_sha256"] = checkpoint_identity(manifest)
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", {"records": records})
-    states = prepare_group_states(root, records, selected, rounds)
-    atomic_write_json(root / "manifest.json", manifest)
+    states = prepare_group_states(root, records, selected, rounds, manifest)
+    publish_groups(root, states, manifest)
     return root, manifest, states
 
 
@@ -167,8 +168,9 @@ def run_mixed_reflections(root, manifest, groups, client, api_key, progress):
                         break
 
 
-def run(args, *, project_root, credentials, client_factory=None, progress=None, preview=False):
-    root, manifest, states = prepare(args, project_root, preview)
+def run(args, *, project_root, credentials, client_factory=None, progress=None, preview=False,
+        saved_manifest=None):
+    root, manifest, states = prepare(args, project_root, preview, saved_manifest)
     if preview:
         return {"preview_root": str(root), "status": "preview"}
     failed = execute_reflections(

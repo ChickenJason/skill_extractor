@@ -12,8 +12,9 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header
-from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
+from tests.run_fixtures import header, publish_results
+from common.run_contract import published_prompt_hashes
+from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, sha256_json
 from common.qwen_client import QwenRequestError
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction
 from helpfulness_inference.core import build_prompts as helpful_prompts
@@ -106,10 +107,13 @@ def source_fixture(root):
                     "generation": {"temperature": 0., "max_tokens": 1024, "timeout_seconds": 120., "max_retries": 5}}
         manifest = {**header(branch=branch, records=snapshots), "run_id": branch, "status": "completed_with_errors", "compatibility": settings,
                     "summary": {"expected_queries": 7, "statuses": {"complete": 6, "format_error": 1}}}
+        if branch == "helpfulness":
+            manifest["published_prompt_hashes"] = published_prompt_hashes(prompt_rows)
         atomic_write_json(directory / "manifest.json", manifest)
         atomic_write_json(directory / "prompts/records.json", snapshots)
         for name, rows in (("predictions", predictions), ("statuses", statuses), ("process", processes), ("prompts", prompt_rows)):
             atomic_write_jsonl(directory / f"{name}.jsonl", rows)
+        publish_results(directory)
         result[branch] = directory
     return result
 
@@ -312,6 +316,8 @@ def test_trf_history_uses_snapshot_without_source_prompts_jsonl(fixture, prompt_
     for stage in sources.STAGES:
         saved[0]["prompts"][stage] += "\nSnapshot-only wording."
     atomic_write_json(snapshot_path, saved)
+    mutate_json(roots["trf"] / "manifest.json", lambda m: m.update(prompts_sha256=sha256_json(saved)))
+    publish_results(roots["trf"])
     prompt_path = roots["trf"] / "prompts.jsonl"
     if prompt_file == "missing":
         prompt_path.unlink()
@@ -406,6 +412,8 @@ def mutate_rows(path, callback):
     rows = read_jsonl(path)
     callback(rows)
     atomic_write_jsonl(path, rows)
+    if path.name in {"predictions.jsonl", "statuses.jsonl", "process.jsonl"}:
+        publish_results(path.parent)
 
 
 def mark_source_pending(directory, indices):
@@ -893,7 +901,7 @@ def test_all_skipped_requires_no_client_or_credentials(fixture, monkeypatch):
 
 
 def test_interrupt_then_resume_pending_only(fixture):
-    _, roots = fixture
+    project, roots = fixture
     class Interrupted(Client):
         def chat(self, messages, **kwargs):
             if len(self.messages) == 1:
@@ -901,6 +909,9 @@ def test_interrupt_then_resume_pending_only(fixture):
             return super().chat(messages, **kwargs)
     with pytest.raises(KeyboardInterrupt):
         runner.run(args(roots), client_factory=lambda **_: Interrupted())
+    directory = project / "output/trf_interaction/experiment"
+    assert load_json(directory / "summary.json")["logical_calls_all_attempts"] == 1
+    assert sum(len(read_jsonl(p)) for p in directory.glob("*/attempts.jsonl")) == 1
     retry = Client()
     result = runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]),
                         client_factory=lambda **_: retry)
@@ -912,7 +923,7 @@ def test_interrupt_then_resume_pending_only(fixture):
 @pytest.mark.parametrize("changed_branch", ["trf", "helpfulness"])
 def test_source_manifests_are_read_once_and_frozen(fixture, monkeypatch, changed_branch):
     _, roots = fixture
-    real_load = sources.load_json
+    real_load = load_json
     original = {branch: load_json(root / "manifest.json") for branch, root in roots.items()}
     manifest_reads = {root / "manifest.json": 0 for root in roots.values()}
 
@@ -962,3 +973,41 @@ def test_frozen_prompt_tampering_is_rejected(fixture):
     mutate_json(path, lambda rows: rows[0]["messages"].append({"role": "user", "content": "new history"}))
     with pytest.raises(ValueError, match="Frozen prompts differ"):
         runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]))
+
+
+@pytest.mark.parametrize("variant", ["self_reflection", "evidence"])
+def test_changed_baseline_snapshot_refused_before_preview(fixture, variant):
+    project, roots = fixture
+    mutate_json(roots["trf"] / "prompts/records.json",
+                lambda rows: rows[0]["prompts"].update(stage1="foreign text"))
+    with pytest.raises(ValueError, match="Frozen prompts changed"):
+        runner.run(args(roots, "--variant", variant, "--scope", "all"), preview=True)
+    assert not (project / "output/trf_interaction/.previews/experiment").exists()
+
+
+def test_evidence_commits_individually_and_publishes_in_batches(fixture, monkeypatch):
+    _, roots = fixture
+    writes, rendered, commits = [], [], []
+    write, render, append = runner._write_group, runner.prompt_record, runner.append_jsonl
+
+    def observe(*args):
+        writes.append(len(commits))
+        return write(*args)
+
+    def prepare(row, group):
+        rendered.append(row["idx"])
+        return render(row, group)
+
+    def persist(path, attempt):
+        append(path, attempt)
+        commits.append(attempt["idx"])
+        assert [r["idx"] for r in read_jsonl(path)] == commits
+
+    monkeypatch.setattr(runner, "_write_group", observe)
+    monkeypatch.setattr(runner, "prompt_record", prepare)
+    monkeypatch.setattr(runner, "append_jsonl", persist)
+    result = runner.run(args(roots, "--variant", "evidence", "--scope", "all"),
+                        client_factory=lambda **_: Client())
+    assert len(commits) == result["logical_calls_all_attempts"] == 5
+    assert sorted(rendered) == list(range(1, 8))
+    assert writes == [0, len(commits)]

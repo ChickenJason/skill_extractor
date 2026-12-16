@@ -30,7 +30,6 @@ from common.io_utils import (  # noqa: E402
     build_self_annotation_run_paths,
     expand_environment_references,
     load_json,
-    read_jsonl,
     redact_secrets,
     resolve_project_path,
     sha256_file,
@@ -49,7 +48,8 @@ from common.qwen_runtime import (  # noqa: E402
     resolve_provider,
 )
 from self_annotator import generate_prompts  # noqa: E402
-from self_annotator.config import validate_structure  # noqa: E402
+from self_annotator.records import ARTIFACTS, check_artifact, load_latest_query_records  # noqa: E402
+from self_annotator.config import load_config, validate_structure  # noqa: E402
 
 
 logger = logging.getLogger("skill_sentence.ask_qwen")
@@ -217,12 +217,6 @@ class RuntimeConfig(dict):
         return api_key, base_url
 
 
-def load_runtime_config(path: Path) -> RuntimeConfig:
-    config = RuntimeConfig(load_json(path))
-    _ = config.credentials
-    return config
-
-
 def _response_schema(config: dict[str, Any]) -> dict[str, Any] | None:
     return config.response_schema if isinstance(config, RuntimeConfig) else annotation_response_schema(config)
 
@@ -330,22 +324,19 @@ def load_resume_manifest(paths, compatibility, config):
 def _mark_resumed(paths, manifest):
     manifest["status"] = "running"
     manifest["resumed_at"] = utc_now()
+    for key in ARTIFACTS:
+        manifest.pop(key, None)
     atomic_write_json(paths.manifest, manifest)
     return manifest
 
 
-def create_or_validate_manifest(
+def create_manifest(
     paths: SelfAnnotationRunPaths,
     *,
-    run_id: str,
     compatibility: dict[str, Any],
     config: dict[str, Any],
     base_url: str | None,
-    resume: bool,
 ) -> dict[str, Any]:
-    if resume:
-        return _mark_resumed(paths, load_resume_manifest(paths, compatibility, config))
-
     if paths.root.exists():
         unexpected = [path for path in paths.root.iterdir() if path != paths.prompts]
         if unexpected:
@@ -359,7 +350,7 @@ def create_or_validate_manifest(
         "mode": "self_annotation",
         "template_sha256": compatibility["template_sha256"],
         "prompts_sha256": compatibility["prompt_input_sha256"],
-        "run_id": run_id,
+        "run_id": paths.root.name,
         "status": "running",
         "created_at": utc_now(),
         "provider": {
@@ -458,15 +449,6 @@ def generate_responses_per_query_multiquery(
     }
 
 
-def load_latest_query_records(path: Path) -> dict[int, dict[str, Any]]:
-    latest: dict[int, dict[str, Any]] = {}
-    for record in read_jsonl(path):
-        idx = record.get("idx")
-        if isinstance(idx, int) and not isinstance(idx, bool):
-            latest[idx] = record
-    return latest
-
-
 def summarize_responses(latest: dict[int, dict[str, Any]], expected_count: int) -> dict[str, Any]:
     statuses: dict[str, int] = {}
     total_calls = 0
@@ -503,7 +485,7 @@ class _SentenceClient(MeasuredClient):
         return super().chat(*args, **kwargs)
 
 
-def _sample_pending(get_client, pending, generation, response_path, latest, fail_fast, performance):
+def _sample_pending(get_client, pending, generation, response_path, latest, fail_fast, performance, run_id):
     """Dispatch whole sentences. Only the calling thread writes or advances checkpoints."""
     remaining = iter(pending)
     failed_idx = None
@@ -530,6 +512,7 @@ def _sample_pending(get_client, pending, generation, response_path, latest, fail
             return
         record, client = outcome
         clean = False
+        record["run_id"] = run_id
         append_jsonl(response_path, record)
         latest[idx] = record
         clean = True
@@ -547,35 +530,16 @@ def _sample_pending(get_client, pending, generation, response_path, latest, fail
         raise RuntimeError(f"Qwen sampling failed for idx={failed_idx}")
 
 
-def generate_responses_batch(
-    client: QwenClient,
-    records: list[dict[str, Any]],
-    generation: dict[str, Any],
-    response_path: Path,
-    *,
-    resume: bool,
-    fail_fast: bool,
-) -> dict[str, Any]:
-    latest = load_latest_query_records(response_path) if resume else {}
-    # The caller owns this single client. Only the online runner creates worker clients.
-    _sample_pending(lambda: client, _pending_queries(records, latest), generation,
-                    response_path, latest, fail_fast, Performance(1))
-    return summarize_responses(latest, len(records))
-
-
 def sample_run(paths: SelfAnnotationRunPaths, config: RuntimeConfig, records, compatibility,
                *, previous, fail_fast, workers=1):
     """Commit raw replies and pass the same latest-by-idx records to postprocessing."""
     response_path = paths.raw / "responses.jsonl"
-    latest = load_latest_query_records(response_path) if previous is not None else {}
+    latest = load_latest_query_records(response_path, previous, records) if previous is not None else {}
     pending = _pending_queries(records, latest)
     performance = Performance(workers)
     api_key, base_url = config.credentials if pending else ("", None)
     if previous is None:
-        manifest = create_or_validate_manifest(
-            paths, run_id=paths.root.name, compatibility=compatibility, config=config,
-            base_url=base_url, resume=False,
-        )
+        manifest = create_manifest(paths, compatibility=compatibility, config=config, base_url=base_url)
     else:
         manifest = _mark_resumed(paths, previous) if pending else previous
     try:
@@ -584,7 +548,7 @@ def sample_run(paths: SelfAnnotationRunPaths, config: RuntimeConfig, records, co
             try:
                 with thread_clients(partial(build_client, config)) as get_client:
                     _sample_pending(get_client, pending, config["generation"], response_path,
-                                    latest, fail_fast, performance)
+                                    latest, fail_fast, performance, manifest["run_id"])
             finally:
                 manifest["performance"] = performance.snapshot()
         summary = summarize_responses(latest, len(records))
@@ -646,7 +610,7 @@ def main() -> None:
     args = parser.parse_args()
 
     config_path = resolve_project_path(PROJECT_ROOT, args.config)
-    config = RuntimeConfig(load_json(config_path))
+    config = RuntimeConfig(load_config(config_path))
     input_path = resolve_project_path(PROJECT_ROOT, args.input).resolve()
     template = generate_prompts.load_prompt_template(resolve_project_path(PROJECT_ROOT, config["prompt"]["template"]))
     records = validate_prompt_records(load_json(input_path), template, args.limit)
@@ -690,7 +654,16 @@ def main() -> None:
 
     if not args.resume and paths.root.exists():
         raise FileExistsError(f"Run ID already exists: {paths.root}. Use --resume or a new run-id.")
+    if not args.resume:
+        # Keep the same portable snapshot used by the main runner, even for external input.
+        if records:
+            _ = config.credentials
+        snapshot = paths.prompts / "records.json"
+        snapshot.parent.mkdir(parents=True, exist_ok=False)
+        snapshot.write_bytes(input_path.read_bytes())
     previous = load_resume_manifest(paths, compatibility, config) if args.resume else None
+    if previous is not None:
+        check_artifact(paths.prompts / "records.json", previous["prompts_sha256"])
     sample_run(paths, config, records, compatibility, previous=previous,
                fail_fast=args.fail_fast, workers=args.workers)
 

@@ -4,32 +4,39 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from functools import partial
 import json
 from pathlib import Path
 import sys
+from time import perf_counter
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from bidirectional_interaction.prompts import canonical_prediction, require  # noqa: E402
-from bidirectional_interaction.sources import indexed, required_jsonl, validate_settings  # noqa: E402
-from common.run_contract import RUN_SCHEMA, check_prompts, prompt_hashes, require_run  # noqa: E402
+from common.checkpoint_log import CheckpointLog  # noqa: E402
+from common.concurrent_executor import Performance  # noqa: E402
+from common.run_contract import (  # noqa: E402
+    RUN_SCHEMA, check_identity, check_prompts, checkpoint_identity, prompt_hashes, publish_result, require_run, track_progress,
+)
 from common.io_utils import (  # noqa: E402
-    atomic_write_json, atomic_write_jsonl, load_json, redact_secrets, resolve_project_path,
-    sha256_json, utc_now, validate_run_id,
+    atomic_write_json, atomic_write_jsonl, indexed, load_json, redact_secrets, require,
+    required_jsonl, resolve_project_path, sha256_json, utc_now, validate_run_id,
 )
 from common.qwen_runtime import (  # noqa: E402
-    apply_resolved_provider, create_client, require_credentials, resolve_provider,
+    apply_resolved_provider, check_resume_request, inherited_request, create_client, require_credentials,
+    validate_settings,
 )
 from common.reflection_render import USAGE_FIELDS, empty_usage, normalized_usage  # noqa: E402
 from common.skill_spans import PARSER_VERSION, parse_stage3_with_annotation  # noqa: E402
+from fusion_agent import checkpoints  # noqa: E402
 from fusion_agent.aggregation import has_prediction  # noqa: E402
+from fusion_agent.executor import execute_fusion  # noqa: E402
 from fusion_agent.prompts import render_messages  # noqa: E402
 from fusion_agent.sources import freeze_sources  # noqa: E402
 
-RETRYABLE = ("request_error", "format_error")
+REFRESH_SECONDS = 5
 
 
 def parse_args(argv=None):
@@ -40,6 +47,8 @@ def parse_args(argv=None):
     parser.add_argument("--temperature", type=float)
     parser.add_argument("--max-tokens", type=int)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Maximum concurrent sentence requests (default: 1)")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--resume", action="store_true")
     modes.add_argument("--preview", action="store_true")
@@ -47,21 +56,11 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if not args.resume and not args.sources_config:
         parser.error("New runs require --sources-config")
-    if args.limit is not None and args.limit < 1:
-        parser.error("--limit must be positive")
+    for name in ("limit", "workers"):
+        value = getattr(args, name)
+        if value is not None and value < 1:
+            parser.error(f"--{name} must be positive")
     return args
-
-
-def _initial_state(record):
-    status = "pending" if has_prediction(record) else "skipped_source_invalid"
-    return {"idx": record["idx"], "status": status, "prediction": None, "attempts": []}
-
-
-def _config_hash(manifest):
-    return sha256_json({key: manifest[key] for key in (
-        "run_id", "sources_config", "settings", "sources", "provider", "input_sha256",
-        "prompts_sha256", "template_sha256",
-    )})
 
 
 def _template_material():
@@ -78,13 +77,7 @@ def _new_run(root, args, preview):
         raise FileExistsError(f"Run ID already exists: {root}. Use --resume or a new run-id.")
     config = resolve_project_path(PROJECT_ROOT, args.sources_config).resolve()
     snapshot, sources, inherited, provider = freeze_sources(PROJECT_ROOT, config, args.limit)
-    model = dict(inherited["model"])
-    generation = dict(inherited["generation"])
-    if args.model is not None:
-        model["name"] = args.model
-    generation["temperature"] = 0.0 if args.temperature is None else args.temperature
-    if args.max_tokens is not None:
-        generation["max_tokens"] = args.max_tokens
+    model, generation = inherited_request(inherited, args, default_temperature=0.0)
     settings = {"model": model, "generation": generation, "limit": args.limit}
     validate_settings(settings)
 
@@ -99,69 +92,56 @@ def _new_run(root, args, preview):
         "planned_logical_calls": sum(bool(p["messages"]) for p in prompts),
     }
     apply_resolved_provider(manifest, provider)
-    manifest["config_sha256"] = _config_hash(manifest)
-    states = {r["idx"]: _initial_state(r) for r in records}
+    manifest["config_sha256"] = checkpoint_identity(manifest)
+    states = {r["idx"]: checkpoints.initial_state(r) for r in records}
+    track_progress(manifest, "fusion", [0] * len(states))
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", snapshot)
     atomic_write_jsonl(root / "prompts.jsonl", prompts)
-    atomic_write_jsonl(root / "checkpoints.jsonl", states.values())
+    atomic_write_jsonl(root / "checkpoints.jsonl", checkpoints.snapshot_rows(states, manifest["config_sha256"]))
     atomic_write_json(root / "manifest.json", manifest)
     return manifest, records, indexed(prompts, "Prompts"), states
-
-
-def _validate_state(record, state):
-    idx = record["idx"]
-    attempts = state["attempts"]
-    require(isinstance(attempts, list), f"Invalid attempts idx={idx}")
-    if not attempts:
-        require(state == _initial_state(record), f"Invalid initial checkpoint idx={idx}")
-        return
-    require(has_prediction(record) and state["status"] == attempts[-1]["status"]
-            and state["status"] in (*RETRYABLE, "complete")
-            and all(a["status"] in RETRYABLE for a in attempts[:-1]),
-            f"Invalid checkpoint history idx={idx}")
-    if state["status"] == "complete":
-        canonical_prediction(record["sentence"], state["prediction"])
-    else:
-        require(state["prediction"] is None, f"Failed checkpoint has prediction idx={idx}")
 
 
 def _resume(root, args):
     manifest = load_json(root / "manifest.json")
     require_run(manifest, "fusion")
-    require(manifest["run_id"] == args.run_id
-            and manifest["parser_version"] == PARSER_VERSION,
+    require(manifest["run_id"] == args.run_id,
             "Incompatible fusion run. Use a new run-id.")
-    require(manifest["config_sha256"] == _config_hash(manifest), "Frozen configuration changed")
+    check_identity(manifest)
     settings = manifest["settings"]
     validate_settings(settings)
     if args.sources_config:
         config = resolve_project_path(PROJECT_ROOT, args.sources_config).resolve()
         require(config == Path(manifest["sources_config"]), "Resume source path conflicts")
-    for key, value in (("limit", settings["limit"]), ("model", settings["model"]["name"]),
-                       ("temperature", settings["generation"]["temperature"]),
-                       ("max_tokens", settings["generation"]["max_tokens"])):
-        require(getattr(args, key) in (None, value), f"Resume {key} conflicts")
+    check_resume_request(args, settings, "temperature")
     snapshot = load_json(root / "input_snapshot.json")
     require(sha256_json(snapshot) == manifest["input_sha256"], "Frozen inputs changed")
     require(snapshot.get("schema_version") == RUN_SCHEMA,
             "Incompatible fusion snapshot. Use a new run-id.")
     records = snapshot["records"]
-    indices = indexed(records, "Frozen inputs").keys()
+    by_idx = indexed(records, "Frozen inputs")
     prompts = required_jsonl(root, "prompts.jsonl")
     check_prompts(manifest, _template_material(), list(prompts.values()))
     require(_render_prompts(records) == list(prompts.values()), "Fusion prompts changed. Use a new run-id.")
-    states = required_jsonl(root, "checkpoints.jsonl")
-    require(indices == prompts.keys() == states.keys(), "Checkpoint queries differ")
-    for record in records:
-        _validate_state(record, states[record["idx"]])
+    require(by_idx.keys() == prompts.keys(), "Prompt queries differ")
+    states = checkpoints.load(root, by_idx, manifest["config_sha256"])
     return manifest, records, prompts, states
 
 
-def _write_outputs(root, manifest, records, states):
+def _add_usage(summary, usage):
+    summary["calls"] += 1
+    for key in USAGE_FIELDS:
+        summary[key] += usage[key]
+    prompt, cached = summary["prompt_tokens"], summary["cached_tokens"]
+    summary["uncached_tokens"] = prompt - cached
+    summary["cache_hit_rate"] = cached / prompt if prompt else None
+
+
+def _write_outputs(root, manifest, records, states, *, finished=False):
     """Repair all derived files from saved attempts, including after an interrupted write."""
     predictions, statuses, usage = [], [], []
-    total = empty_usage()
+    total = {"calls": 0, **empty_usage(), "uncached_tokens": 0, "cache_hit_rate": None}
     for record in records:
         idx = record["idx"]
         state = states[idx]
@@ -174,15 +154,19 @@ def _write_outputs(root, manifest, records, states):
         for number, attempt in enumerate(attempts, 1):
             usage.append({"idx": idx, "attempt": number, "status": attempt["status"],
                           "usage": attempt["usage"]})
-            for key in USAGE_FIELDS:
-                total[key] += attempt["usage"][key]
-    prompt, cached = total["prompt_tokens"], total["cached_tokens"]
-    manifest["usage_summary"] = {"calls": len(usage), **total, "uncached_tokens": prompt - cached,
-                                 "cache_hit_rate": cached / prompt if prompt else None}
+            _add_usage(total, attempt["usage"])
+    positions = (2 * len(s["attempts"]) + int(s["status"] == "complete") for s in states.values())
+    track_progress(manifest, "fusion", positions, restoring=True)
+    manifest["usage_summary"] = total
     manifest["statuses"] = dict(Counter(s["status"] for s in statuses))
     manifest["partial_inputs"] = sum(bool(s["missing_sources"]) for s in statuses)
-    atomic_write_jsonl(root / "predictions.jsonl", predictions)
-    atomic_write_jsonl(root / "statuses.jsonl", statuses)
+    if finished:
+        errors = manifest["statuses"].keys() - {"complete"}
+        manifest["status"] = "completed_with_errors" if errors else "completed"
+        manifest.setdefault("completed_at", utc_now())
+    checkpoints.compact(root, states, manifest["config_sha256"])
+    publish_result(root, manifest, "predictions.jsonl", predictions)
+    publish_result(root, manifest, "statuses.jsonl", statuses)
     atomic_write_jsonl(root / "usage.jsonl", usage)
     atomic_write_json(root / "manifest.json", manifest)
 
@@ -209,6 +193,53 @@ def _call(client, messages, sentence, generation, secrets):
     return attempt, prediction
 
 
+def _execute(root, manifest, records, prompts, states, pending, *, workers, client_factory, progress):
+    provider = manifest["provider"]["resolved"]
+    api_key, base_url = require_credentials(provider)
+    settings = manifest["settings"]
+    new_client = partial(create_client, api_key=api_key, base_url=base_url,
+                         model={**settings["model"], "provider": provider},
+                         generation=settings["generation"], client_factory=client_factory)
+    call = partial(_call, generation=settings["generation"], secrets=[api_key])
+    log = CheckpointLog(root)
+    stats = Performance(workers)
+
+    def refresh():
+        manifest["performance"] = {**stats.snapshot(), **log.metrics()}
+        atomic_write_json(root / "manifest.json", manifest)
+
+    manifest["status"] = "running"
+    manifest.pop("completed_at", None)
+    refresh()
+    next_refresh = perf_counter() + REFRESH_SECONDS
+
+    def commit(idx, attempt, prediction, client):
+        nonlocal next_refresh
+        state = states[idx]
+        previous = state["status"]
+        checkpoints.commit(log, manifest["config_sha256"], state, attempt, prediction)
+        stats.record(state["status"], client)
+        # Only update counters after the attempt is durable. Full outputs are
+        # rebuilt in frozen input order on exit, even if the manifest lags.
+        counts = manifest["statuses"]
+        counts[previous] -= 1
+        if not counts[previous]:
+            del counts[previous]
+        counts[state["status"]] = counts.get(state["status"], 0) + 1
+        _add_usage(manifest["usage_summary"], attempt["usage"])
+        if perf_counter() >= next_refresh:
+            refresh()
+            next_refresh = perf_counter() + REFRESH_SECONDS
+
+    def finish(*, interrupted):
+        manifest["performance"] = {**stats.snapshot(), **log.metrics()}
+        _write_outputs(root, manifest, records, states, finished=not interrupted)
+
+    with log.compact_on_exit(finish):
+        execute_fusion(pending, prompts, new_client=new_client, call=call,
+                       commit=commit, stats=stats, progress=progress)
+
+
 def run(args, *, client_factory=None, progress=None, preview=False):
     validate_run_id(args.run_id)
     preview = preview or args.preview
@@ -219,36 +250,12 @@ def run(args, *, client_factory=None, progress=None, preview=False):
         manifest, records, prompts, states = _resume(root, args)
     else:
         manifest, records, prompts, states = _new_run(root, args, preview)
-    _write_outputs(root, manifest, records, states)
-    pending = [r for r in records if states[r["idx"]]["status"] in ("pending", *RETRYABLE)]
+    pending = [r for r in records if states[r["idx"]]["status"] in checkpoints.READY]
+    _write_outputs(root, manifest, records, states, finished=not preview and not pending)
     if pending and not preview:
-        provider = resolve_provider(manifest)
-        settings = manifest["settings"]
-        api_key, base_url = require_credentials(provider)
-        client = create_client(api_key=api_key, base_url=base_url,
-                               model={**settings["model"], "provider": provider},
-                               generation=settings["generation"], client_factory=client_factory)
-        manifest["status"] = "running"
-        manifest.pop("completed_at", None)
-        atomic_write_json(root / "manifest.json", manifest)
-        for record in pending:
-            idx = record["idx"]
-            if progress:
-                progress(f"idx={idx} requesting...")
-            attempt, prediction = _call(client, prompts[idx]["messages"], record["sentence"],
-                                        settings["generation"], [api_key])
-            state = states[idx]
-            state["attempts"].append(attempt)
-            state.update(status=attempt["status"], prediction=prediction)
-            atomic_write_jsonl(root / "checkpoints.jsonl", states.values())
-            _write_outputs(root, manifest, records, states)
-            if progress:
-                progress(f"idx={idx} status={state['status']}")
+        _execute(root, manifest, records, prompts, states, pending,
+                 workers=args.workers, client_factory=client_factory, progress=progress)
     errors = set(manifest["statuses"]) - ({"pending"} if preview else {"complete"})
-    if not preview:
-        manifest["status"] = "completed_with_errors" if errors else "completed"
-        manifest["completed_at"] = utc_now()
-        atomic_write_json(root / "manifest.json", manifest)
     return {"preview_root" if preview else "run_root": str(root),
             "status": manifest["status"], "statuses": manifest["statuses"],
             "partial_inputs": manifest["partial_inputs"],
@@ -258,7 +265,8 @@ def run(args, *, client_factory=None, progress=None, preview=False):
 def main(argv=None, *, preview=False):
     try:
         args = parse_args(argv)
-        progress = None if args.no_progress else lambda msg: print(f"[Fusion] {msg}", file=sys.stderr)
+        progress = None if args.no_progress else lambda msg: print(
+            f"[Fusion] {msg}", file=sys.stderr, flush=True)
         result = run(args, progress=progress, preview=preview)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return int(not preview and not args.preview and result["has_errors"])

@@ -7,7 +7,6 @@ from helpfulness_interaction.sources import source_inputs, validate_records
 from trf_interaction.sampling import SamplingBranch, run as run_sampling
 from trf_interaction.voting import vote_samples
 
-SAMPLING_VERSION = "skill-helpfulness-multi-sample-v1"
 SAMPLING_LABEL = "Helpfulness"
 REAGGREGATION_FORBIDDEN = (
     "helpfulness_run", "scope", "limit", "model", "max_tokens",
@@ -17,7 +16,7 @@ REAGGREGATION_FORBIDDEN = (
 
 def run(args, **kwargs):
     branch = SamplingBranch(
-        "helpfulness", SAMPLING_LABEL, SAMPLING_VERSION, template_material,
+        "helpfulness", SAMPLING_LABEL, template_material,
         source_inputs, validate_records, run_conversation, require_credentials, vote_samples,
     )
     return run_sampling(branch, args, **kwargs)

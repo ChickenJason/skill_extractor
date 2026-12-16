@@ -16,6 +16,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.records import check_artifact, prepare_republication  # noqa: E402
 from self_annotator.config import CONSENSUS_SCHEMA, load_annotation_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
@@ -523,10 +524,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    config, paths, _ = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
+    config, paths, manifest = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
+    check_artifact(paths.parsed / "samples.jsonl", manifest.get("parsed_sha256"))
     records = read_jsonl(paths.parsed / "samples.jsonl")
     consensus, audit, uncertainty = aggregate_records(records, config["aggregation"])
+    hashes = prepare_republication(paths, manifest, consensus_sha256=consensus, audit_sha256=uncertainty)
     write_aggregation_outputs(paths.aggregated, consensus, audit, uncertainty)
+    manifest.update(hashes)
+    atomic_write_json(paths.manifest, manifest)
     print(f"aggregated {len(consensus)} sentences -> {paths.aggregated}")
 
 

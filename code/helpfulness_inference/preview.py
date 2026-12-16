@@ -21,8 +21,6 @@ def run(args):
     if args.resume:
         raise ValueError("--resume is only for online inference")
     view = resolve_retrieval(PROJECT_ROOT, args)
-    for field in ("neighbors", "examples", "ranking_rule"):
-        setattr(args, field, view["parameters"][field])
     records = _prompt_records(view, args)
     root = PROJECT_ROOT / "output" / "helpfulness_inference" / ".previews" / args.run_id
     root.mkdir(parents=True, exist_ok=False)

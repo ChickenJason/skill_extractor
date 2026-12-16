@@ -10,11 +10,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from common.run_contract import RUN_SCHEMA, annotation_source
+from common.run_contract import RUN_SCHEMA
+from self_annotator.records import annotation_source
 from common.io_utils import (
     atomic_write_json,
     load_json,
-    read_jsonl,
     resolve_project_path,
     sha256_file,
     validate_run_id,
@@ -259,10 +259,10 @@ def run(
     if output_path.resolve() in {input_path.resolve(), decisions_path.resolve()}:
         raise ValueError("Output path must differ from input paths")
     source_hash = sha256_file(input_path)
-    annotation_source(decisions_path)
-    decisions_hash = sha256_file(decisions_path)
+    manifest, rows = annotation_source(decisions_path)
+    decisions_hash = manifest["decisions_sha256"]
     sentences = validate_sources(load_json(input_path))
-    decisions = validate_decisions(read_jsonl(decisions_path), sentences, source_hash)
+    decisions = validate_decisions(rows, sentences, source_hash)
     result = extract_trfs(
         sentences,
         decisions,

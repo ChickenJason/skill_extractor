@@ -11,24 +11,15 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from common.io_utils import atomic_write_json, resolve_project_path, validate_run_id  # noqa: E402
-from demo_retrieval.runtime import resolve_retrieval  # noqa: E402
-from trf_inference.core import load_trf_inputs  # noqa: E402
-from trf_inference.runner import _prompt_records, parse_args  # noqa: E402
+from common.io_utils import atomic_write_json, validate_run_id  # noqa: E402
+from trf_inference.runner import _prompt_records, load_inputs, parse_args  # noqa: E402
 
 
 def run(args):
     validate_run_id(args.run_id)
     if args.resume:
         raise ValueError("--resume is only for online inference")
-    view = resolve_retrieval(PROJECT_ROOT, args)
-    for field in ("neighbors", "examples", "ranking_rule"):
-        setattr(args, field, view["parameters"][field])
-    paths = {
-        "trf_input": resolve_project_path(PROJECT_ROOT, args.trf_input).resolve(),
-        "trf_embeddings": resolve_project_path(PROJECT_ROOT, args.trf_embeddings).resolve(),
-    }
-    inputs = {**view, **load_trf_inputs(paths, view["dimension"])}
+    inputs = load_inputs(PROJECT_ROOT, args)
     records = _prompt_records(inputs, args)
     root = PROJECT_ROOT / "output" / "trf_inference" / ".previews" / args.run_id
     root.mkdir(parents=True, exist_ok=False)

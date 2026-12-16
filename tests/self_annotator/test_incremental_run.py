@@ -1,6 +1,7 @@
 """Exercise the public annotation runner with local files and no network."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,9 +16,11 @@ if str(ROOT / "code") not in sys.path:
     sys.path.insert(0, str(ROOT / "code"))
 
 from common import io_utils
+from self_annotator.config import load_config
 from common.qwen_client import QwenRequestError
 from self_annotator import ask_qwen, consensus, generate_prompts, parse_answers, runner, selection
 from self_annotator.validator import validate
+from self_annotator.records import ARTIFACTS, annotation_source
 
 
 class Client:
@@ -36,7 +39,7 @@ class Client:
 
 @pytest.fixture
 def job(tmp_path, monkeypatch):
-    config = io_utils.load_json(ROOT / "config/self_annotator_qwen.json")
+    config = load_config(ROOT / "config/self_annotator_qwen.json")
     config["output"]["runs_root"] = str(tmp_path / "runs")
     config["prompt"]["template"] = str(tmp_path / "template.txt")
     config["input"] = str(tmp_path / "source.json")
@@ -144,7 +147,10 @@ def test_only_retry_changed_sentence_and_merge_sorted_outputs(job, monkeypatch):
     assert decisions[0]["status"] == "accepted"
     assert io_utils.load_json(root / "raw/summary.json")["total_tokens"] == 45
     assert len(io_utils.read_jsonl(root / "raw/responses.jsonl")) == 4
-    latest = parse_answers.latest_raw_records(root / "raw/responses.jsonl")
+    rows = ask_qwen.load_latest_query_records(root / "raw/responses.jsonl",
+                                              io_utils.load_json(root / "manifest.json"),
+                                              io_utils.load_json(root / "prompts/records.json"))
+    latest = [rows[idx] for idx in sorted(rows)]
     parsed = parse_answers.parse_raw_records(latest)
     assert io_utils.read_jsonl(root / "parsed/samples.jsonl") == parsed
     cfg = io_utils.load_json(root / "manifest.json")["compatibility"]["aggregation"]
@@ -435,7 +441,168 @@ def test_template_is_checked_only_at_load(job, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("value", [3.0, True, 4, None])
 def test_vote_threshold_requires_exact_integer(value):
-    config = io_utils.load_json(ROOT / "config/self_annotator_qwen.json")
+    config = load_config(ROOT / "config/self_annotator_qwen.json")
     config["aggregation"]["min_valid_samples"] = value
     with pytest.raises(ValueError, match="exactly 3"):
         ask_qwen.validate_config(config)
+
+
+@pytest.mark.parametrize("field", ["idx", "run_id", "model", "prompt", "sentence", "samples", "prompt_version"])
+def test_mixed_raw_is_rejected_by_all_readers(job, tmp_path, monkeypatch, field):
+    from self_annotator.reaggregate import reaggregate_run
+    run, root, client = job
+    run()
+    config = tmp_path / "config.json"
+    path = root / "raw/responses.jsonl"
+    row = io_utils.read_jsonl(path)[0]
+    if field == "samples":
+        row[field][0]["sample_index"] = 3
+    else:
+        row[field] = "other-run"
+    io_utils.append_jsonl(path, row)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError):
+        run("--resume")
+    with pytest.raises(ValueError):
+        reaggregate_run(source_root=root, run_id="regroup", config=io_utils.load_json(config))
+    monkeypatch.setattr(sys, "argv", ["parse", "--run-id", root.name, "--config", str(config)])
+    with pytest.raises(ValueError):
+        parse_answers.main()
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert not (root.parent / "regroup").exists()
+    assert len(client.calls) == 15
+
+
+def test_independent_parse_rejects_another_run(job, tmp_path, monkeypatch):
+    run, root, _ = job
+    run()
+    run(run_id="other")
+    target = root / "parsed/samples.jsonl"
+    before = target.stat().st_mtime_ns
+    monkeypatch.setattr(sys, "argv", ["parse", "--run-id", root.name, "--config", str(tmp_path / "config.json"),
+                                      "--input", str(root.parent / "other/raw/responses.jsonl")])
+    with pytest.raises(ValueError):
+        parse_answers.main()
+    assert target.stat().st_mtime_ns == before
+
+
+def test_same_size_raw_swap_does_not_bypass_resume_cache(job):
+    run, root, client = job
+    run()
+    path = root / "raw/responses.jsonl"
+    stat = path.stat()
+    data = path.read_bytes().replace(b"trial", b"other", 1)
+    assert data != path.read_bytes()
+    path.write_bytes(data)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    with pytest.raises(ValueError, match="Raw answer"):
+        run("--resume")
+    assert len(client.calls) == 15
+
+
+def test_standalone_parse_does_not_publish_truncated_results(job, tmp_path, monkeypatch):
+    run, root, _ = job
+    run()
+    raw = root / "raw/responses.jsonl"
+    io_utils.atomic_write_jsonl(raw, io_utils.read_jsonl(raw)[:-1])
+    parsed = root / "parsed/samples.jsonl"
+    before = parsed.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["parse", "--run-id", root.name, "--config", str(tmp_path / "config.json")])
+    with pytest.raises(ValueError, match="Missing raw answers"):
+        parse_answers.main()
+    assert parsed.read_bytes() == before
+
+
+@pytest.mark.parametrize("replacement", ["null", "sentence", "same_size", "boolean"])
+def test_formal_annotations_are_bound_to_decisions_and_repaired_offline(job, tmp_path, replacement):
+    run, root, client = job
+    run()
+    path = root / "selected/annotations.json"
+    original, stamp = path.read_bytes(), path.stat()
+    rows = io_utils.load_json(path)
+    if replacement == "null":
+        rows = [None] * len(rows)
+    elif replacement == "boolean":
+        rows[0]["has_skill"] = bool(rows[0]["has_skill"])
+    else:
+        rows[0]["sentence"] = "X" + rows[0]["sentence"][1:]
+    io_utils.atomic_write_json(path, rows)
+    if replacement == "same_size":
+        assert path.stat().st_size == stamp.st_size
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    with pytest.raises(ValueError, match="annotations.json"):
+        validate(tmp_path / "config.json", "trial")
+    if replacement in ("sentence", "boolean"):
+        manifest = io_utils.load_json(root / "manifest.json")
+        manifest["annotations_sha256"] = io_utils.sha256_file(path)
+        io_utils.atomic_write_json(root / "manifest.json", manifest)
+        with pytest.raises(ValueError, match="selected decisions"):
+            validate(tmp_path / "config.json", "trial")
+    run("--resume")
+    assert len(client.calls) == 15 and path.read_bytes() == original
+    assert validate(tmp_path / "config.json", "trial")["status"] == "valid"
+
+
+@pytest.mark.parametrize("key", ARTIFACTS)
+@pytest.mark.parametrize("damage", ["missing", "wrong"])
+def test_resume_checks_every_cached_publication(job, tmp_path, key, damage):
+    run, root, client = job
+    expected = run()
+    path = root / "manifest.json"
+    manifest = io_utils.load_json(path)
+    digest = manifest.pop(key)
+    if damage == "wrong":
+        manifest[key] = "0" * 64
+    io_utils.atomic_write_json(path, manifest)
+    assert run("--resume") == expected
+    assert io_utils.load_json(path)[key] == digest and len(client.calls) == 15
+    assert validate(tmp_path / "config.json", "trial") == expected
+
+
+def test_standalone_stages_cannot_republish_stale_decisions(job, tmp_path, monkeypatch):
+    run, root, client = job
+    client.fail = set(range(1, 6))
+    run()
+    raw = root / "raw/responses.jsonl"
+    failed = raw.read_bytes()
+    client.fail.clear()
+    assert run("--resume")["formal"] == 3
+    cfg = tmp_path / "config.json"
+    monkeypatch.setattr(sys, "argv", ["stage", "--config", str(cfg), "--run-id", "trial"])
+    path = root / "selected/decisions.jsonl"
+    audit = root / "aggregated/uncertainty_audit.jsonl"
+    old = path.read_bytes()
+    raw.write_bytes(failed)
+    for stage in (parse_answers, consensus):
+        stage.main()
+        assert "postprocessing" not in io_utils.load_json(root / "manifest.json")
+        assert path.read_bytes() == old
+        with pytest.raises(ValueError):
+            validate(cfg, "trial")
+        with pytest.raises(ValueError):
+            annotation_source(path, audit)
+        with pytest.raises(ValueError):
+            annotation_source(path)
+    selection.main()
+    assert validate(cfg, "trial")["formal"] == 2
+    assert annotation_source(path, audit)[1][-1]["status"] == "abstained"
+    assert len(client.calls) == 20
+
+
+def test_unchanged_replay_preserves_selection_and_changed_consensus_is_detected(job, tmp_path, monkeypatch):
+    run, root, _ = job
+    expected = run()
+    cfg = tmp_path / "config.json"
+    monkeypatch.setattr(sys, "argv", ["stage", "--config", str(cfg), "--run-id", "trial"])
+    parse_answers.main()
+    consensus.main()
+    assert validate(cfg, "trial") == expected
+    path = root / "aggregated/consensus.jsonl"
+    rows = io_utils.read_jsonl(path)
+    rows[0]["sentence"] = "different"
+    io_utils.atomic_write_jsonl(path, rows)
+    manifest = io_utils.load_json(root / "manifest.json")
+    manifest["consensus_sha256"] = io_utils.sha256_file(path)
+    io_utils.atomic_write_json(root / "manifest.json", manifest)
+    with pytest.raises(ValueError, match="consensus"):
+        validate(cfg, "trial")

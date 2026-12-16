@@ -7,8 +7,8 @@ import pickle
 from pathlib import Path
 from typing import Any
 
-from common.run_contract import annotation_source
-from common.io_utils import load_json, read_jsonl
+from self_annotator.records import annotation_source
+from common.io_utils import load_json
 from demo_retrieval.ranking import RANKING_RULES, load_span_scores, rank_examples, score_decision
 
 
@@ -107,10 +107,10 @@ def validate_pseudo_annotation(
     return {"has_skill": expected, "spans": spans}
 
 
-def load_decisions(path: Path, demos: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+def load_decisions(rows: list[dict[str, Any]], demos: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
     sentences = {item["idx"]: item["sentence"] for item in demos}
     decisions: dict[int, dict[str, Any]] = {}
-    for item in read_jsonl(path):
+    for item in rows:
         idx = item.get("idx")
         if type(idx) is not int or idx not in sentences or idx in decisions:
             raise ValueError(f"Decision has unknown or duplicate idx: {idx!r}")
@@ -146,8 +146,8 @@ def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") ->
             raise ValueError(
                 f"Query idx={query['idx']} contains a reserved Skill tag in its source sentence"
             )
-    annotation_source(paths["decisions"])
-    decisions = load_decisions(paths["decisions"], demos)
+    _, rows = annotation_source(paths["decisions"], paths.get("uncertainty_audit"))
+    decisions = load_decisions(rows, demos)
     if ranking_rule != "exact_votes":
         if "uncertainty_audit" not in paths:
             raise ValueError(f"Ranking rule {ranking_rule} requires an uncertainty audit")

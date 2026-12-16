@@ -7,9 +7,9 @@ from time import perf_counter
 from common.checkpoint_log import CheckpointLog
 from common.concurrent_executor import MeasuredClient, Performance, run_ready_requests, thread_clients
 from common.io_utils import atomic_write_json
-from common.qwen_runtime import create_client, resolve_provider
+from common.qwen_runtime import create_client
 from common.reflection_checkpoints import commit_stage, publish_groups
-from common.reflection_state import STAGES
+from common.run_contract import STAGES
 
 
 def _remaining(state):
@@ -92,7 +92,7 @@ def execute_reflections(root, manifest, groups, *, workers, credentials, client_
     log = CheckpointLog(root)
     stats = ReflectionPerformance(workers, ready)
     settings = manifest["settings"]
-    model = {**settings["model"], "provider": resolve_provider(settings["model"], manifest)}
+    model = {**settings["model"], "provider": manifest["provider"]["resolved"]}
     api_key, base_url = credentials(model)
     generation = settings["generation"]
 

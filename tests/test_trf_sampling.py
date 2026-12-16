@@ -8,6 +8,8 @@ import subprocess
 from threading import Barrier, Event, get_ident
 import pytest
 
+from tests.run_fixtures import comparable_bytes, publish_results
+
 from tests.test_trf_interaction import (
     fixture, raw, load_json, read_jsonl, atomic_write_jsonl, mutate_json, mark_source_pending,
 )
@@ -106,8 +108,8 @@ def test_four_workers_match_serial_and_offline_votes(sampling_fixture, monkeypat
         "--run-id", "revote", "--reaggregate-from", result["run_root"],
     ]))
     for file in ("predictions.jsonl", "statuses.jsonl", "checkpoints.jsonl"):
-        assert (group / file).read_bytes() == (output(serial) / file).read_bytes()
-        assert (group / file).read_bytes() == (output(revote) / file).read_bytes()
+        assert comparable_bytes(group / file) == comparable_bytes(output(serial) / file)
+        assert comparable_bytes(group / file) == comparable_bytes(output(revote) / file)
 
 
 def test_parallel_interruption_and_resume_preserve_slots(sampling_fixture, monkeypatch):
@@ -191,7 +193,7 @@ def test_independent_histories_and_minimal_files(sampling_fixture, monkeypatch, 
         assert second[:1] == first and third[:3] == second
     rows = read_jsonl(group / "checkpoints.jsonl")
     assert len(rows) == count
-    assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error"} for r in rows)
+    assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error", "checkpoint_sha256"} for r in rows)
     assert all(r["prediction"] == POSITIVE for r in rows)
     assert read_jsonl(group / "predictions.jsonl") == [{"idx": 1, "sentence": "Use SQL .", "prediction": POSITIVE}]
     monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Completed"))
@@ -281,6 +283,7 @@ def test_pending_source_and_unused_metadata_do_not_block_sampling(sampling_fixtu
     mark_source_pending(roots["trf"], {1})
     (roots["trf"] / "process.jsonl").unlink()
     mutate_json(roots["trf"] / "manifest.json", lambda x: x["compatibility"].pop("retrieval"))
+    publish_results(roots["trf"])
     result = runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: SamplingClient())
     assert not result["has_errors"]
 

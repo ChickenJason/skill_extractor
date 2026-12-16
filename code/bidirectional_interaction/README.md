@@ -50,6 +50,8 @@
 
 Python 入口为 `code/bidirectional_interaction/runner.py` 和同目录的 `preview.py`。参数为 `--run-id`、`--trf-run`、`--helpfulness-run`、`--interaction-rounds`、`--limit`、`--workers`、`--resume` 和 `--no-progress`。预览不接受恢复参数。
 
+新建时会对照双方清单的 `results_sha256` 校验预测、状态和过程文件，并核对用于构造原始问答的提示词。只替换其中一个文件会导致输入校验失败。
+
 ## 并发请求
 
 `-Workers`（Python 为 `--workers`）取正整数，每次省略均按 1 执行，逐句逐轮先调用 TRF，再调用 Helpfulness。上例的 `-Workers 4` 表示单进程内所有句子、两个分支合计最多 4 个请求在途。一句每轮最多同时发出两个请求，只跑一句时，设为 2 就能并发复核。预览、来源全部无效和没有待执行请求的恢复均无需凭据，也不启动线程池。
@@ -62,7 +64,7 @@ Python 入口为 `code/bidirectional_interaction/runner.py` 和同目录的 `pre
 | --- | --- |
 | `manifest.json` | 模板及提示词校验值、模型配置、来源路径、轮数、输入快照校验值、状态、累计 `usage_summary` 和本次执行的 `performance` |
 | `input_snapshot.json` | 每句每个分支的 `prefix`、`task`、原始预测和来源状态 |
-| `checkpoints.jsonl` | 完整快照，含各轮 `source_round`、双方 `workspace`、回复、预测、错误及 `usage_attempts` |
+| `checkpoints.jsonl` | 完整快照，含每句的 `checkpoint_sha256` 及各轮 `source_round`、双方 `workspace`、回复、预测、错误及 `usage_attempts` |
 | `checkpoint_updates.jsonl` | 最近快照之后的增量日志，记录后续轮次的两份工作区或单个分支的一次尝试，合并成功后清除 |
 | `rounds.jsonl` | 双方都完成的每一轮预测和 `agrees` |
 | `statuses.jsonl` | 每句完成轮数、当前轮次、双方状态及错误 |
@@ -79,7 +81,7 @@ Python 入口为 `code/bidirectional_interaction/runner.py` 和同目录的 `pre
 
 **恢复未结束的运行时，请保留同一目录中的快照和增量日志，并使用支持增量日志的入口。** 恢复按写入顺序读取完整行，忽略文件末尾因中断而未写入换行符的片段。已换行但无法解析的记录会报错。若快照已替换但日志仍在，已完成的轮次和已提交的尝试不会重复计数。
 
-恢复时先修复滞后的输出，再用当前轮的冻结工作区重试尚未成功的分支。若最后一轮已完成但还有后续轮次，直接用这对预测准备下一轮。需要手动查看某次请求时，用快照中的 `prefix`、`task` 和断点中的 `workspace` 调用 `render_messages(prefix, workspace, task)`。
+恢复时先在内存中回放日志，核对两侧进度及用量，再修复滞后的输出。只用当前轮的冻结工作区重试尚未成功的分支。若最后一轮已完成但还有后续轮次，直接用这对预测准备下一轮。需要手动查看某次请求时，用快照中的 `prefix`、`task` 和断点中的 `workspace` 调用 `render_messages(prefix, workspace, task)`。
 
 Workers 不参与恢复时的参数校验。可在串行与并发间切换，以下命令把上例调整为 2 个并发请求。
 
@@ -87,7 +89,7 @@ Workers 不参与恢复时的参数校验。可在串行与并发间切换，以
 .\scripts\bidirectional_interaction\run.ps1 -RunId bidirectional-workspace-r3 -Resume -Workers 2
 ```
 
-只接受当前格式的运行。恢复时先校验任务、轮次工作区、消息结构与冻结快照。模板或轮数有变化时须使用新 Run ID。恢复时核对配置、快照 SHA-256、样本索引和最后一轮的执行位置，检查待调用分支有可用的冻结工作区以及成功分支有结构化预测。已提交的断点视为可信数据，不重新解析历史回答、检查历史跨度或逐字比对工作区。请保留原始断点，手动修改历史内容可能无法被发现。原始来源可移走，若来源 manifest 仍在则核对服务提供方。已全部完成的运行无需凭据。
+恢复时先核对运行、分支配置、历史消息的角色与顺序、任务及工作区模板、冻结快照。模板或轮数变化时须使用新 Run ID。正式断点与增量日志逐条核对 `checkpoint_sha256`，再检查当前轮位置、待执行分支的工作区和已完成分支的预测。恢复用量汇总时一并核对历史预测的跨度及各次用量，无需重新解析历史回复。所有检查通过后才修复输出并继续。原始来源可移走，若来源清单仍在则核对服务提供方。已全部完成的运行无需凭据。
 
 预览正常结束返回 0。任一来源无效时摘要仍会标明 `has_errors=true`。正式运行存在失败、未完成或来源无效样本时返回非零退出码。
 

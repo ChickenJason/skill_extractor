@@ -39,6 +39,29 @@ def load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def indexed(rows: Any, label: str) -> dict[int, dict[str, Any]]:
+    require(isinstance(rows, list), f"{label}: expected an array")
+    result = {}
+    for row in rows:
+        require(isinstance(row, dict) and type(row.get("idx")) is int,
+                f"{label}: invalid record/idx")
+        require(row["idx"] not in result, f"{label}: duplicate idx={row['idx']}")
+        result[row["idx"]] = row
+    return result
+
+
+def required_jsonl(root: Path, name: str) -> dict[int, dict[str, Any]]:
+    path = root / name
+    if not path.is_file():
+        raise FileNotFoundError(f"Required source file is missing: {path}")
+    return indexed(read_jsonl(path), str(path))
+
+
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     if not path.exists():
@@ -81,9 +104,16 @@ def atomic_write_json(path: Path, value: Any) -> None:
     _atomic_write(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
 
+def _jsonl_text(records):
+    return "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in records)
+
+
+def jsonl_sha256(records):
+    return hashlib.sha256(_jsonl_text(records).encode("utf-8")).hexdigest()
+
+
 def atomic_write_jsonl(path: Path, records: Iterable[dict[str, Any]]) -> None:
-    lines = [json.dumps(record, ensure_ascii=False, separators=(",", ":")) for record in records]
-    _atomic_write(path, "\n".join(lines) + ("\n" if lines else ""))
+    _atomic_write(path, _jsonl_text(records))
 
 
 def append_jsonl(path: Path, record: dict[str, Any]) -> None:

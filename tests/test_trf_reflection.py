@@ -9,6 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.run_fixtures import publish_results
+
 from tests.test_trf_interaction import (
     Client, fixture, load_json, read_jsonl, atomic_write_jsonl, mutate_json,
     mark_source_pending, raw, args as mixed_args,
@@ -75,7 +77,7 @@ def test_minimal_outputs_stable_prefix_and_last_round(fixture, monkeypatch, roun
     assert len(checkpoint["responses"]) == 3 * rounds
     assert checkpoint["prediction"]["has_skill"] == (rounds != 1)
     assert read_jsonl(group / "predictions.jsonl")[0]["prediction"] == checkpoint["prediction"]
-    assert set(checkpoint) == {"idx", "responses", "stage3_prompts", "status", "error", "prediction"}
+    assert set(checkpoint) == {"idx", "responses", "stage3_prompts", "status", "error", "prediction", "checkpoint_sha256"}
     assert checkpoint["stage3_prompts"] == [row["stage3"] for row in frozen["reflection_prompts"]]
     manifest = load_json(group.parent / "manifest.json")
     n = 3 * rounds
@@ -313,6 +315,7 @@ def test_unused_metadata_and_helpfulness_do_not_block_all_scope(fixture):
         for demo in row["retrieval"]["demonstrations"]:
             demo.pop("consistency")
     atomic_write_jsonl(roots["trf"] / "process.jsonl", process)
+    publish_results(roots["trf"])
     result = runner.run(reflection_args(roots, "--helpfulness-run", "does-not-exist"),
                         client_factory=lambda **_: ReflectionClient())
     assert not result["has_errors"]
@@ -322,8 +325,8 @@ def test_unused_metadata_and_helpfulness_do_not_block_all_scope(fixture):
 def test_incremental_workspace_and_no_checkpoint_reload_on_new_run(fixture, monkeypatch, mixed):
     _, roots = fixture
     counts = track_reflection_calls(monkeypatch, reflection, "_stage2_payload")
-    load = Mock(wraps=reflection.load_states)
-    monkeypatch.setattr(reflection, "load_states", load)
+    load = Mock(wraps=reflection.load_groups)
+    monkeypatch.setattr(reflection, "load_groups", load)
     options = (mixed_args(roots, "--scope", "all", "--limit", "1", "--reflection-rounds", "3")
                if mixed else reflection_args(roots, "--reflection-rounds", "3"))
     assert not runner.run(options, client_factory=lambda **_: Client())["has_errors"]
@@ -361,7 +364,7 @@ def test_resume_uses_latest_valid_assessment_after_unstructured_replies(fixture,
 def test_preview_freezes_prompts_without_calls_or_statistics(fixture, monkeypatch, rounds, mixed):
     _, roots = fixture
     monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
-    monkeypatch.setattr(reflection, "load_states", lambda *a: pytest.fail("Reloaded new checkpoints"))
+    monkeypatch.setattr(reflection, "load_groups", lambda *a: pytest.fail("Reloaded new checkpoints"))
     options = (mixed_args(roots, "--scope", "all", "--limit", "1", "--reflection-rounds", str(rounds))
                if mixed else reflection_args(roots, "--reflection-rounds", str(rounds)))
     result = runner.run(options, preview=True)
@@ -432,7 +435,7 @@ def test_resume_requires_new_format_and_never_reads_old_logs(fixture, monkeypatc
         else:
             manifest["reflection_checkpoint_version"] = 1
         atomic_write_json(root / "manifest.json", manifest)
-        expected = "Unsupported reflection checkpoint format|Invalid run mode"
+        expected = "Incompatible|Invalid run mode"
     elif case == "old_format":
         manifest = load_json(root / "manifest.json")
         if variant == "self_reflection":
@@ -441,7 +444,7 @@ def test_resume_requires_new_format_and_never_reads_old_logs(fixture, monkeypatc
         else:
             manifest.pop("reflection_checkpoint_version")
         atomic_write_json(root / "manifest.json", manifest)
-        expected = "Unsupported reflection checkpoint format|Invalid run mode"
+        expected = "Incompatible|Invalid run mode"
     else:
         (group / "checkpoints.jsonl").unlink()
         expected = "Missing reflection checkpoint"
@@ -542,6 +545,11 @@ def test_damaged_stage2_checkpoint_cannot_resume_with_stale_cues(fixture, monkey
     path = group_path(result) / "checkpoints.jsonl"
     rows = read_jsonl(path)
     rows[0]["responses"][1] = '{"trfs":[false]}'
+    # Exercise semantic validation even when the file has a valid identity.
+    from common.run_contract import bind_checkpoint
+    rows[0].pop("checkpoint_sha256")
+    identity = load_json(path.parents[1] / "manifest.json")["config_sha256"]
+    rows[0] = bind_checkpoint(rows[0], identity, path.parent.name)
     atomic_write_jsonl(path, rows)
     before = path.read_bytes()
     monkeypatch.setattr(runner, "require_credentials", lambda *_: pytest.fail("Before calls"))

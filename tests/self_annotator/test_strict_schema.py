@@ -188,7 +188,7 @@ class AnnotationSchemaTests(unittest.TestCase):
                     path = Path(directory) / "config.json"
                     path.write_text(json.dumps(config), encoding="utf-8")
                     with self.assertRaisesRegex(error_type, message):
-                        ASK.load_runtime_config(path)
+                        ASK.RuntimeConfig(ASK.load_config(path))
 
     def test_sdk_serializes_exact_strict_schema_and_raw_records_keep_it(self) -> None:
         requests = []
@@ -203,16 +203,12 @@ class AnnotationSchemaTests(unittest.TestCase):
         ):
             config_path = Path(directory) / "config.json"
             config_path.write_text(json.dumps(config_fixture()), encoding="utf-8")
-            config = ASK.load_runtime_config(config_path)
-            output = Path(directory) / "responses.jsonl"
+            config = ASK.RuntimeConfig(ASK.load_config(config_path))
             with mock_sdk(respond) as sdk:
                 client = ASK.build_client(config, client=sdk)
-                summary = ASK.generate_responses_batch(
-                    client, [QUERY], config["generation"], output,
-                    resume=False, fail_fast=True,
-                )
-            self.assertEqual(summary["statuses"], {"complete": 1})
-            samples = json.loads(output.read_text(encoding="utf-8"))["samples"]
+                record = ASK.generate_responses_per_query_multiquery(client, QUERY, config["generation"])
+            self.assertEqual(record["status"], "complete")
+            samples = record["samples"]
             self.assertEqual(len(samples), 5)
             self.assertTrue(all(sample["response_format"] == EXPECTED_FORMAT for sample in samples))
         self.assertEqual(len(requests), 5)
@@ -286,10 +282,11 @@ class ManifestSchemaTests(unittest.TestCase):
         )
 
     def manifest(self, compatibility, *, resume=False):
-        return ASK.create_or_validate_manifest(
-            self.paths, run_id="schema-test", compatibility=compatibility,
-            config=self.config, base_url="https://example.invalid/v1", resume=resume,
-        )
+        if resume:
+            previous = ASK.load_resume_manifest(self.paths, compatibility, self.config)
+            return ASK._mark_resumed(self.paths, previous)
+        return ASK.create_manifest(self.paths, compatibility=compatibility,
+                                   config=self.config, base_url="https://example.invalid/v1")
 
     def test_strict_manifest_records_mode_identity_hash_and_resumes(self) -> None:
         compatibility = self.compatibility()

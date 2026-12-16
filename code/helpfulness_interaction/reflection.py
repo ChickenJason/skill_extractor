@@ -2,12 +2,11 @@
 
 import json
 
-from common.io_utils import read_jsonl, redact_secrets
-from common.reflection_checkpoints import replay_stages
-from common.reflection_state import STAGES, ThreeStageReflection, reflection_material
-from helpfulness_inference.core import parse_stage2
+from common.io_utils import redact_secrets, require
+from common.reflection_checkpoints import load_groups
+from common.reflection_state import ThreeStageReflection, reflection_material
+from helpfulness_inference.core import parse_stage2, template_ratings
 from trf_interaction.AskQwen_interaction import run_reflection_step as run_step
-from trf_interaction.sources import indexed, require
 
 GROUP = "self_reflection_all"
 
@@ -72,12 +71,14 @@ def freeze_prompts(record, rounds):
 
 def template_material(records, rounds):
     tasks = []
+    count = 0
     for record in records:
         if rounds and record["eligible"]:
+            count = max(count, len(record["examples"]))
             current = dict(record)
             freeze_prompts(current, rounds)
             tasks.append((current["reflection_prefix"], current["reflection_prompts"]))
-    return reflection_material(tasks)
+    return reflection_material(tasks, template_ratings(count))
 
 
 def run_reflection_step(client, prompt, generation, *, secrets=None):
@@ -117,10 +118,5 @@ class ReflectionState(ThreeStageReflection):
 
 
 def load_states(root, records, rounds, manifest):
-    path = root / GROUP / "checkpoints.jsonl"
-    require(path.is_file(), "Missing reflection checkpoints")
-    saved = indexed(read_jsonl(path), "reflection checkpoints")
-    require(saved.keys() == indexed(records, "frozen reflection queries").keys() and bool(saved),
-            "Reflection checkpoint queries differ from frozen inputs")
-    replay_stages(root, manifest, {GROUP: saved})
+    saved = load_groups(root, manifest, records, [GROUP])[GROUP]
     return {r["idx"]: ReflectionState(r, rounds, saved[r["idx"]]) for r in records}

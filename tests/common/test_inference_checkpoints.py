@@ -8,15 +8,20 @@ import pytest
 
 from tests import test_trf_inference as fixture
 from common import io_utils
+from self_annotator.config import load_config
 from common.inference_outputs import RESULT_FILE_NAMES
 from common.io_utils import load_json, read_jsonl
+from common.run_contract import bind_checkpoint
 from helpfulness_inference import runner as helpfulness
 from trf_inference import runner as trf
 
 
 @pytest.fixture(params=[trf, helpfulness], ids=["trf", "helpfulness"])
 def baseline(request, tmp_path, monkeypatch):
-    runner = request.param
+    return make_baseline(request.param, tmp_path, monkeypatch)
+
+
+def make_baseline(runner, tmp_path, monkeypatch):
     fixture.TrfRunTests().make_fixture(tmp_path)
     rows = [{"idx": i, "sentence": f"Use SQL {i}"} for i in range(1, 5)]
     fixture.write_json(tmp_path / fixture.FIXTURE_PATHS["query_input"], rows)
@@ -55,7 +60,7 @@ def baseline(request, tmp_path, monkeypatch):
 def test_baseline_rejects_versioned_annotation_config_before_writing(baseline, tmp_path):
     _, root, run, calls = baseline
     path = tmp_path / "config/self_annotator_qwen.json"
-    config = load_json(fixture.PROJECT_ROOT / "config/self_annotator_qwen.json")
+    config = load_config(fixture.PROJECT_ROOT / "config/self_annotator_qwen.json")
     config["prompt"]["version"] = "retired"
     fixture.write_json(path, config)
     with pytest.raises(ValueError, match="template"):
@@ -215,7 +220,7 @@ def test_resume_checks_content_before_repairing_interrupted_log(baseline, monkey
     calls.clear()
     with pytest.raises(FileExistsError):
         run()
-    monkeypatch.setattr(runner, "template_material", lambda: ["changed"])
+    monkeypatch.setattr(runner, "template_material", lambda records: ["changed"])
     with pytest.raises(ValueError, match="new run-id"):
         run("--resume")
     assert not calls
@@ -232,3 +237,160 @@ def test_baseline_records_have_explicit_branch_and_no_prompt_labels(baseline):
     for name in ("manifest.json", "prompts/records.json", *RESULT_FILE_NAMES):
         assert "prompt_version" not in (root / name).read_text(encoding="utf-8")
     assert not (root / "results.jsonl").exists()
+
+
+@pytest.mark.parametrize("damage", ["missing", "branch", "run_id", "prompt_sha256", "spans", "parsed", "manifest", "prompt_version"])
+def test_foreign_attempts_refused_before_repair(baseline, damage):
+    _, root, run, calls = baseline
+    run()
+    log = root / "attempts.jsonl"
+    rows = read_jsonl(log)
+    if damage == "manifest":
+        path = root / "manifest.json"
+        io_utils.atomic_write_json(path, {**load_json(path), "prompt_version": "obsolete"})
+    elif damage == "missing":
+        for key in ("branch", "run_id", "prompt_sha256"):
+            rows[0].pop(key, None)
+    elif damage == "parsed":
+        rows[0]["parsed"]["stage3"]["spans"][0]["start"] = 100
+    elif damage == "spans":
+        rows[0]["prediction"]["spans"][0]["end"] = 200
+    else:
+        rows[0][damage] = "other"
+    io_utils.atomic_write_jsonl(log, rows)
+    with log.open("ab") as file:
+        file.write(b'{"idx":')
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError):
+        run("--resume")
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert len(calls) == 12
+
+
+def test_dynamic_layout_uses_only_actual_examples(baseline, monkeypatch):
+    from helpfulness_inference import core
+    module, root, run, calls = baseline
+    run(fail=(1, 3))
+    if module is trf:
+        from trf_inference import core as trf_core
+        render_trf = trf_core.build_prompts
+        monkeypatch.setattr(trf_core, "build_prompts",
+                            lambda q, e: {**render_trf(q, e), "stage3": "changed"})
+        with pytest.raises(ValueError, match="new run-id"):
+            run("--resume")
+        assert len(calls) == 12
+        return
+    render = core.build_stage3_prompt
+    def changed(q, e, stage2=None):
+        text = render(q, e, stage2)
+        if stage2 and len(e["demonstrations"]) > 1:
+            return text + " additional dynamic guidance"
+        return text
+    monkeypatch.setattr(core, "build_stage3_prompt", changed)
+    with pytest.raises(ValueError, match="new run-id"):
+        run("--resume")
+    assert len(calls) == 12
+    monkeypatch.setattr(core, "build_stage3_prompt",
+                        lambda q, e, stage2=None: render(q, e, stage2) if e["demonstrations"] else "unused")
+    assert run("--resume")["statuses"] == {"complete": 4}
+
+
+def test_rejects_retired_metadata_inside_settings(baseline):
+    _, root, run, calls = baseline
+    run()
+    path = root / "manifest.json"
+    manifest = load_json(path)
+    manifest["compatibility"]["prompt_version"] = "retired"
+    io_utils.atomic_write_json(path, manifest)
+    with pytest.raises(ValueError, match="Incompatible"):
+        run("--resume")
+    assert load_json(path) == manifest and len(calls) == 12
+
+
+@pytest.mark.parametrize("baseline", [helpfulness], indirect=True)
+@pytest.mark.parametrize("damage", ["missing", "ratings", "failed_call"])
+def test_actual_dynamic_stage_must_match_ratings(baseline, damage):
+    _, root, run, calls = baseline
+    run(fail=(1, 3) if damage == "failed_call" else None)
+    log = root / "attempts.jsonl"
+    rows = read_jsonl(log)
+    if damage == "ratings":
+        rows[0]["responses"]["stage2"]["content"] = '{"helpfulness":[]}'
+    else:
+        rows[0]["stage3_prompt"] = None
+    # Keep the envelope valid so this exercises reconstruction of the dynamic prompt.
+    rows[0].pop("checkpoint_sha256")
+    rows[0] = bind_checkpoint(rows[0], load_json(root / "manifest.json")["config_sha256"])
+    io_utils.atomic_write_jsonl(log, rows)
+    with pytest.raises(ValueError, match="Invalid attempt"):
+        run("--resume")
+    assert len(calls) == 12
+    assert rows == read_jsonl(log)
+
+
+@pytest.mark.parametrize("name", ["predictions.jsonl", "statuses.jsonl", "process.jsonl"])
+def test_published_results_verified_and_repairable_without_calls(baseline, name):
+    from common.run_contract import published_result
+    _, root, run, calls = baseline
+    run()
+    path = root / name
+    original = path.read_bytes()
+    rows = read_jsonl(path)
+    header = load_json(root / "manifest.json")
+    assert list(published_result(root, header, name).values()) == rows
+    if name == "predictions.jsonl":
+        rows[0]["prediction"] = {"has_skill": False, "spans": []}
+    elif name == "statuses.jsonl":
+        rows[0]["status"] = "pending"
+    else:
+        rows[0]["responses"]["stage1"]["content"] += " changed"
+    io_utils.atomic_write_jsonl(path, rows)
+    with pytest.raises(ValueError, match="Published result"):
+        published_result(root, header, name)
+    calls.clear()
+    run("--resume")
+    assert not calls and path.read_bytes() == original
+    assert published_result(root, load_json(root / "manifest.json"), name)
+
+
+def test_same_run_and_prompts_cannot_import_other_model_attempts(baseline, tmp_path, monkeypatch):
+    runner, root, run, calls = baseline
+    run("--model", "A")
+    with monkeypatch.context() as patch:
+        _, other, foreign_run, _ = make_baseline(runner, tmp_path / "second", patch)
+        foreign_run("--model", "B")
+        assert load_json(root / "prompts/records.json") == load_json(other / "prompts/records.json")
+        (root / "attempts.jsonl").write_bytes((other / "attempts.jsonl").read_bytes())
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="Invalid attempt"):
+        run("--model", "A", "--resume")
+    assert len(calls) == 12
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_first_response_is_bound_even_when_final_spans_match(baseline):
+    _, root, run, calls = baseline
+    run()
+    path = root / "attempts.jsonl"
+    rows = read_jsonl(path)
+    rows[0]["responses"]["stage1"]["content"] = '{"has_skill":false,"skills":[]}'
+    io_utils.atomic_write_jsonl(path, rows)
+    with pytest.raises(ValueError, match="Invalid attempt"):
+        run("--resume")
+    assert len(calls) == 12
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_lost_permanent_attempts_block_tail_repair_and_requests(baseline, missing):
+    _, root, run, calls = baseline
+    run()
+    path = root / "attempts.jsonl"
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(path.read_bytes().splitlines(keepends=True)[0] + b'{"idx":')
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="checkpoint progress"):
+        run("--resume")
+    assert len(calls) == 12
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}

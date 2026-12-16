@@ -1,6 +1,8 @@
 """Project per-attempt token counts from committed interaction rounds."""
 
-from common.reflection_render import USAGE_FIELDS, empty_usage
+from common.io_utils import require
+from common.reflection_render import accumulate_usage, empty_usage_summary, valid_usage_counts
+from common.skill_spans import canonical_prediction
 from bidirectional_interaction.prompts import BRANCHES
 
 
@@ -11,37 +13,38 @@ def usage_rows(states, *, restoring=False):
         for r, step in enumerate(state.rounds, 1):
             for branch in BRANCHES:
                 try:
+                    # Check earlier predictions during the one recovery scan used for totals.
+                    if restoring and r < len(state.rounds):
+                        slot = step[branch]
+                        require(slot["status"] == "complete" and canonical_prediction(
+                            state.record["sentence"], slot["prediction"]) == slot["prediction"],
+                            f"Invalid prediction idx={idx} round={r} {branch}")
                     attempts = step[branch]["usage_attempts"]
                     if restoring and not isinstance(attempts, list):
                         raise TypeError("Expected a list of usage attempts")
                     for number, item in enumerate(attempts, 1):
+                        if restoring:
+                            require(valid_usage_counts(item["usage"]),
+                                    f"Invalid usage idx={idx} round={r} {branch}")
                         yield {"idx": idx, "round": r, "branch": branch, "attempt": number,
                                "status": item["status"], "usage": item["usage"]}
                 except (KeyError, TypeError) as error:
                     raise ValueError(f"Cannot read usage idx={idx} round={r} {branch}") from error
 
 
-def _counts():
-    return {"calls": 0, **empty_usage(), "uncached_tokens": 0, "cache_hit_rate": None}
-
-
 def add_usage(summary, number, branch, usage):
     """Update just the three counters affected by one committed attempt."""
     rounds, key = summary["by_round"], str(number)
     if key not in rounds:
-        rounds[key] = {name: _counts() for name in BRANCHES}
+        rounds[key] = {name: empty_usage_summary() for name in BRANCHES}
     for bucket in (summary["overall"], summary["by_branch"][branch], rounds[key][branch]):
-        bucket["calls"] += 1
-        for field in USAGE_FIELDS:
-            bucket[field] += usage[field]
-        prompt, cached = bucket["prompt_tokens"], bucket["cached_tokens"]
-        bucket["uncached_tokens"] = prompt - cached
-        bucket["cache_hit_rate"] = cached / prompt if prompt else None
+        accumulate_usage(bucket, usage)
 
 
 def usage_summary(rows=()):
     """Start empty, or recover once from the checkpoint instead of a possibly stale manifest."""
-    summary = {"overall": _counts(), "by_branch": {b: _counts() for b in BRANCHES}, "by_round": {}}
+    summary = {"overall": empty_usage_summary(), "by_round": {},
+               "by_branch": {b: empty_usage_summary() for b in BRANCHES}}
     for row in rows:
         try:
             add_usage(summary, row["round"], row["branch"], row["usage"])

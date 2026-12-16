@@ -16,14 +16,16 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.records import frozen_records, load_latest_query_records, prepare_republication  # noqa: E402
 from self_annotator.config import ANNOTATION_SCHEMA, load_annotation_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
     atomic_write_jsonl,
-    read_jsonl,
+    sha256_file,
     resolve_project_path,
     utc_now,
 )
+
 OPEN_TAG = "<skill>"
 CLOSE_TAG = "</skill>"
 JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
@@ -68,11 +70,6 @@ def _balanced_json_objects(text: str) -> list[str]:
                 objects.append(text[start : index + 1])
                 start = None
     return objects
-
-
-def parse_json_response(content: str) -> tuple[dict[str, Any], str]:
-    value, status, _ = parse_json_response_detailed(content)
-    return value, status
 
 
 def parse_json_response_detailed(
@@ -255,16 +252,6 @@ def inline_annotation_text(value: dict[str, Any]) -> str:
     return annotated_sentence
 
 
-def validate_inline_annotation(
-    value: dict[str, Any], sentence: str
-) -> dict[str, Any]:
-    _, spans = extract_inline_spans(inline_annotation_text(value), sentence)
-    return {
-        "has_skill": 1 if spans else 0,
-        "spans": spans,
-    }
-
-
 def parse_response_content_detailed(content: Any, sentence: str) -> dict[str, Any]:
     result: dict[str, Any] = {
         "annotation": None,
@@ -279,19 +266,7 @@ def parse_response_content_detailed(content: Any, sentence: str) -> dict[str, An
         return result
     try:
         value, json_status, json_recovery = parse_json_response_detailed(content)
-        if set(value) != {"annotated_sentence"}:
-            missing = {"annotated_sentence"} - set(value)
-            unexpected = set(value) - {"annotated_sentence"}
-            details: list[str] = []
-            if missing:
-                details.append(f"missing fields: {sorted(missing)}")
-            if unexpected:
-                details.append(f"unexpected fields: {sorted(unexpected)}")
-            raise ValueError("Inline annotation has " + "; ".join(details))
-        annotated_sentence = value["annotated_sentence"]
-        if not isinstance(annotated_sentence, str):
-            raise TypeError("annotated_sentence must be a string")
-
+        annotated_sentence = inline_annotation_text(value)
         methods = [json_recovery] if json_recovery else []
         try:
             _, spans = extract_inline_spans(annotated_sentence, sentence)
@@ -321,22 +296,6 @@ def parse_response_content_detailed(content: Any, sentence: str) -> dict[str, An
     except (TypeError, ValueError) as error:
         result["parse_error"] = str(error)
     return result
-
-
-def parse_response_content(
-    content: Any, sentence: str
-) -> tuple[dict[str, Any] | None, str, str | None]:
-    result = parse_response_content_detailed(content, sentence)
-    return result["annotation"], result["parse_status"], result["parse_error"]
-
-
-def latest_raw_records(path: Path) -> list[dict[str, Any]]:
-    latest: dict[int, dict[str, Any]] = {}
-    for record in read_jsonl(path):
-        idx = record.get("idx")
-        if isinstance(idx, int) and not isinstance(idx, bool):
-            latest[idx] = record
-    return [latest[idx] for idx in sorted(latest)]
 
 
 def parse_raw_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -450,7 +409,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
-    config, paths, _ = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
+    config, paths, manifest = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
     input_path = (
         resolve_project_path(PROJECT_ROOT, args.input)
         if args.input is not None
@@ -461,11 +420,25 @@ def main() -> None:
         if args.output is not None
         else paths.parsed / "samples.jsonl"
     )
-    parsed_records = parse_raw_records(latest_raw_records(input_path))
+    raw = paths.raw / "responses.jsonl"
+    if not input_path.is_file() or (input_path.resolve() != raw.resolve()
+                                    and sha256_file(input_path) != sha256_file(raw)):
+        raise ValueError("Input must match this run's raw answers")
+    latest = load_latest_query_records(raw, manifest, frozen_records(paths.root, manifest))
+    if (manifest["status"] in ("completed", "completed_with_errors")
+            and len(latest) != manifest["compatibility"]["selected_count"]):
+        raise ValueError("Missing raw answers for a completed run")
+    parsed_records = parse_raw_records([latest[idx] for idx in sorted(latest)])
+    canonical = output_path.resolve() == (paths.parsed / "samples.jsonl").resolve()
+    if canonical:
+        hashes = prepare_republication(paths, manifest, parsed_sha256=parsed_records)
     atomic_write_jsonl(output_path, parsed_records)
     summary = build_parse_summary(parsed_records)
     summary["annotation_schema"] = config["annotation_schema"]
     atomic_write_json(output_path.parent / "summary.json", summary)
+    if canonical:
+        manifest.update(hashes)
+        atomic_write_json(paths.manifest, manifest)
     print(f"parsed {len(parsed_records)} inline samples -> {output_path}")
 
 

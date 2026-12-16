@@ -10,8 +10,7 @@ if str(PROJECT_ROOT / "code") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
 from helpfulness_interaction import sampling_runner  # noqa: E402
-from common.io_utils import load_json, validate_run_id  # noqa: E402
-from trf_interaction.sources import require  # noqa: E402
+from common.io_utils import load_json, require, validate_run_id  # noqa: E402
 
 
 def mode_option_error(args, variant):
@@ -102,7 +101,7 @@ def main(argv=None, *, preview=False):
         progress = None if args.no_progress else lambda message: print(message, file=sys.stderr)
         result = run(args, progress=progress, preview=preview)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return int(result.get("has_errors", False))
+        return int(not preview and result["has_errors"])
     except Exception as error:
         print(f"Helpfulness interaction failed: {error}", file=sys.stderr)
         return 1

@@ -1,32 +1,36 @@
 """Continue saved Helpfulness conversations with complete three-stage reflection rounds."""
 
-from copy import deepcopy
 from pathlib import Path
 
-from common.run_contract import RUN_SCHEMA, check_snapshot, check_template, prompt_hashes, read_baseline, require_run
-from common.io_utils import atomic_write_json, load_json, resolve_project_path
-from common.qwen_runtime import apply_resolved_provider, require_credentials, require_resume_provider
+from common.skill_spans import PARSER_VERSION
+from common.run_contract import (
+    RUN_SCHEMA, STAGES, check_published_prompt, check_snapshot, check_template, checkpoint_identity,
+    prompt_hashes, published_result, read_baseline, require_run,
+)
+from common.io_utils import atomic_write_json, load_json, require, required_jsonl, resolve_project_path
+from common.qwen_runtime import (
+    apply_resolved_provider, check_resume_request, inherited_request, require_credentials, require_resume_provider, validate_settings,
+)
 from common.reflection_checkpoints import publish_groups
 from common.reflection_executor import execute_reflections
 from helpfulness_interaction.reflection import (
-    GROUP, STAGES, template_material, ReflectionState, freeze_prompts,
+    GROUP, template_material, ReflectionState, freeze_prompts,
     load_states, run_reflection_step,
 )
 from common.reflection_render import empty_usage
 from common.reflection_state import validate_reflection_metadata
-from trf_interaction.sources import require, required_jsonl, validate_generation
 
 
-def source_records(source, limit, rounds):
-    predictions = required_jsonl(source, "predictions.jsonl")
-    statuses = required_jsonl(source, "statuses.jsonl")
+def source_records(source, limit, rounds, manifest):
+    predictions = published_result(source, manifest, "predictions.jsonl")
+    statuses = published_result(source, manifest, "statuses.jsonl")
     selected = sorted(predictions)[:limit]
     require(bool(selected), "Empty Helpfulness source")
     require(all(idx in statuses for idx in selected), "Missing Helpfulness source statuses")
     needs_history = rounds > 0 and any(statuses[idx]["status"] == "complete" for idx in selected)
     # Zero rounds and skipped queries need no saved conversations or examples.
     prompts = required_jsonl(source, "prompts.jsonl") if needs_history else {}
-    process = required_jsonl(source, "process.jsonl") if needs_history else {}
+    process = published_result(source, manifest, "process.jsonl") if needs_history else {}
     records = []
     for idx in selected:
         query = predictions[idx]
@@ -36,6 +40,7 @@ def source_records(source, limit, rounds):
         history, examples = [], []
         if eligible and rounds:
             require(idx in prompts and idx in process, f"Missing original conversation idx={idx}")
+            check_published_prompt(manifest, idx, prompts[idx]["prompts"])
             for stage in STAGES:
                 user = prompts[idx]["prompts"][stage]
                 answer = process[idx]["responses"][stage]["content"]
@@ -66,15 +71,10 @@ def prepare(args, project_root, preview, saved_manifest=None):
         require(manifest["run_id"] == args.run_id, "Run ID differs")
         validate_reflection_metadata(manifest)
         settings = manifest["settings"]
+        validate_settings(settings)
         require(settings["variant"] == "self_reflection" and settings["scope"] == "all",
                 "Invalid Helpfulness reflection settings")
-        for key in ("scope", "limit", "reflection_rounds"):
-            require(getattr(args, key) is None or getattr(args, key) == settings[key],
-                    f"Resume {key} conflicts")
-        for key, saved in (("model", settings["model"]["name"]),
-                           ("max_tokens", settings["generation"]["max_tokens"])):
-            require(getattr(args, key) is None or getattr(args, key) == saved,
-                    f"Resume {key} conflicts")
+        check_resume_request(args, settings, "scope", "reflection_rounds")
         require(args.helpfulness_run is None or str(resolve_project_path(
             project_root, args.helpfulness_run
         ).resolve()) == manifest["sources"]["helpfulness"]["path"], "Resume source path conflicts")
@@ -95,30 +95,26 @@ def prepare(args, project_root, preview, saved_manifest=None):
     source = resolve_project_path(project_root, args.helpfulness_run).resolve()
     source_manifest = read_baseline(source, "helpfulness")
     inherited = source_manifest["compatibility"]
-    model, generation = deepcopy(inherited["model"]), deepcopy(inherited["generation"])
-    if args.model is not None:
-        model["name"] = args.model
-    if args.max_tokens is not None:
-        generation["max_tokens"] = args.max_tokens
-    validate_generation(model, generation)
+    model, generation = inherited_request(inherited, args)
+    validate_settings({"model": model, "generation": generation})
     rounds = 1 if args.reflection_rounds is None else args.reflection_rounds
     require(type(rounds) is int and rounds >= 0, "--reflection-rounds must be nonnegative")
-    records = source_records(source, args.limit, rounds)
+    records = source_records(source, args.limit, rounds, source_manifest)
     settings = {"variant": "self_reflection", "scope": "all", "limit": args.limit,
                 "reflection_rounds": rounds, "model": model, "generation": generation}
     manifest = {
         "branch": "helpfulness", "mode": "self_reflection", "run_id": args.run_id,
-        "schema_version": RUN_SCHEMA, **prompt_hashes(template_material(records, rounds), records),
+        "schema_version": RUN_SCHEMA, "parser_version": PARSER_VERSION, **prompt_hashes(template_material(records, rounds), records),
         "settings": settings, "sources": {"helpfulness": {"path": str(source)}},
         "status": "preview" if preview else "prepared",
         "usage_all_attempts": empty_usage(), "usage_requests": [],
     }
     states = {r["idx"]: ReflectionState(r, rounds) for r in records}
     apply_resolved_provider(manifest, model, source_manifest)
+    manifest["config_sha256"] = checkpoint_identity(manifest)
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", {"records": records})
-    publish_groups(root, {GROUP: states})
-    atomic_write_json(root / "manifest.json", manifest)
+    publish_groups(root, {GROUP: states}, manifest)
     return root, manifest, states
 
 

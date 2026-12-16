@@ -7,6 +7,8 @@ from threading import Barrier, Event, Lock, get_ident
 
 import pytest
 
+from tests.run_fixtures import comparable_bytes
+
 from tests.test_bidirectional_interaction import (
     ANSWERS, BRANCHES, args, change_rows, make_sources, root_of, runner, setup,
 )
@@ -141,7 +143,7 @@ def test_shared_limit_and_independent_rounds_match_serial(setup, monkeypatch):
     assert load_json(baseline / "manifest.json")["usage_summary"] == manifest["usage_summary"]
     for name in ("checkpoints.jsonl", "statuses.jsonl", "rounds.jsonl", "usage.jsonl",
                  "trf/predictions.jsonl", "helpfulness/predictions.jsonl"):
-        assert (root / name).read_bytes() == (baseline / name).read_bytes()
+        assert comparable_bytes(root / name) == comparable_bytes(baseline / name)
     monkeypatch.setattr(runner, "require_credentials", lambda *_: pytest.fail("unexpected credentials"))
     runner.run(args(None, "--resume", "--workers", "4"))
     assert load_json(root / "manifest.json")["performance"] == stats
@@ -183,7 +185,7 @@ def test_failures_let_peer_finish_and_only_missing_branches_resume(setup, before
     stats = manifest.pop("performance")
     assert (stats["failed_requests"], stats["failed_tasks"], stats["retry_count"]) == (3, 2, 7)
     assert manifest["usage_summary"]["overall"]["calls"] == 10
-    # Simulate an older v2 run with no performance block.
+    # Simulate a run interrupted before performance statistics were written.
     atomic_write_json(root / "manifest.json", manifest)
 
     def retry(key, messages):

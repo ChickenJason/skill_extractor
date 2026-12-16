@@ -16,8 +16,9 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.config import load_config
 from common.io_utils import MissingEnvironmentVariable, sha256_file  # noqa: E402
-from common.qwen_client import QwenClient, QwenSettings  # noqa: E402
+from common.qwen_client import QwenClient, QwenRequestError, QwenSettings  # noqa: E402
 
 
 ASK_PATH = PROJECT_ROOT / "code" / "self_annotator" / "ask_qwen.py"
@@ -199,18 +200,15 @@ class QwenTests(unittest.TestCase):
             "idx": idx, "sentence": "No explicit skill.",
             "prompt": "Return the annotation as JSON.",
         } for idx in (1, 2, 3)]
-        config = json.loads(
-            (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(encoding="utf-8")
-        )
+        config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
         config["provider"]["name"] = "openai"
         config["model"]["name"] = "gpt-6-luna"
         completed = ASK.generate_responses_per_query_multiquery(
             fake_client(FakeSDK()), queries[1], config["generation"],
         )
         completed["model"] = "gpt-6-luna"
-        history = "".join(json.dumps(record) + "\n" for record in (
-            {"idx": 1, "status": "failed", "samples": []}, completed,
-        ))
+        completed["run_id"] = "sdk-test"
+        history = json.dumps(completed) + "\n"
         with tempfile.TemporaryDirectory() as directory, patch.dict(
             os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True,
         ):
@@ -218,19 +216,24 @@ class QwenTests(unittest.TestCase):
             config_path.write_text(json.dumps(config), encoding="utf-8")
             response_path = Path(directory) / "responses.jsonl"
             response_path.write_text(history, encoding="utf-8")
-            loaded = ASK.load_runtime_config(config_path)
+            loaded = ASK.RuntimeConfig(load_config(config_path))
             with OpenAI(
                 api_key="test-key", base_url="https://example.invalid/v1", max_retries=0,
                 http_client=httpx.Client(transport=httpx.MockTransport(respond)),
             ) as sdk:
-                summary = ASK.generate_responses_batch(
-                    ASK.build_client(loaded, client=sdk), queries, loaded["generation"],
-                    response_path, resume=True, fail_fast=True,
-                )
+                previous = {"run_id": "sdk-test", "compatibility": {
+                    "selected_count": 3, "model": loaded["model"],
+                }}
+                latest = ASK.load_latest_query_records(response_path, previous, queries)
+                client = ASK.build_client(loaded, client=sdk)
+                ASK._sample_pending(lambda: client, ASK._pending_queries(queries, latest),
+                                    loaded["generation"], response_path, latest, True,
+                                    ASK.Performance(1), previous["run_id"])
+                summary = ASK.summarize_responses(latest, len(queries))
             self.assertEqual(summary["statuses"], {"complete": 3})
             self.assertEqual(summary["total_calls"], 15)
             self.assertTrue(response_path.read_text(encoding="utf-8").startswith(history))
-            latest = ASK.load_latest_query_records(response_path)
+            latest = ASK.load_latest_query_records(response_path, previous, queries)
             self.assertEqual(latest[2], completed)
             self.assertTrue(all(s["content"] for r in latest.values() for s in r["samples"]))
         self.assertEqual(len(requests), 10)
@@ -261,25 +264,17 @@ class QwenTests(unittest.TestCase):
     def test_missing_credentials_fail_before_any_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            config = json.loads(
-                (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(
-                    encoding="utf-8"
-                )
-            )
+            config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             path.write_text(json.dumps(config), encoding="utf-8")
             with patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(MissingEnvironmentVariable):
-                    ASK.load_runtime_config(path)
+                    ASK.RuntimeConfig(load_config(path)).credentials
 
     def test_manifest_compatibility_contains_schema_and_aggregation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             prompt_path = Path(directory) / "prompts.json"
             prompt_path.write_text("[]", encoding="utf-8")
-            config = json.loads(
-                (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(
-                    encoding="utf-8"
-                )
-            )
+            config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             payload = ASK.compatibility_payload(
                 input_path=prompt_path, records=[], config=config, limit=None, template="<sentence_json>"
             )
@@ -307,11 +302,7 @@ class QwenTests(unittest.TestCase):
                 }
             ]
             prompts.write_text(json.dumps(prompt_records), encoding="utf-8")
-            config = json.loads(
-                (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(
-                    encoding="utf-8"
-                )
-            )
+            config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             ASK.validate_source_alignment(source, prompt_records, None)
             payload = ASK.compatibility_payload(
                 input_path=prompts,
@@ -331,9 +322,7 @@ class QwenTests(unittest.TestCase):
                 ASK.validate_source_alignment(source, prompt_records, None)
 
     def test_config_rejects_non_five_sampling_and_bad_anchor_contract(self) -> None:
-        config = json.loads(
-            (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(encoding="utf-8")
-        )
+        config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
         config["provider"]["api_key"] = "test"
         config["provider"]["base_url"] = "https://example.invalid"
         ASK.validate_config(config)
@@ -356,19 +345,15 @@ class QwenTests(unittest.TestCase):
     def test_runtime_config_and_client_follow_resolved_provider(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            config = json.loads(
-                (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(
-                    encoding="utf-8"
-                )
-            )
+            config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             config["provider"]["name"] = "chatgpt"
             path.write_text(json.dumps(config), encoding="utf-8")
             with patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(MissingEnvironmentVariable) as ctx:
-                    ASK.load_runtime_config(path)
+                    ASK.RuntimeConfig(load_config(path)).credentials
                 self.assertIn("OPENAI_API_KEY", str(ctx.exception))
             with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}, clear=True):
-                loaded = ASK.load_runtime_config(path)
+                loaded = ASK.RuntimeConfig(load_config(path))
                 client = ASK.build_client(loaded, client=FakeSDK())
             self.assertEqual(loaded["provider"]["api_key"], "sk-test")
             self.assertEqual(loaded["provider"]["base_url"], "https://api.openai.com/v1")
@@ -377,38 +362,34 @@ class QwenTests(unittest.TestCase):
 
     def test_self_annotator_manifest_records_resolved_provider(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            config = json.loads(
-                (PROJECT_ROOT / "config" / "self_annotator_qwen.json").read_text(
-                    encoding="utf-8"
-                )
-            )
+            config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             config["provider"]["name"] = "openai"
             config["output"]["runs_root"] = str(Path(directory) / "runs")
             paths = ASK.build_run_paths(config, "annotator-test")
             compatibility = {"model": {"name": config["model"]["name"]},
                              "template_sha256": "a" * 64, "prompt_input_sha256": "b" * 64}
-            manifest = ASK.create_or_validate_manifest(
-                paths,
-                run_id="annotator-test",
-                compatibility=compatibility,
-                config=config,
-                base_url="https://api.openai.com/v1",
-                resume=False,
-            )
+            manifest = ASK.create_manifest(paths, compatibility=compatibility, config=config,
+                                           base_url="https://api.openai.com/v1")
             self.assertEqual(manifest["provider"]["name"], "openai")
             self.assertEqual(manifest["provider"]["resolved"], "openai")
             self.assertNotIn("provider", manifest["compatibility"])
             config["provider"]["name"] = "aliyun-model-studio"
             with self.assertRaisesRegex(ValueError, "Cannot resume with chat provider"):
-                ASK.create_or_validate_manifest(
-                    paths,
-                    run_id="annotator-test",
-                    compatibility=compatibility,
-                    config=config,
-                    base_url="https://dashscope.example/v1",
-                    resume=True,
-                )
+                ASK.load_resume_manifest(paths, compatibility, config)
 
+
+    def test_invalid_token_counts_are_request_errors(self):
+        fake = FakeSDK()
+        fake.completions.create = lambda **kw: {
+            "choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": "1"}}
+        result = fake_client(fake).chat([{"role": "user", "content": "test"}], temperature=0, max_tokens=16)
+        self.assertEqual(result["usage"]["total_tokens"], 1)
+        for count in (-1, True, 0.5, "invalid"):
+            fake = FakeSDK()
+            fake.completions.create = lambda **kw: {
+                "choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": count}}
+            with self.assertRaisesRegex(QwenRequestError, "token usage"):
+                fake_client(fake).chat([{"role": "user", "content": "test"}], temperature=0, max_tokens=16)
 
     def test_chat_records_cached_tokens_from_usage(self) -> None:
         messages = [{"role": "user", "content": "Return a JSON object."}]

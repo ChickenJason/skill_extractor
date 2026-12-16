@@ -5,6 +5,7 @@ from typing import Any
 
 from common.io_utils import build_self_annotation_run_paths, load_json, resolve_project_path
 from common.run_contract import require_run
+from common.qwen_runtime import resolve_provider
 
 ANNOTATION_SCHEMA = "skill-inline-span-v1"
 CONSENSUS_SCHEMA = "span-xmlc-majority-anchor-overlap-v2"
@@ -35,17 +36,28 @@ def validate_structure(config: dict[str, Any]) -> None:
         raise ValueError("Invalid consensus schema")
 
 
-def load_inference_config(path: Path):
-    """Baselines may use model settings alone or a current annotation config."""
+def load_config(path: Path, *, inference=False) -> dict[str, Any]:
+    """Expand one sibling defaults file. The effective settings define the run."""
     config = load_json(path)
-    if not isinstance(config, dict) or config.keys() != MODEL_FIELDS:
+    if not isinstance(config, dict):
+        raise TypeError("Expected a configuration object")
+    if "defaults" in config:
+        defaults = load_json(path.with_name(config.pop("defaults")))
+        if not isinstance(defaults, dict):
+            raise TypeError("Expected a defaults object")
+        for key, value in config.items():
+            if isinstance(value, dict) and isinstance(defaults.get(key), dict):
+                value = {**defaults[key], **value}
+            defaults[key] = value
+        config = defaults
+    if not inference or config.keys() != MODEL_FIELDS:
         validate_structure(config)
+    resolve_provider(config)
     return config
 
 
 def load_annotation_run(project_root: Path, config_path: Path, run_id: str):
-    config = load_json(resolve_project_path(project_root, config_path))
-    validate_structure(config)
+    config = load_config(resolve_project_path(project_root, config_path))
     paths = build_self_annotation_run_paths(project_root, config["output"], run_id)
     manifest = require_run(load_json(paths.manifest), "self_annotation")
     if manifest.get("run_id") != run_id:

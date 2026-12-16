@@ -4,34 +4,7 @@ from copy import deepcopy
 import json
 
 BRANCHES = ("trf", "helpfulness")
-STAGES = ("stage1", "stage2", "stage3")
 BRANCH_NAMES = {"trf": "TRF", "helpfulness": "Helpfulness"}
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def canonical_prediction(sentence, prediction):
-    require(isinstance(prediction, dict) and type(prediction.get("has_skill")) is bool,
-            "Prediction must have boolean has_skill")
-    spans = prediction.get("spans")
-    require(isinstance(spans, list) and prediction["has_skill"] == bool(spans),
-            "Prediction has_skill/spans mismatch")
-    cleaned = []
-    for span in spans:
-        require(isinstance(span, dict), "Invalid span")
-        start, end = span.get("start"), span.get("end")
-        require(type(start) is int and type(end) is int and 0 <= start < end <= len(sentence),
-                "Invalid span offsets")
-        require(span.get("text") == sentence[start:end] and bool(span["text"].strip()),
-                "Span text differs from the original sentence")
-        cleaned.append({"start": start, "end": end, "text": span["text"]})
-    cleaned.sort(key=lambda s: (s["start"], s["end"]))
-    require(all(a["end"] <= b["start"] for a, b in zip(cleaned, cleaned[1:])),
-            "Overlapping spans")
-    return {"has_skill": bool(cleaned), "spans": cleaned}
 
 
 def prediction_payload(sentence, prediction):
@@ -109,8 +82,16 @@ def render_messages(prefix, workspace, task):
 
 
 def template_material(rounds):
-    """Cover both workspace layouts only when those rounds can run."""
-    answers = {b: f"<{b} prediction>" for b in BRANCHES}
-    return [render_messages([], build_workspace(branch, n, rounds, answers),
-                            build_task(branch, "<target>"))
-            for n in range(1, min(2, rounds) + 1) for branch in BRANCHES]
+    """Pass representative predictions through the live serializer for every round."""
+    sentence = "Use SQL"
+    source = {"trf": {"prediction": {"has_skill": True, "spans": [
+        {"text": "SQL", "start": 4, "end": 7}
+    ]}}, "helpfulness": {"prediction": {"has_skill": False, "spans": []}}}
+    material = []
+    for n in range(1, rounds + 1):
+        workspaces = build_workspaces(sentence, n, rounds, source)
+        for branch in BRANCHES:
+            prefix = [{"role": role, "content": f"<{branch} stage {i} {role}>"}
+                      for i in range(1, 4) for role in ("user", "assistant")]
+            material.append(render_messages(prefix, workspaces[branch], build_task(branch, sentence)))
+    return material

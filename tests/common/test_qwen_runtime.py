@@ -110,7 +110,9 @@ class QwenRuntimeTests(unittest.TestCase):
             resolve_provider({"provider": "qwen"}, {"provider": {"name": "openai"}}),
             "qwen",
         )
-        self.assertEqual(resolve_provider({"provider": {"name": "test"}}), "qwen")
+        self.assertEqual(resolve_provider({}), "qwen")
+        with self.assertRaisesRegex(ValueError, "Unknown provider"):
+            resolve_provider({"provider": {"name": "openaii"}})
         self.assertEqual(resolve_provider({"provider": {"name": "openai"}}), "openai")
         self.assertEqual(
             resolve_provider({"provider": {"name": "test", "resolved": "openai"}}),

@@ -9,12 +9,16 @@ import subprocess
 
 import pytest
 
+from tests.run_fixtures import publish_results
+from common.reflection_state import STAGES
+
 from tests.test_helpfulness_sampling import (
     setup as sampling_setup, save_source, change_json, POSITIVE, EMPTY, PROJECT_ROOT,
 )
 from tests.test_trf_interaction import (
     rendered_reflection_stage, workspace_stage3_reply, remember_workspace_stage3, track_reflection_calls,
 )
+from common.run_contract import published_prompt_hashes
 from common import checkpoint_log
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from helpfulness_inference.core import build_stage3_prompt
@@ -34,13 +38,15 @@ def add_conversations(source):
         prompts.append({"idx": record["idx"], "prompts": actual})
         processes.append({
             "idx": record["idx"], "retrieval": deepcopy(record["retrieval"]),
-            "responses": {stage: {"content": content} for stage, content in zip(reflection.STAGES, [
+            "responses": {stage: {"content": content} for stage, content in zip(STAGES, [
                 "Baseline preliminary assessment.", json.dumps(ratings),
                 '{"annotated_sentence":"Use <skill>SQL</skill> ."}',
             ])},
         })
     atomic_write_jsonl(source / "prompts.jsonl", prompts)
+    change_json(source / "manifest.json", lambda m: m.update(published_prompt_hashes=published_prompt_hashes(prompts)))
     atomic_write_jsonl(source / "process.jsonl", processes)
+    publish_results(source)
 
 
 @pytest.fixture
@@ -114,7 +120,7 @@ def test_full_history_dynamic_scores_last_round_and_minimal_outputs(setup, monke
         assert frozen["reflection_prefix"].startswith("Self-reflection. Update your judgments")
         assert "Target sentence:" in frozen["reflection_prefix"]
     checkpoint = read_jsonl(output / "checkpoints.jsonl")[0]
-    assert set(checkpoint) == {"idx", "responses", "stage3_prompts", "status", "error", "prediction"}
+    assert set(checkpoint) == {"idx", "responses", "stage3_prompts", "status", "error", "prediction", "checkpoint_sha256"}
     assert len(checkpoint["responses"]) == 3 * rounds
     assert len(checkpoint["stage3_prompts"]) == rounds
     assert checkpoint["prediction"] == (EMPTY if rounds == 1 else POSITIVE)
@@ -359,6 +365,7 @@ def test_incomplete_sources_are_skipped_without_loading_their_conversations(setu
             (source / name).unlink()
         else:
             atomic_write_jsonl(source / name, [r for r in read_jsonl(source / name) if r["idx"] not in invalid])
+    publish_results(source)
     if all_invalid:
         monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Nothing to reflect"))
     result = runner.run(args(source, "--limit", "2"), client_factory=lambda **_: ReflectionClient())
@@ -380,6 +387,7 @@ def test_source_metadata_and_pseudo_spans_are_not_reaudited(setup):
                 span.pop("start")
                 span["end"] = -1
     atomic_write_jsonl(source / "process.jsonl", rows)
+    publish_results(source)
     result = runner.run(args(source), client_factory=lambda **_: ReflectionClient())
     assert not result["has_errors"]
 
@@ -532,3 +540,35 @@ def test_powershell_forwards_reflection_zero_and_resume(setup, tmp_path):
         else:
             assert parsed.variant == "self_reflection" and parsed.reflection_rounds == 0
             assert parsed.workers == 4
+
+
+def test_changed_published_prompt_refused_before_preview(setup):
+    project, source = setup
+    path = source / "prompts.jsonl"
+    rows = read_jsonl(path)
+    next(r for r in rows if r["idx"] == 1)["prompts"]["stage3"] += "modified"
+    atomic_write_jsonl(path, rows)
+    with pytest.raises(ValueError, match="Published prompts changed"):
+        runner.run(args(source), preview=True)
+    assert not (project / "output/helpfulness_interaction/.previews/reflection").exists()
+
+
+def test_reflection_workspace_rejects_extra_stage3_fields():
+    from common.reflection_state import _stage3_payload
+    valid = {"annotated_sentence": "Use <skill>SQL</skill> ."}
+    assert _stage3_payload(json.dumps(valid)) == valid
+    assert _stage3_payload(json.dumps({**valid, "has_skill": True})) is None
+
+
+def test_changed_rating_key_order_blocks_pending_reflection(setup, monkeypatch):
+    from common import reflection_state
+    _, source = setup
+    api = ReflectionClient({3: RuntimeError("retry")})
+    result = runner.run(args(source), client_factory=lambda **_: api)
+    root = Path(result["run_root"])
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    monkeypatch.setattr(reflection_state, "workspace_line",
+                        lambda stage, payload: f"{stage}: {json.dumps(payload, ensure_ascii=False)}")
+    with pytest.raises(ValueError, match="new run-id"):
+        runner.run(resume_args(), client_factory=lambda **_: pytest.fail("unexpected call"))
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}

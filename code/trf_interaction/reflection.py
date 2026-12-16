@@ -2,24 +2,10 @@
 
 import json
 
-from common.run_contract import require_run
-from common.io_utils import read_jsonl
-from common.reflection_checkpoints import publish_groups, replay_stages
-from common.reflection_state import ThreeStageReflection, reflection_material, validate_reflection_metadata
+from common.reflection_checkpoints import load_groups
+from common.reflection_state import ThreeStageReflection, reflection_material
 from trf_interaction.AskQwen_interaction import run_reflection_step as request_step
 from trf_interaction.core import build_reflection_prefix, build_reflection_prompts, schedule
-from trf_interaction.sources import indexed, require
-
-CHECKPOINT_VERSION = 2
-
-
-def validate_reflection_manifest(manifest, *, mixed):
-    """Reject incompatible runs before reading their snapshots or projecting outputs."""
-    require_run(manifest, "trf_interaction" if mixed else "self_reflection", "trf")
-    version = manifest.get("reflection_checkpoint_version" if mixed else "reflection_version")
-    require(type(version) is int and version == CHECKPOINT_VERSION,
-            "Unsupported reflection checkpoint format. Use a new run-id.")
-    validate_reflection_metadata(manifest, mixed=mixed)
 
 
 def _stage2_payload(content):
@@ -48,7 +34,7 @@ def template_material(records, rounds):
         (build_reflection_prefix(record),
          [build_reflection_prompts(record, n) for n in range(1, rounds + 1)])
         for record in records if record.get("reflection_prompts")
-    ])
+    ], {"trfs": ['"SQL"\n<term>']})
 
 
 def run_reflection_step(client, prompt, generation, *, secrets=None):
@@ -74,28 +60,14 @@ class ReflectionState(ThreeStageReflection):
                          read_stage2=_stage2_payload)
 
 
-def load_states(root, records, group):
-    path = root / group / "checkpoints.jsonl"
-    require(path.is_file(), f"Missing reflection checkpoint: {group}")
-    saved = indexed(read_jsonl(path), "reflection checkpoints")
-    require(saved.keys() == indexed(records, "frozen reflection queries").keys() and bool(saved),
-            "Reflection checkpoint queries differ from frozen inputs")
-    return saved
-
-
-def prepare_group_states(root, records, groups, rounds, *, resume_manifest=None):
-    """Validate every resumed group and usage before rebuilding any files."""
+def prepare_group_states(root, records, groups, rounds, manifest, *, resume=False):
     if not groups:
         return {}
-    saved = {g: load_states(root, records, g) for g in groups} if resume_manifest is not None else {}
-    if saved:
-        replay_stages(root, resume_manifest, saved)
-    states = {
+    saved = load_groups(root, manifest, records, groups) if resume else {}
+    return {
         g: {r["idx"]: ReflectionState(r, g, rounds, saved[g][r["idx"]] if saved else None)
             for r in records} for g in groups
     }
-    publish_groups(root, states, resume_manifest, recovering=resume_manifest is not None)
-    return states
 
 
 def has_errors(states):

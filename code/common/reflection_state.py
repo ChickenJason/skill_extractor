@@ -2,43 +2,32 @@
 
 import json
 
-from common.qwen_runtime import resolve_provider
-from common.reflection_render import USAGE_FIELDS, render_reflection_messages
-
-STAGES = ("stage1", "stage2", "stage3")
-
-
-def _require(condition, message):
-    if not condition:
-        raise ValueError(message)
+from common.io_utils import require
+from common.skill_spans import canonical_prediction, parse_stage3_with_annotation
+from common.reflection_render import render_reflection_messages, valid_usage_counts
+from common.run_contract import STAGES
 
 
 def workspace_line(stage, payload):
     return f"{stage}: {json.dumps(payload, ensure_ascii=False, sort_keys=True)}"
 
 
-def reflection_material(tasks):
+def reflection_material(tasks, stage2):
     """Include the dynamic workspace and message roles when reflection is scheduled."""
     if not tasks:
         return []
-    workspace = "\n".join(workspace_line(stage, {"result": "<answer>"}) for stage in STAGES)
+    payloads = ({"has_skill": True, "skills": ["SQL"]}, stage2,
+                {"annotated_sentence": "Use <skill>SQL</skill>."})
+    workspace = "\n".join(workspace_line(stage, payload) for stage, payload in zip(STAGES, payloads))
     return [tasks, render_reflection_messages("<prefix>", workspace, "<task>")]
-
-
-def _valid_usage_counts(counts):
-    return (isinstance(counts, dict) and set(counts) == set(USAGE_FIELDS)
-            and all(type(n) is int and n >= 0 for n in counts.values()))
 
 
 def validate_reflection_metadata(manifest, *, mixed=False):
     """Check what the next write will use. Historical usage entries are append-only."""
-    provider = manifest.get("provider")
-    _require(isinstance(provider, dict) and provider.get("resolved") == resolve_provider(manifest),
-            "Missing or invalid resolved reflection provider")
     usage = manifest.get("reflection_usage") if mixed else manifest
-    _require(isinstance(usage, dict) and isinstance(usage.get("usage_requests"), list),
+    require(isinstance(usage, dict) and isinstance(usage.get("usage_requests"), list),
             "Missing reflection usage records")
-    _require(_valid_usage_counts(usage.get("usage_all_attempts")), "Invalid reflection usage totals")
+    require(valid_usage_counts(usage.get("usage_all_attempts")), "Invalid reflection usage totals")
 
 
 def _json_object(content):
@@ -63,10 +52,9 @@ def _stage1_payload(content):
 
 def _stage3_payload(content):
     value = _json_object(content)
-    sentence = value.get("annotated_sentence") if value else None
-    if not isinstance(sentence, str):
+    if not value or set(value) != {"annotated_sentence"} or not isinstance(value["annotated_sentence"], str):
         return None
-    return {"annotated_sentence": sentence}
+    return value
 
 
 class ThreeStageReflection:
@@ -79,21 +67,21 @@ class ThreeStageReflection:
         self.status = self.scheduled if self.scheduled != "pending" or rounds else "complete"
         self.error = None
         self.prediction = baseline if self.status != "pending" else None
-        _require(isinstance(record.get("reflection_prefix"), str)
+        require(isinstance(record.get("reflection_prefix"), str)
                 and isinstance(record.get("reflection_prompts"), list)
                 and isinstance(record.get(history_key), list), "Invalid reflection snapshot")
         self._prefix = record["reflection_prefix"]
         tasks = record["reflection_prompts"]
         if self.scheduled == "pending" and rounds:
             history = record[history_key]
-            _require(len(history) == 2 * len(STAGES) and all(
+            require(len(history) == 2 * len(STAGES) and all(
                 isinstance(msg, dict) and msg.get("role") == ("user", "assistant")[i % 2]
                 and isinstance(msg.get("content"), str) for i, msg in enumerate(history)
             ), "Invalid frozen reflection conversation")
-            _require(self._prefix.strip(), "Missing frozen reflection prefix")
-            _require(len(tasks) == rounds, "Missing frozen reflection prompts")
+            require(self._prefix.strip(), "Missing frozen reflection prefix")
+            require(len(tasks) == rounds, "Missing frozen reflection prompts")
             for row in tasks:
-                _require(isinstance(row, dict) and set(row) == set(STAGES)
+                require(isinstance(row, dict) and set(row) == set(STAGES)
                         and all(isinstance(text, str) and text.strip() for text in row.values()),
                         "Invalid frozen reflection prompts")
         if checkpoint is not None:
@@ -124,32 +112,40 @@ class ThreeStageReflection:
     def _restore(self, checkpoint):
         record, rounds = self.record, self.rounds
         tasks = record["reflection_prompts"]
-        _require(set(checkpoint) == {"idx", "responses", "stage3_prompts", "status", "error", "prediction"}
+        require(set(checkpoint) == {"idx", "responses", "stage3_prompts", "status", "error", "prediction"}
                 and checkpoint["idx"] == record["idx"], "Invalid reflection checkpoint fields")
         self.responses = checkpoint["responses"]
-        _require(isinstance(self.responses, list) and all(isinstance(r, str) for r in self.responses)
+        require(isinstance(self.responses, list) and all(isinstance(r, str) for r in self.responses)
                 and len(self.responses) <= 3 * rounds, "Invalid reflection checkpoint position")
         self.stage3_prompts = checkpoint["stage3_prompts"]
         completed_stage2 = (len(self.responses) + 1) // 3
-        _require(isinstance(self.stage3_prompts, list) and len(self.stage3_prompts) == completed_stage2
+        require(isinstance(self.stage3_prompts, list) and len(self.stage3_prompts) == completed_stage2
                 and self.stage3_prompts == [
                     row["stage3"] for row in tasks[:completed_stage2]
                 ],
                 "Missing or inconsistent saved Stage 3 prompt for completed Stage 2")
+        baseline = self.prediction
         self.status, self.prediction = checkpoint["status"], checkpoint["prediction"]
         self.error = checkpoint["error"]
         if self.status in ("request_error", "format_error"):
-            _require(isinstance(self.error, dict) and set(self.error) == {"stage", "type", "message"}
+            require(isinstance(self.error, dict) and set(self.error) == {"stage", "type", "message"}
                     and self.error["stage"] == STAGES[len(self.responses) % 3]
                     and all(isinstance(v, str) for v in self.error.values()), "Invalid reflection error")
         else:
-            _require(self.error is None, "Unexpected reflection error")
-        if self.scheduled != "pending":
-            _require(self.status == self.scheduled and not self.responses, "Checkpoint for skipped query")
+            require(self.error is None, "Unexpected reflection error")
+        if self.scheduled != "pending" or not rounds:
+            expected = self.scheduled if self.scheduled != "pending" else "complete"
+            if self.prediction is not None:
+                canonical_prediction(record["sentence"], self.prediction)
+            require(self.status == expected and not self.responses and self.prediction == baseline,
+                    "Invalid unchanged reflection prediction")
         elif len(self.responses) == 3 * rounds:
-            _require(self.status == "complete" and isinstance(self.prediction, dict), "Incomplete final checkpoint")
+            sentence = record["sentence"]
+            expected, _, _ = parse_stage3_with_annotation(self.responses[-1], sentence)
+            require(self.status == "complete" and canonical_prediction(sentence, self.prediction)
+                    == self.prediction == expected, "Invalid final reflection prediction")
         else:
-            _require(self.status in ("pending", "request_error", "format_error")
+            require(self.status in ("pending", "request_error", "format_error")
                     and self.prediction is None, "Invalid unfinished checkpoint")
 
     def workspace(self):

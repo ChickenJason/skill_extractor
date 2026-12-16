@@ -1,10 +1,13 @@
 """Durable per-query rounds: a completed pair is the only input to the next round."""
 
-from bidirectional_interaction.prompts import BRANCHES, build_workspaces, render_messages, require
+from common.io_utils import require
+from common.skill_spans import canonical_prediction
+from bidirectional_interaction.prompts import BRANCHES, build_workspaces, render_messages
 
 
 class QueryState:
-    def __init__(self, record, total_rounds, checkpoint=None):
+    def __init__(self, record, total_rounds, checkpoint=None, *, identity):
+        self.identity = identity
         self.record, self.total_rounds = record, total_rounds
         self.rounds = []
         if checkpoint is not None:
@@ -14,6 +17,8 @@ class QueryState:
     def _restore(self, checkpoint):
         """Only the last round can still be in flight. Earlier results are committed."""
         idx = self.record["idx"]
+        require(set(checkpoint) == {"idx", "rounds"} and checkpoint["idx"] == idx,
+                f"Invalid interaction checkpoint idx={idx}")
         # The loader has already matched the two unique idx maps.
         self.rounds = checkpoint.get("rounds")
         require(isinstance(self.rounds, list) and len(self.rounds) <= self.total_rounds
@@ -35,9 +40,11 @@ class QueryState:
                 f"Invalid branch status {location}")
         prediction = slot.get("prediction")
         if slot["status"] == "complete":
-            require(isinstance(prediction, dict) and isinstance(prediction.get("spans"), list)
-                    and type(prediction.get("has_skill")) is bool,
-                    f"Missing committed prediction {location}")
+            try:
+                require(canonical_prediction(self.record["sentence"], prediction) == prediction,
+                        "Unexpected prediction fields")
+            except ValueError as exc:
+                raise ValueError(f"Invalid prediction {location}: {exc}") from exc
         else:
             require(prediction is None and isinstance(slot.get("workspace"), str)
                     and slot["workspace"].strip(), f"Invalid pending workspace or prediction {location}")

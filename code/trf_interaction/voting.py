@@ -4,10 +4,10 @@ from copy import deepcopy
 from fractions import Fraction
 import math
 
+from common.run_contract import VOTING_VERSION
 from self_annotator.consensus import aggregate_predictions, _validated_annotation
 from trf_interaction.core import span_keys
 
-VOTING_VERSION = "skill-trf-half-consensus-fallback-v4-iou"
 DEFAULT_IOU_THRESHOLD = 0.5
 
 

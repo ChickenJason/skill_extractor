@@ -7,21 +7,18 @@ import math
 from pathlib import Path
 from typing import Any
 
-from common.run_contract import RUN_SCHEMA, read_baseline, require_run
-from common.io_utils import load_json, read_jsonl, utc_now
+from common.qwen_runtime import validate_settings
+from common.run_contract import (
+    RUN_SCHEMA, STAGES, baseline_prompts, published_result, read_baseline, require_run,
+)
+from common.io_utils import indexed, require, utc_now
 from common.skill_spans import PARSER_VERSION
 from demo_retrieval.ranking import RANKING_RULES, RANKING_VERSION
 from trf_interaction.core import span_keys
 
 SOURCE_BRANCHES = ("trf", "helpfulness")
-STAGES = ("stage1", "stage2", "stage3")
 RETRIEVAL_FIELDS = ("neighbors", "examples", "ranking_rule", "ranking_version", "tie_break")
 DEMO_FIELDS = ("idx", "sentence", "decision_status", "similarity", "consistency")
-
-
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
 
 
 def equivalent(left: Any, right: Any) -> bool:
@@ -36,24 +33,6 @@ def equivalent(left: Any, right: Any) -> bool:
     return type(left) is type(right) and left == right
 
 
-def indexed(rows: Any, label: str) -> dict[int, dict[str, Any]]:
-    require(isinstance(rows, list), f"{label}: expected an array")
-    result = {}
-    for row in rows:
-        require(isinstance(row, dict) and type(row.get("idx")) is int,
-                f"{label}: invalid record/idx")
-        require(row["idx"] not in result, f"{label}: duplicate idx={row['idx']}")
-        result[row["idx"]] = row
-    return result
-
-
-def required_jsonl(root: Path, name: str) -> dict[int, dict[str, Any]]:
-    path = root / name
-    if not path.is_file():
-        raise FileNotFoundError(f"Required source file is missing: {path}")
-    return indexed(read_jsonl(path), str(path))
-
-
 def validate_parameters(value: Any) -> dict[str, Any]:
     require(isinstance(value, dict) and all(k in value for k in RETRIEVAL_FIELDS),
             "Missing retrieval parameters")
@@ -64,20 +43,6 @@ def validate_parameters(value: Any) -> dict[str, Any]:
             and result["tie_break"] == "score_desc, similarity_desc, idx_asc",
             "Invalid or unsupported retrieval parameters")
     return result
-
-
-def validate_generation(model: Any, generation: Any) -> None:
-    require(isinstance(model, dict) and isinstance(model.get("name"), str)
-            and bool(model["name"].strip()) and model.get("enable_thinking") is False
-            and model.get("structured_output") is True, "Invalid model configuration")
-    require(isinstance(generation, dict), "Invalid generation configuration")
-    for key in ("max_tokens", "max_retries"):
-        require(type(generation.get(key)) is int and generation[key] > 0, f"Invalid {key}")
-    for key in ("temperature", "timeout_seconds"):
-        require(type(generation.get(key)) in (int, float) and math.isfinite(generation[key]),
-                f"Invalid {key}")
-    require(generation["temperature"] >= 0 and generation["timeout_seconds"] > 0,
-            "Invalid generation bounds")
 
 
 def _finite_tree(value: Any) -> bool:
@@ -213,17 +178,17 @@ def _load_source(root: Path, branch: str) -> dict[str, Any]:
     manifest = read_baseline(root, branch)
     settings = manifest.get("compatibility", {})
     parameters = validate_parameters(settings.get("retrieval"))
-    predictions = required_jsonl(root, "predictions.jsonl")
+    predictions = published_result(root, manifest, "predictions.jsonl")
     require(bool(predictions), f"{root}: empty source")
-    statuses = required_jsonl(root, "statuses.jsonl")
-    process = required_jsonl(root, "process.jsonl")
+    statuses = published_result(root, manifest, "statuses.jsonl")
+    process = published_result(root, manifest, "process.jsonl")
     require(predictions.keys() == statuses.keys() == process.keys(), f"{root}: query idx mismatch")
     # A running source may have no manifest summary, or one from an earlier write.
     # Query counts and eligibility come from the aligned per-query files instead.
     snapshots = {}
     if branch == "trf":
         # The prompt snapshot is the sole source of the original TRF user messages.
-        snapshots = indexed(load_json(root / "prompts" / "records.json"), "TRF prompt snapshot")
+        snapshots = indexed(baseline_prompts(root, manifest), "TRF prompt snapshot")
         require(snapshots.keys() == predictions.keys(), "TRF prompt query mismatch")
     states = {}
     for idx, query in predictions.items():
@@ -265,7 +230,7 @@ def freeze_sources(trf_root: Path, helpfulness_root: Path | None = None, *, limi
         records.append(derive_record({"idx": idx, "sentence": sentence, "trf": trf["states"][idx],
                                       "helpfulness": peer["states"][idx] if peer else None}, trf["parameters"]))
     settings = trf["manifest"]["compatibility"]
-    validate_generation(settings["model"], settings["generation"])
+    validate_settings(settings)
     return {"schema_version": RUN_SCHEMA,
             "parser_version": PARSER_VERSION, "created_at": utc_now(), "limit": limit,
             "source_query_count": len(records), "parameters": trf["parameters"],
@@ -295,7 +260,7 @@ def validate_snapshot(snapshot: Any) -> None:
                 and validate_parameters(settings.get("retrieval")) == params,
                 "Invalid frozen source metadata")
     inherited = snapshot["sources"]["trf"]["manifest"]["compatibility"]
-    validate_generation(inherited["model"], inherited["generation"])
+    validate_settings(inherited)
     for row in rows:
         require((row.get("helpfulness") is not None) == ("helpfulness" in snapshot["sources"]),
                 "Frozen source availability differs")

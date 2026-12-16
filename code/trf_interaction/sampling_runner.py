@@ -1,45 +1,40 @@
 """Independent TRF samples with current checkpoints and prediction-only aggregation."""
 
-from copy import deepcopy
-
+from common.io_utils import require
 from common.qwen_runtime import require_credentials
-from common.run_contract import baseline_prompts
-from trf_inference.AskQwen_trf import STAGES, run_conversation
+from common.sampling_lifecycle import sampling_inputs, validate_inputs
+from trf_inference.AskQwen_trf import run_conversation
 from trf_inference.core import template_material
 from trf_interaction.sampling import SamplingBranch, run as run_sampling
-from trf_interaction.sources import indexed, required_jsonl, require
 from trf_interaction.voting import vote_samples
 
-SAMPLING_VERSION = "skill-trf-multi-sample-v2-stage3-boundaries"
 SAMPLING_LABEL = "TRF"
 
 
 def validate_records(records):
-    by_id = indexed(records, "sampling inputs")
-    require(bool(by_id), "Empty sampling inputs")
+    records = validate_inputs(records)
     for record in records:
-        require(isinstance(record["sentence"], str) and record["sentence"].strip(), "Missing target sentence")
-        require(all(isinstance(record["prompts"].get(s), str) and record["prompts"][s].strip() for s in STAGES),
-                "Missing original three-stage prompts")
-    return sorted(records, key=lambda r: r["idx"])
+        for demo in record["retrieval"]["demonstrations"]:
+            require(isinstance(demo["sentence"], str) and demo["sentence"].strip()
+                    and isinstance(demo["trfs"], list) and all(
+                        isinstance(t["word"], str) and t["word"].strip() for t in demo["trfs"]),
+                    f"Invalid TRF example idx={record['idx']}")
+    return records
 
 
 def source_inputs(source, limit, manifest):
-    predictions = required_jsonl(source, "predictions.jsonl")
-    statuses = required_jsonl(source, "statuses.jsonl")
-    prompts = indexed(baseline_prompts(source, manifest, template_material()), "TRF prompts")
     records = []
-    for idx in sorted(predictions)[:limit]:
-        query, saved = predictions[idx], prompts[idx]
-        require(saved["sentence"] == query["sentence"], f"TRF prompt sentence differs idx={idx}")
-        records.append({"idx": idx, "sentence": query["sentence"], "prompts": deepcopy(saved["prompts"]),
-                        "baseline_status": statuses[idx]["status"], "baseline_prediction": query["prediction"]})
+    for record, _, demos in sampling_inputs(source, limit, manifest, template_material):
+        record["retrieval"] = {"demonstrations": [
+            {"sentence": demo["sentence"], "trfs": [{"word": t["word"]} for t in demo["trfs"]]}
+            for demo in demos]}
+        records.append(record)
     return validate_records(records)
 
 
 def run(args, **kwargs):
     branch = SamplingBranch(
-        "trf", SAMPLING_LABEL, SAMPLING_VERSION, template_material,
+        "trf", SAMPLING_LABEL, template_material,
         source_inputs, validate_records, run_conversation, require_credentials, vote_samples,
     )
     return run_sampling(branch, args, **kwargs)

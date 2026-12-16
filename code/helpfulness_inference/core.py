@@ -8,18 +8,6 @@ from typing import Any
 from common.skill_prompts import build_skill_terms_stage1_prompt
 
 
-def annotate_example(sentence: str, spans: list[dict[str, Any]]) -> str:
-    """Insert tags by character offset so identical words retain distinct positions."""
-    annotated = sentence
-    for span in reversed(spans):
-        annotated = (
-            annotated[:span["start"]] + "<skill>" +
-            annotated[span["start"]:span["end"]] + "</skill>" +
-            annotated[span["end"]:]
-        )
-    return annotated
-
-
 def _skill_terms(demo: dict[str, Any]) -> str:
     """Render accepted span texts in source order, including repeated terms."""
     terms = [span["text"] for span in demo["pseudo_annotation"]["spans"]]
@@ -126,16 +114,22 @@ def build_prompts(
             "example_id_map": mapping}
 
 
-def template_material():
-    """Include the live Stage 3 renderer as well as the frozen preview."""
-    query = {"sentence": "<target>"}
-    demo = {"idx": 1, "sentence": "<example>", "pseudo_annotation": {"spans": [{"text": "<skill>"}]}}
-    rating = {"example_id": 1, "score": 4, "reason": "<reason>"}
+def template_ratings(count):
+    """Exercise rating order and JSON escaping only in the template fingerprint."""
+    return {"helpfulness": [
+        {"example_id": i, "score": (i - 1) % 5 + 1, "reason": f'<reason "{i}">\nSQL / \u00e9'}
+        for i in range(1, count + 1)
+    ]}
+
+
+def template_material(records):
+    """Exercise the live renderer with the real examples and stable rating slots."""
     material = []
-    for demos, ratings in (([], []), ([demo], [rating])):
-        evidence = {"demonstrations": demos}
-        material.append(build_prompts(query, evidence)["prompts"])
-        material.append(build_stage3_prompt(query, evidence, {"helpfulness": ratings}))
+    for row in records:
+        evidence = row["retrieval"]
+        ratings = template_ratings(len(evidence["demonstrations"]))
+        material.append(build_prompts(row, evidence)["prompts"])
+        material.append(build_stage3_prompt(row, evidence, ratings))
     return material
 
 

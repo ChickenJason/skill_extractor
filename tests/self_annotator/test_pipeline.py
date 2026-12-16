@@ -15,6 +15,7 @@ if str(CODE_ROOT) not in sys.path:
 
 from tests.run_fixtures import header
 from self_annotator.validator import validate
+from self_annotator.config import load_config
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
     atomic_write_jsonl,
@@ -30,9 +31,8 @@ from self_annotator.generate_prompts import (  # noqa: E402
 from self_annotator.parse_answers import (  # noqa: E402
     extract_inline_spans,
     parse_raw_records,
-    parse_response_content,
     parse_response_content_detailed,
-    validate_inline_annotation,
+    inline_annotation_text,
 )
 from self_annotator.reaggregate import reaggregate_run  # noqa: E402
 from self_annotator.selection import select_annotations  # noqa: E402
@@ -41,7 +41,7 @@ from self_annotator.consensus import (  # noqa: E402
 )
 
 
-AGGREGATION = load_json(PROJECT_ROOT / "config" / "self_annotator_qwen.json")["aggregation"]
+AGGREGATION = load_config(PROJECT_ROOT / "config" / "self_annotator_qwen.json")["aggregation"]
 
 
 def annotation(sentence: str, *ranges: tuple[int, int]) -> dict:
@@ -86,7 +86,7 @@ def aggregate(samples: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
 
 class PromptAndPathTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.config = load_json(PROJECT_ROOT / "config" / "self_annotator_qwen.json")
+        self.config = load_config(PROJECT_ROOT / "config" / "self_annotator_qwen.json")
         self.template = load_prompt_template(
             PROJECT_ROOT / self.config["prompt"]["template"]
         )
@@ -108,11 +108,38 @@ class PromptAndPathTests(unittest.TestCase):
         }
         self.assertEqual({p.name for p in template_root.glob("*.txt")}, set(expected.values()))
         for name, filename in expected.items():
-            config = load_json(PROJECT_ROOT / "config" / f"self_annotator_{name}.json")
+            config = load_config(PROJECT_ROOT / "config" / f"self_annotator_{name}.json")
             self.assertNotIn("version", config)
             self.assertEqual(config["prompt"], {"template": f"code/self_annotator/prompt_template/{filename}"})
             prompts = generate_prompts([{"idx": 1, "sentence": "SQL"}], load_prompt_template(template_root / filename))
             self.assertEqual(set(prompts[0]), {"idx", "sentence", "prompt"})
+
+    def test_profiles_expand_independently_and_allow_explicit_settings(self):
+        base = PROJECT_ROOT / "config"
+        defaults = load_json(base / "annotation_defaults.json")
+        for path in base.glob("self_annotator_*.json"):
+            profile = load_json(path)
+            self.assertEqual(set(profile), {"defaults", "model", "provider", "prompt"})
+            full = load_config(path)
+            self.assertEqual(full["aggregation"], defaults["aggregation"])
+            self.assertEqual(full["generation"], defaults["generation"])
+            self.assertEqual(full["model"], {**defaults["model"], **profile["model"]})
+            self.assertEqual(full, load_config(path, inference=True))
+            full["generation"]["temperature"] = 0
+            self.assertEqual(load_config(path)["generation"]["temperature"], 0.7)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "custom.json"
+            atomic_write_json(path, full)
+            self.assertEqual(load_config(path), full)
+            atomic_write_json(path.with_name("annotation_defaults.json"), defaults)
+            atomic_write_json(path, {**profile, "generation": {"temperature": 0}})
+            self.assertEqual(load_config(path), full)
+            atomic_write_json(path, {**profile, "provider": {"name": "openaii"}})
+            with self.assertRaisesRegex(ValueError, "Unknown provider"):
+                load_config(path)
+            atomic_write_json(path, {**profile, "prompt_version": "obsolete"})
+            with self.assertRaisesRegex(ValueError, "Unexpected config"):
+                load_config(path)
 
     def test_prompt_generation_json_quotes_sentence(self) -> None:
         records = validate_records([{"idx": 7, "sentence": 'Use "C++".'}])
@@ -153,19 +180,19 @@ class InlineParserTests(unittest.TestCase):
         sentence = "Experience in project planning."
         positive = {"annotated_sentence": "Experience in <skill>project planning</skill>."}
         self.assertEqual(
-            validate_inline_annotation(positive, sentence),
+            parse_response_content_detailed(json.dumps(positive), sentence)["annotation"],
             annotation_for_text(sentence, "project planning"),
         )
         self.assertEqual(
-            validate_inline_annotation({"annotated_sentence": sentence}, sentence),
+            parse_response_content_detailed(json.dumps({"annotated_sentence": sentence}), sentence)["annotation"],
             {"has_skill": 0, "spans": []},
         )
 
     def test_direct_fenced_and_projected_json(self) -> None:
         sentence = "Use Python ."
         direct = json.dumps({"annotated_sentence": "Use <skill>Python</skill> ."})
-        self.assertEqual(parse_response_content(direct, sentence)[1], "ok")
-        self.assertEqual(parse_response_content(f"```json\n{direct}\n```", sentence)[1], "recovered")
+        self.assertEqual(parse_response_content_detailed(direct, sentence)["parse_status"], "ok")
+        self.assertEqual(parse_response_content_detailed(f"```json\n{direct}\n```", sentence)["parse_status"], "recovered")
         projected = parse_response_content_detailed(
             json.dumps({"annotated_sentence": "Use <skill>Python</skill>."}), sentence
         )
@@ -179,9 +206,8 @@ class InlineParserTests(unittest.TestCase):
         )
         self.assertEqual(ambiguous["parse_status"], "failed")
         with self.assertRaises(ValueError):
-            validate_inline_annotation(
-                {"annotated_sentence": "<skill><skill>x</skill></skill>"}, "x"
-            )
+            value = {"annotated_sentence": "<skill><skill>x</skill></skill>"}
+            extract_inline_spans(inline_annotation_text(value), "x")
 
     def test_repeated_surface_forms_and_parser_label_ids(self) -> None:
         sentence = "research and research"
@@ -438,7 +464,7 @@ def _raw_record(idx: int, sentence: str, positive: bool) -> dict:
     return {
         "idx": idx,
         "sentence": sentence,
-        "prompt": "unchanged prompt",
+        "prompt": "unchanged prompt", "run_id": "source-five", "created_at": "fixture",
         "model": "fake-model",
         "status": "complete",
         "samples": [
@@ -463,20 +489,24 @@ class OfflineReplayTests(unittest.TestCase):
                 _raw_record(2, "No explicit skill.", False),
             ]
             atomic_write_jsonl(raw_path, records)
+            prompts = source / "prompts/records.json"
+            atomic_write_json(prompts, [{k: r[k] for k in ("idx", "sentence", "prompt")} for r in records])
             atomic_write_json(
                 source / "manifest.json",
                 {
                     **header("self_annotation"), "run_id": "source-five",
+                    "prompts_sha256": sha256_file(prompts),
                     "status": "completed",
                     "compatibility": {
                         "annotation_schema": "skill-inline-span-v1",
                         "selected_count": 2, "generation": {"samples": 5},
+                        "model": {"name": "fake-model"}, "limit": None,
                         "dataset_id": "fixture", "input_sha256": "a" * 64,
                     },
                 },
             )
             before = sha256_file(raw_path)
-            config = load_json(PROJECT_ROOT / "config" / "self_annotator_qwen.json")
+            config = load_config(PROJECT_ROOT / "config" / "self_annotator_qwen.json")
             config["output"]["runs_root"] = str(root / "derived")
             manifest = reaggregate_run(
                 source_root=source, run_id="offline-test", config=config

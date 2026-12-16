@@ -1,45 +1,12 @@
 """Freeze both inference runs without importing either branch's retrieval machinery."""
 
-import math
 from pathlib import Path
 
-from common.io_utils import load_json, read_jsonl
-from common.run_contract import read_baseline
-from bidirectional_interaction.prompts import BRANCHES, STAGES, build_task, canonical_prediction, require
-
-
-def indexed(rows, label):
-    require(isinstance(rows, list), f"{label}: expected an array")
-    result = {}
-    for row in rows:
-        require(isinstance(row, dict) and type(row.get("idx")) is int,
-                f"{label}: invalid record/idx")
-        require(row["idx"] not in result, f"{label}: duplicate idx={row['idx']}")
-        result[row["idx"]] = row
-    return result
-
-
-def required_jsonl(root, name):
-    path = root / name
-    if not path.is_file():
-        raise FileNotFoundError(f"Required file is missing: {path}")
-    return indexed(read_jsonl(path), str(path))
-
-
-def validate_settings(settings):
-    require(isinstance(settings, dict), "Missing branch settings")
-    model, generation = settings.get("model"), settings.get("generation")
-    require(isinstance(model, dict) and isinstance(model.get("name"), str)
-            and bool(model["name"].strip()) and model.get("enable_thinking") is False
-            and model.get("structured_output") is True, "Invalid model configuration")
-    require(isinstance(generation, dict), "Invalid generation configuration")
-    for key in ("max_tokens", "max_retries"):
-        require(type(generation.get(key)) is int and generation[key] > 0, f"Invalid {key}")
-    for key in ("temperature", "timeout_seconds"):
-        require(type(generation.get(key)) in (int, float) and math.isfinite(generation[key]),
-                f"Invalid {key}")
-    require(generation["temperature"] >= 0 and generation["timeout_seconds"] > 0,
-            "Invalid generation bounds")
+from common.qwen_runtime import validate_settings
+from common.io_utils import indexed, require, required_jsonl
+from common.run_contract import STAGES, published_result, baseline_prompts, check_published_prompt, read_baseline
+from common.skill_spans import canonical_prediction
+from bidirectional_interaction.prompts import BRANCHES, build_task
 
 
 def _load_source(root, branch):
@@ -48,17 +15,17 @@ def _load_source(root, branch):
     compatibility = manifest["compatibility"]
     settings = {key: compatibility[key] for key in ("model", "generation")}
     validate_settings(settings)
-    predictions = required_jsonl(root, "predictions.jsonl")
-    statuses = required_jsonl(root, "statuses.jsonl")
-    process = required_jsonl(root, "process.jsonl")
+    predictions = published_result(root, manifest, "predictions.jsonl")
+    statuses = published_result(root, manifest, "statuses.jsonl")
+    process = published_result(root, manifest, "process.jsonl")
     # Helpfulness's actual Stage 3 prompt includes runtime ratings.
-    prompts = (indexed(load_json(root / "prompts/records.json"), "TRF prompt snapshot")
+    prompts = (indexed(baseline_prompts(root, manifest), "TRF prompt snapshot")
                if branch == "trf" else required_jsonl(root, "prompts.jsonl"))
     require(bool(predictions) and predictions.keys() == statuses.keys() == process.keys() == prompts.keys(),
             f"{branch}: source query sets differ or are empty")
     return {
         "predictions": predictions, "statuses": statuses, "process": process, "prompts": prompts,
-        "settings": settings, "provider": manifest["provider"]["resolved"],
+        "manifest": manifest, "settings": settings, "provider": manifest["provider"]["resolved"],
         "metadata": {"path": str(root.resolve()), "run_id": manifest.get("run_id"),
                      "parser_version": compatibility.get("parser_version")},
     }
@@ -76,7 +43,10 @@ def _freeze_branch(source, branch, idx, sentence):
 
     require(result["error"] is None, f"Completed {branch} source contains an error idx={idx}")
     prompts = source["prompts"][idx]
-    require(prompts.get("sentence", sentence) == sentence, f"Prompt sentence differs idx={idx}")
+    if branch == "helpfulness":
+        check_published_prompt(source["manifest"], idx, prompts["prompts"])
+    else:
+        require(prompts["sentence"] == sentence, f"Prompt sentence differs idx={idx}")
     result["prediction"] = canonical_prediction(sentence, source["predictions"][idx].get("prediction"))
     responses = source["process"][idx]["responses"]
     for stage in STAGES:

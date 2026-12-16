@@ -12,6 +12,7 @@ import pytest
 from tests.test_trf_sampling import (
     sampling_fixture, args, resume_args, SamplingClient, POSITIVE, EMPTY, output,
 )
+from self_annotator.config import load_config
 from tests.test_trf_interaction import fixture, load_json, read_jsonl, mutate_json
 from common.qwen_client import QwenRequestError
 from self_annotator.consensus import aggregate_sentence, aggregate_predictions
@@ -48,7 +49,7 @@ def test_thresholds_support_any_positive_sample_count(n):
     assert config["aggregation"]["min_no_skill_votes"] == (4 * n + 4) // 5
     assert config["aggregation"]["hard_match"] == {
         "overlap_metric": "character_iou", "iou_threshold": 0.5, "comparison_epsilon": 1e-12}
-    assert load_json(Path(__file__).resolve().parents[1] / "config/self_annotator_qwen.json")[
+    assert load_config(Path(__file__).resolve().parents[1] / "config/self_annotator_qwen.json")[
         "aggregation"]["hard_match"]["overlap_metric"] == "anchor_character_coverage"
     answer = prediction("SQL", "SQL")
     assert vote_samples(samples(*([answer] * n)), n, sentence="SQL", configuration=config) == answer

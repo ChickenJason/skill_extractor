@@ -208,7 +208,7 @@ $
 
 ## 6. 为查询构造并执行三阶段对话
 
-**代码：** `core.py` 的 `build_prompts()`、`parse_response()`，`AskQwen_trf.py` 的凭据检查、客户端创建与 `run_conversation()`，以及现有 `code/common/qwen_client.py`。`runner.py` 调用该模块并负责进度与结果落盘。
+`core.py` 的 `build_prompts()` 生成提示词，`AskQwen_trf.py` 的 `run_conversation()` 执行对话。[公共基线流程](code/common/inference_lifecycle.py)负责参数、客户端、进度和恢复。
 
 **输入**
 
@@ -317,7 +317,7 @@ Target sentence: "On weeks when the numbers disagree, you'll use SQL to trace th
 
 ## 7. 校验最终 Skill 跨度与记录错误
 
-**代码：** `core.py` 的 `parse_response()`、`AskQwen_trf.py` 的 `run_conversation()`。
+`AskQwen_trf.py` 的 `run_conversation()` 调用[公共跨度解析器](code/common/skill_spans.py)。恢复时用 `parse_stage3_with_annotation()` 重新核对预测和原句还原记录。
 
 **输入**
 
@@ -345,4 +345,4 @@ Target sentence: "On weeks when the numbers disagree, you'll use SQL to trace th
 
 例如，对上文的查询 `idx=1`，若 Stage 3 返回含 `<skill>SQL</skill>` 的完整原句，`predictions.jsonl` 的预测为 `{"has_skill": true, "spans": [{"text": "SQL", "start": 47, "end": 50}]}`。只有 Stage 3 的解析结果会进入 `prediction`；Stage 1 和 Stage 2 的原始回答保存在 `process.jsonl`。
 
-同一目录还包含 `summary.json`（查询数、各状态数量、尝试次数、成功阶段调用次数及所有尝试累计的 token 用量）、`manifest.json`（运行配置、输入路径、模型和运行状态），以及内部提示词快照 `prompts/records.json`。新建运行须使用新 Run ID。加 `--resume` 后，程序核对运行格式、模板与快照的 SHA-256，并用原始输入重新生成提示词。校验通过后才恢复未完成的查询。
+同一目录还包含 `summary.json`（查询数、各状态数量、尝试次数、成功阶段调用次数及所有尝试累计的 token 用量）、`manifest.json`（运行配置、输入路径、模型和运行状态），以及内部提示词快照 `prompts/records.json`。新建运行须使用新 Run ID。加 `--resume` 后，程序核对运行格式、模板与快照的 SHA-256，并用原始输入重新生成提示词。校验通过后才恢复未完成的查询。下游按 `manifest.json` 的 `results_sha256` 核对实际读取的逐句文件，单独更换预测、状态或过程数据会中止读取。

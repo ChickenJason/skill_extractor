@@ -1,25 +1,14 @@
 """Freeze the inputs needed for fresh Helpfulness conversations, without retrieval."""
 
-from copy import deepcopy
-
-from common.run_contract import baseline_prompts
+from common.io_utils import indexed, require
+from common.sampling_lifecycle import sampling_inputs, validate_inputs
 from helpfulness_inference.core import template_material
-from helpfulness_inference.AskQwen_helpfulness import STAGES
-from trf_interaction.sources import indexed, required_jsonl, require
 
 
 def validate_records(records):
-    by_id = indexed(records, "Helpfulness sampling inputs")
-    require(bool(by_id), "Empty Helpfulness sampling inputs")
+    records = validate_inputs(records)
     for record in records:
         idx = record["idx"]
-        sentence = record.get("sentence")
-        require(isinstance(sentence, str) and bool(sentence.strip()),
-                f"Missing target sentence idx={idx}")
-        prompts = record.get("prompts")
-        require(isinstance(prompts, dict) and all(
-            isinstance(prompts.get(stage), str) and prompts[stage].strip() for stage in STAGES
-        ), f"Missing original three-stage prompts idx={idx}")
         evidence = record.get("retrieval")
         require(isinstance(evidence, dict), f"Missing frozen examples idx={idx}")
         demos = evidence.get("demonstrations")
@@ -40,34 +29,15 @@ def validate_records(records):
         ]
         require(record.get("example_id_map") == expected_mapping,
                 f"Example mapping differs idx={idx}")
-        require(record.get("baseline_status") in (
-            "complete", "pending", "request_error", "format_error"
-        ) and "baseline_prediction" in record, f"Invalid baseline state idx={idx}")
-    return sorted(records, key=lambda row: row["idx"])
+    return records
 
 
 def source_inputs(source, limit, manifest):
-    predictions = required_jsonl(source, "predictions.jsonl")
-    statuses = required_jsonl(source, "statuses.jsonl")
-    prompts = indexed(baseline_prompts(source, manifest, template_material()), "Helpfulness prompts")
     records = []
-    for idx in sorted(predictions)[:limit]:
-        require(idx in prompts and idx in statuses, f"Missing Helpfulness source record idx={idx}")
-        query, saved = predictions[idx], prompts[idx]
-        require(saved.get("sentence") == query.get("sentence"),
-                f"Helpfulness prompt sentence differs idx={idx}")
-        evidence = saved.get("retrieval")
-        require(isinstance(evidence, dict) and "demonstrations" in evidence,
-                f"Missing Helpfulness examples idx={idx}")
-        require("prediction" in query, f"Missing baseline prediction field idx={idx}")
-        records.append({
-            "idx": idx, "sentence": query["sentence"],
-            "prompts": deepcopy(saved.get("prompts")),
-            "example_id_map": deepcopy(saved.get("example_id_map")),
-            "retrieval": {"demonstrations": deepcopy(evidence["demonstrations"])},
-            "baseline_status": statuses[idx].get("status"),
-            "baseline_prediction": deepcopy(query["prediction"]),
-        })
+    for record, saved, demos in sampling_inputs(source, limit, manifest, template_material):
+        record["example_id_map"] = saved.get("example_id_map")
+        record["retrieval"] = {"demonstrations": demos}
+        records.append(record)
     records = validate_records(records)
     for record in records:
         record["retrieval"]["demonstrations"] = [

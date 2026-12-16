@@ -13,6 +13,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.records import check_artifact, published_hashes  # noqa: E402
 from self_annotator.config import load_annotation_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
@@ -74,6 +75,28 @@ def select_annotations(
     return formal, decisions
 
 
+def annotation_records(formal, dataset_id, source_sha256):
+    return [
+        {"schema_version": "skill-annotation-record-v1", "dataset_id": dataset_id,
+         "record_id": str(item["idx"]), "source_sha256": source_sha256,
+         **{key: item[key] for key in ("idx", "sentence", "has_skill", "spans")}}
+        for item in formal
+    ]
+
+
+def decision_records(decisions, dataset_id, source_sha256):
+    return [
+        {
+            "schema_version": "demonstration-record-v1",
+            "dataset_id": dataset_id,
+            "record_id": str(item["idx"]),
+            "source_sha256": source_sha256,
+            **item,
+        }
+        for item in decisions
+    ]
+
+
 def write_selection_outputs(
     output_dir: Path,
     formal: list[dict[str, Any]],
@@ -84,26 +107,8 @@ def write_selection_outputs(
     dataset_id: str,
     source_sha256: str,
 ) -> None:
-    formal = [
-        {
-            "schema_version": "skill-annotation-record-v1",
-            "dataset_id": dataset_id,
-            "record_id": str(item["idx"]),
-            "source_sha256": source_sha256,
-            **item,
-        }
-        for item in formal
-    ]
-    decisions = [
-        {
-            "schema_version": "demonstration-record-v1",
-            "dataset_id": dataset_id,
-            "record_id": str(item["idx"]),
-            "source_sha256": source_sha256,
-            **item,
-        }
-        for item in decisions
-    ]
+    formal = annotation_records(formal, dataset_id, source_sha256)
+    decisions = decision_records(decisions, dataset_id, source_sha256)
     atomic_write_json(output_dir / "annotations.json", formal)
     atomic_write_jsonl(output_dir / "decisions.jsonl", decisions)
     write_selection_summary(output_dir, formal, decisions, annotation_schema, consensus_schema)
@@ -149,6 +154,9 @@ def main() -> None:
     args = parser.parse_args()
 
     config, paths, manifest = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
+    check_artifact(paths.aggregated / "consensus.jsonl", manifest.get("consensus_sha256"))
+    check_artifact(paths.aggregated / "uncertainty_audit.jsonl", manifest.get("audit_sha256"))
+    check_artifact(paths.parsed / "samples.jsonl", manifest.get("parsed_sha256"))
     formal, decisions = select_annotations(
         read_jsonl(paths.aggregated / "consensus.jsonl")
     )
@@ -161,6 +169,8 @@ def main() -> None:
         dataset_id=manifest["compatibility"]["dataset_id"],
         source_sha256=manifest["compatibility"]["input_sha256"],
     )
+    manifest.update(published_hashes(paths))
+    atomic_write_json(paths.manifest, manifest)
     print(f"selected {len(formal)}/{len(decisions)} formal annotations -> {paths.selected}")
 
 

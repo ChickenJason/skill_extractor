@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from math import isfinite
 import time
 from typing import Any
 
 from common.io_utils import redact_secrets, utc_now
-from common.reflection_render import normalized_usage
+from common.reflection_render import empty_usage, normalized_usage, valid_usage_counts
 from common.skill_spans import parse_response_with_reconstruction, parse_stage3_with_annotation
-
-
-def run_stage4(client: Any, prompt: dict[str, Any], generation: dict[str, Any],
-               *, secrets: list[str] | None = None) -> dict[str, Any]:
-    return _run_step(client, prompt, generation, stage="stage4", secrets=secrets)
 
 
 def run_reflection_step(client: Any, prompt: dict[str, Any], generation: dict[str, Any],
@@ -27,6 +23,7 @@ def run_reflection_step(client: Any, prompt: dict[str, Any], generation: dict[st
                 "message": redact_secrets(str(error), secrets or [])}}
     try:
         content = raw["content"]
+        usage = normalized_usage(raw.get("usage"))
         if not isinstance(content, str):
             raise ValueError("Missing model response text")
         prediction = workspace_payload = None
@@ -37,39 +34,48 @@ def run_reflection_step(client: Any, prompt: dict[str, Any], generation: dict[st
                 "message": redact_secrets(str(error), secrets or [])}}
     return {"status": "complete", "content": content, "prediction": prediction, "error": None,
             "workspace_payload": workspace_payload,
-            "usage": normalized_usage((raw or {}).get("usage"))}
+            "usage": usage}
 
 
-def _run_step(client: Any, prompt: dict[str, Any], generation: dict[str, Any],
-              *, stage: str, secrets: list[str] | None) -> dict[str, Any]:
+def check_stage4_response(raw):
+    if not isinstance(raw, dict) or not isinstance(raw.get("content"), str):
+        raise ValueError("Missing model response text")
+    latency, usage = raw.get("latency_ms", 0), raw.get("usage", {})
+    if (type(latency) not in (int, float) or latency < 0 or (type(latency) is float and not isfinite(latency))
+            or not isinstance(usage, dict) or not valid_usage_counts({**empty_usage(), **usage})):
+        raise ValueError("Invalid response metadata")
+
+
+def run_stage4(client: Any, prompt: dict[str, Any], generation: dict[str, Any],
+               *, secrets: list[str] | None = None) -> dict[str, Any]:
     messages = deepcopy(prompt["messages"])
     pairs = 3
     if len(messages) != 2 * pairs + 1 or [m["role"] for m in messages] != ["user", "assistant"] * pairs + ["user"]:
         raise ValueError("Step requires all preceding successful messages plus one user message")
     result = {"idx": prompt["idx"], "created_at": utc_now(), "status": "complete",
-              "messages": deepcopy(messages), "responses": {stage: None},
-              "parsed": {stage: None}, "prediction": None, "error": None,
+              "messages": deepcopy(messages), "responses": {"stage4": None},
+              "parsed": {"stage4": None}, "prediction": None, "error": None,
               "reconstruction": {"status": "not_attempted"}}
     started = time.perf_counter()
     try:
         raw = client.chat(messages, temperature=float(generation["temperature"]),
                           max_tokens=int(generation["max_tokens"]))
+        check_stage4_response(raw)
     except Exception as error:
         result["status"] = "request_error"
-        result["error"] = {"stage": stage, "type": type(error).__name__,
+        result["error"] = {"stage": "stage4", "type": type(error).__name__,
                            "message": redact_secrets(str(error), secrets or []),
                            "attempts": getattr(error, "attempts", None)}
     else:
-        result["responses"][stage] = raw
+        result["responses"]["stage4"] = raw
         try:
-            if stage in ("stage3", "stage4"):
-                prediction, audit = parse_response_with_reconstruction("stage3", raw.get("content"), prompt["sentence"])
-                result["prediction"] = prediction
-                result["parsed"][stage] = {**prediction, "reconstruction": audit}
-                result["reconstruction"] = audit
+            prediction, audit = parse_response_with_reconstruction("stage3", raw.get("content"), prompt["sentence"])
+            result["prediction"] = prediction
+            result["parsed"]["stage4"] = {**prediction, "reconstruction": audit}
+            result["reconstruction"] = audit
         except (ValueError, TypeError) as error:
             result["status"] = "format_error"
-            result["error"] = {"stage": stage, "type": type(error).__name__, "message": str(error)}
+            result["error"] = {"stage": "stage4", "type": type(error).__name__, "message": str(error)}
             result["reconstruction"] = {"status": "rejected", "error": str(error)}
     result["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
     return result

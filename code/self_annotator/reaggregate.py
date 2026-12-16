@@ -13,6 +13,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.config import load_config  # noqa: E402
 from common.run_contract import RUN_SCHEMA, require_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
@@ -26,9 +27,9 @@ from common.io_utils import (  # noqa: E402
 from self_annotator.ask_qwen import validate_config  # noqa: E402
 from self_annotator.parse_answers import (  # noqa: E402
     build_parse_summary,
-    latest_raw_records,
     parse_raw_records,
 )
+from self_annotator.records import frozen_records, load_latest_query_records, published_hashes  # noqa: E402
 from self_annotator.selection import (  # noqa: E402
     select_annotations,
     write_selection_outputs,
@@ -60,26 +61,10 @@ def _validate_source(
 
     if not all(source_compatibility.get(k) for k in ("dataset_id", "input_sha256")):
         raise ValueError("Missing source dataset identity")
-    records = latest_raw_records(raw_path)
-    expected = source_manifest.get("compatibility", {}).get("selected_count")
-    if type(expected) is not int or len(records) != expected:
-        raise ValueError(
-            f"Source manifest expects {expected} records but raw file contains {len(records)}"
-        )
-    seen: set[int] = set()
-    for record in records:
-        idx = record.get("idx")
-        if isinstance(idx, bool) or not isinstance(idx, int) or idx in seen:
-            raise ValueError("Source raw records must have unique integer indexes")
-        seen.add(idx)
-        samples = record.get("samples")
-        if not isinstance(samples, list):
-            raise TypeError(f"Source samples must be a list for idx={idx}")
-        indexes = sorted(sample.get("sample_index") for sample in samples)
-        if indexes != list(range(5)):
-            raise ValueError(
-                f"Source idx={idx} must contain exactly sample_index 0..4; found {indexes}"
-            )
+    latest = load_latest_query_records(raw_path, source_manifest, frozen_records(source_root, source_manifest))
+    if len(latest) != source_compatibility["selected_count"]:
+        raise ValueError("Missing raw answers for offline reaggregation")
+    records = [latest[idx] for idx in sorted(latest)]
     return raw_path, records, source_manifest
 
 
@@ -169,6 +154,7 @@ def reaggregate_run(
                 "status": "completed",
                 "completed_at": utc_now(),
                 "source_unchanged": True,
+                **published_hashes(paths),
                 "summary": {
                     "source_records": len(raw_records),
                     "parsed_samples": len(parsed),
@@ -201,7 +187,7 @@ def main() -> None:
     args = parser.parse_args()
 
     config_path = resolve_project_path(PROJECT_ROOT, args.config)
-    config = load_json(config_path)
+    config = load_config(config_path)
     source_root = resolve_project_path(PROJECT_ROOT, args.source_run_root)
     manifest = reaggregate_run(
         source_root=source_root, run_id=args.run_id, config=config

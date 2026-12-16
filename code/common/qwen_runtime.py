@@ -2,17 +2,52 @@
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Any, Callable
 
+from common.io_utils import require
 from common.qwen_client import QwenClient, QwenSettings, normalize_provider
 
 
-def _canonical_provider(name: str) -> str | None:
-    try:
-        return normalize_provider(name)
-    except ValueError:
-        return None
+def inherited_request(settings, args, *, default_temperature=None):
+    """Apply CLI overrides without mutating the frozen upstream settings."""
+    model, generation = dict(settings["model"]), dict(settings["generation"])
+    if args.model is not None:
+        model["name"] = args.model
+    if args.max_tokens is not None:
+        generation["max_tokens"] = args.max_tokens
+    if default_temperature is not None:
+        generation["temperature"] = default_temperature if args.temperature is None else args.temperature
+    return model, generation
+
+
+def check_resume_request(args, settings, *options):
+    """Check only explicitly supplied overrides, leaving the worker count adjustable."""
+    values = {**settings, **settings["generation"], "model": settings["model"]["name"]}
+    for key in ("limit", "model", "max_tokens", *options):
+        requested = getattr(args, key)
+        require(requested is None or requested == values[key], f"Resume {key} conflicts")
+
+
+def validate_settings(settings):
+    """Validate the persisted request fields. The provider lives in the run header."""
+    require(isinstance(settings, dict), "Missing branch settings")
+    model, generation = settings.get("model"), settings.get("generation")
+    require(isinstance(model, dict) and set(model) == {"name", "enable_thinking", "structured_output"}
+            and isinstance(model["name"], str) and model["name"].strip()
+            and model["enable_thinking"] is False and model["structured_output"] is True,
+            "Invalid model configuration")
+    require(isinstance(generation, dict)
+            and set(generation) == {"temperature", "timeout_seconds", "max_tokens", "max_retries"},
+            "Invalid generation configuration")
+    for key in ("max_tokens", "max_retries"):
+        require(type(generation[key]) is int and generation[key] > 0, f"Invalid {key}")
+    for key in ("temperature", "timeout_seconds"):
+        require(type(generation[key]) in (int, float) and math.isfinite(generation[key]),
+                f"Invalid {key}")
+    require(generation["temperature"] >= 0 and generation["timeout_seconds"] > 0,
+            "Invalid generation bounds")
 
 
 def resolve_provider(*sources: str | dict[str, Any] | None) -> str:
@@ -39,9 +74,7 @@ def resolve_provider(*sources: str | dict[str, Any] | None) -> str:
             if provider.get("resolved"):
                 return normalize_provider(provider["resolved"])
             if provider.get("name"):
-                mapped = _canonical_provider(provider["name"])
-                if mapped is not None:
-                    return mapped
+                return normalize_provider(provider["name"])
     return "qwen"
 
 

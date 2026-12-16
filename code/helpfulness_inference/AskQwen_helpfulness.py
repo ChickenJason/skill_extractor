@@ -5,12 +5,10 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from common.io_utils import redact_secrets, utc_now
+from common.run_contract import STAGES
 from common.skill_spans import parse_response_with_reconstruction
 from helpfulness_inference import core
 from helpfulness_inference.core import parse_stage1, parse_stage2
-
-
-STAGES = ("stage1", "stage2", "stage3")
 
 
 def run_conversation(

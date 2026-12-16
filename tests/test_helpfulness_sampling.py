@@ -13,8 +13,9 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
+from common.skill_spans import PARSER_VERSION
 from common import checkpoint_log
-from tests.run_fixtures import header
+from tests.run_fixtures import header, publish_results
 from common.sampling_lifecycle import GROUP
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from helpfulness_inference import AskQwen_helpfulness, core as helpful_core
@@ -50,6 +51,7 @@ def save_source(source, *, sentence="Use SQL .", demos=None):
         records.append({**query, **build_prompts(query, evidence),
                         "retrieval": evidence})
     atomic_write_json(source / "manifest.json", {**header(branch="helpfulness", records=records), "compatibility": {
+        "parser_version": PARSER_VERSION,
         "model": {"name": "qwen-fake", "enable_thinking": False, "structured_output": True},
         "generation": {"temperature": 0, "max_tokens": 4096,
                        "timeout_seconds": 2, "max_retries": 1},
@@ -62,6 +64,7 @@ def save_source(source, *, sentence="Use SQL .", demos=None):
     atomic_write_jsonl(source / "statuses.jsonl", [
         {"idx": record["idx"], "status": "complete", "error": None} for record in records
     ])
+    publish_results(source)
 
 
 @pytest.fixture
@@ -148,7 +151,7 @@ def test_independent_dynamic_prompts_and_minimal_outputs(setup, monkeypatch, cou
     }
     rows = read_jsonl(output / "checkpoints.jsonl")
     assert len(rows) == count
-    assert all(set(row) == {"idx", "sample_id", "status", "prediction", "error"} for row in rows)
+    assert all(set(row) == {"idx", "sample_id", "status", "prediction", "error", "checkpoint_sha256"} for row in rows)
     assert all(row["prediction"] == POSITIVE for row in rows)
     assert read_jsonl(output / "predictions.jsonl") == [
         {"idx": 1, "sentence": "Use SQL .", "prediction": POSITIVE},
@@ -271,6 +274,7 @@ def test_all_failures_only_fall_back_to_legal_complete_baseline(setup, baseline)
         ])
     else:
         atomic_write_jsonl(source / "statuses.jsonl", [{"idx": 1, "status": baseline}])
+    publish_results(source)
     result = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: FakeClient({
         1: RuntimeError("failed"), 2: RuntimeError("failed"),
     }))
@@ -286,6 +290,7 @@ def test_all_failures_only_fall_back_to_legal_complete_baseline(setup, baseline)
 def test_failed_baseline_does_not_block_new_sampling(setup):
     _, source = setup
     atomic_write_jsonl(source / "statuses.jsonl", [{"idx": 1, "status": "format_error"}])
+    publish_results(source)
     result = runner.run(args(source, "--samples", "1"), client_factory=lambda **_: FakeClient())
     assert not result["has_errors"]
     assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == POSITIVE
@@ -364,6 +369,7 @@ def test_snapshot_ignores_unused_retrieval_metadata(setup):
     change_json(source / "prompts/records.json", mutate)
     changed = load_json(source / "prompts/records.json")
     change_json(source / "manifest.json", lambda m: m.update(header(branch="helpfulness", records=changed)))
+    publish_results(source)
     result = runner.run(args(source), preview=True)
     records = load_json(group(result).parent / "input_snapshot.json")["records"]
     assert all(set(demo) == {"idx", "sentence", "pseudo_annotation"}
@@ -623,3 +629,75 @@ def test_current_source_is_readable_without_retrieval(setup):
     _, source = setup
     records = sources.source_inputs(source, 1, load_json(source / "manifest.json"))
     assert len(records) == 1 and "prompt_version" not in records[0]
+
+
+def test_dynamic_change_blocks_sampling_resume_but_preserves_offline_votes(setup, monkeypatch):
+    _, source = setup
+    first = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: FakeClient())
+    root = Path(first["run_root"])
+    original = load_json(root / "manifest.json")
+    render = helpful_core.build_stage3_prompt
+
+    def change_spacing(query, evidence, stage2=None):
+        text = render(query, evidence, stage2)
+        return text + " changed" if stage2 and len(evidence["demonstrations"]) == 2 else text
+
+    monkeypatch.setattr(helpful_core, "build_stage3_prompt", change_spacing)
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_: pytest.fail("Offline"))
+    with pytest.raises(ValueError, match="template changed"):
+        runner.run(resume_args())
+    result = runner.run(runner.parse_args(["--run-id", "rerank", "--reaggregate-from", str(root)]))
+    saved = load_json(Path(result["run_root"]) / "manifest.json")
+    assert load_json(root / "manifest.json") == original
+    for key in ("prompts_sha256", "template_sha256"):
+        assert saved[key] == original[key]
+    assert read_jsonl(group(result) / "predictions.jsonl") == read_jsonl(group(first) / "predictions.jsonl")
+    assert "sampling_version" not in saved and "sampling_version" not in original
+
+
+def test_rating_newlines_are_part_of_template_identity(setup, monkeypatch):
+    _, source = setup
+    api = FakeClient({6: RuntimeError("retry")})
+    first = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: api)
+    assert first["has_errors"]
+    root = Path(first["run_root"])
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    render = helpful_core.build_stage3_prompt
+
+    def single_line(query, evidence, stage2=None):
+        if stage2:
+            stage2 = deepcopy(stage2)
+            for rating in stage2["helpfulness"]:
+                rating["reason"] = rating["reason"].replace("\n", " ")
+        return render(query, evidence, stage2)
+
+    monkeypatch.setattr(helpful_core, "build_stage3_prompt", single_line)
+    with pytest.raises(ValueError, match="new run-id"):
+        runner.run(resume_args(), client_factory=lambda **_: pytest.fail("unexpected call"))
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_offline_voting_rejects_older_attempted_slots(setup):
+    _, source = setup
+    first = runner.run(args(source, "--samples", "2"),
+                       client_factory=lambda **_: FakeClient({1: RuntimeError("retry")}))
+    assert first["has_errors"]
+    root = Path(first["run_root"])
+    path = group(first) / "checkpoints.jsonl"
+    earlier = path.read_bytes()
+    assert not runner.run(resume_args(), client_factory=lambda **_: FakeClient())["has_errors"]
+    path.write_bytes(earlier)
+    with pytest.raises(ValueError, match="checkpoint progress"):
+        runner.run(runner.parse_args(["--run-id", "rejected", "--reaggregate-from", str(root)]))
+    assert path.read_bytes() == earlier and not (root.parent / "rejected").exists()
+
+
+def test_preview_catalogue_matches_projection_files(setup):
+    from common.run_contract import published_result
+    _, source = setup
+    result = runner.run(args(source, "--samples", "2"), preview=True)
+    root = Path(result["preview_root"])
+    manifest = load_json(root / "manifest.json")
+    assert manifest["status"] == "preview"
+    for name in ("predictions.jsonl", "statuses.jsonl"):
+        assert published_result(root, manifest, f"{GROUP}/{name}")

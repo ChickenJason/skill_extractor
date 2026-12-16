@@ -12,15 +12,26 @@
 
 ## 新建与恢复实验
 
-历史实验（包括 1215）留在原目录归档。新代码只读取当前格式的运行，不迁移、不覆盖历史数据。原始句子和与输入完全匹配的向量 PKL 可以继续使用。
+历史实验（包括 1215）留在原目录归档。新代码只读取当前格式的运行，不迁移、不覆盖历史数据。按旧结构生成的 TRF 词表和检索快照也需重新生成。原始句子和与输入完全匹配的向量 PKL 可以继续使用。
 
 1. 用新 Run ID 生成自标注决策。下文默认数据集的示例使用 `.\scripts\self_annotator\run.ps1 -RunId skill-annotations`。
 2. 需要 TRF 时，从这次决策提取词表。生成检索快照后，分别创建 `trf-baseline` 和 `helpfulness-baseline`，再启动采样、反思、双向交互或汇聚。示例中的运行名可以替换。
 3. 同一运行只用 `-Resume` 继续。程序先检查运行类型、分支、服务商和参数，再校验当前模板内容与冻结快照的 SHA-256。检查通过后才恢复断点和写入结果。模板正文、动态任务或快照发生变化时，请用新 Run ID。仅重命名自标注模板并同步修改配置路径，或调整支持的并发数，可以继续运行。
 
-`manifest.json` 通过 `mode` 标识运行类型，单分支推理和交互另有 `branch`。`template_sha256` 和 `prompts_sha256` 用于校验提示词内容。详见[运行和提示词校验](code/common/run_contract.py)。模板选择见[自标注配置](code/self_annotator/README.md#配置与提示词)。
+`manifest.json` 通过 `mode` 标识运行类型，单分支推理和交互另有 `branch`。`template_sha256` 和 `prompts_sha256` 用于校验提示词内容。详见[运行和提示词校验](code/common/run_contract.py)。Helpfulness 还会记录每句实际发布的提示词摘要，用于反思和双向交互核对原对话。模板选择见[自标注配置](code/self_annotator/README.md#配置与提示词)。
 
-TRF 和 Helpfulness 的基线推理、多次采样、独立自我反思和双向交互均支持 `-Workers 4`（Python 为 `--workers 4`）。此时每个进程最多同时发出 4 个模型请求，默认串行，恢复时可以调整并发数。运行速度和请求耗时见 `manifest.json` 的 `performance`。
+### 断点与结果的完整性
+
+- 当前运行格式要求清单和断点配套使用。缺少当前结构标识或必要摘要的旧运行只作归档。请用新 Run ID 重新生成需要的上游结果，不要手工补字段或从其他目录复制单个文件。
+- TRF 与 Helpfulness 基线、采样、反思、证据交互、双向交互和 Fusion 将运行身份、冻结输入、提示词和相关配置汇总为 `config_sha256`。正式断点和增量记录中的 `checkpoint_sha256` 同时校验归属、分组和记录内容。执行耗时及并发数不影响归属。
+- `checkpoint_progress` 记录上次发布时各组的进度。恢复时先在内存中回放已完整保存的增量记录，允许进度领先清单。若回放后仍有已完成的句子、采样位置或阶段丢失，程序会在修复文件和请求模型前停止。先检查同一运行的完整备份，无法恢复时请用新 Run ID。
+- 动态提示词校验覆盖双向交互的历史消息角色、反思工作区的 JSON 排列和 Helpfulness 评分理由的转义方式。校验样例只用于生成摘要，不会加入真实请求。
+- 下游按清单的 `results_sha256` 校验实际读取的预测、状态和过程文件。单个文件内容或记录顺序不符时，先在来源运行检查断点。若只有导出文件丢失或损坏，可在该运行用 `-Resume` 重新发布。若断点、模板或冻结输入不符，停止续跑，保留原目录，使用新 Run ID。
+- 离线重聚合沿用已冻结的样本和提示词摘要，写入新目录，不请求模型。离线采样结果不能作为在线采样断点。
+
+### 并发与增量保存
+
+TRF 和 Helpfulness 的基线推理、多次采样、独立自我反思、双向交互以及 Fusion 汇聚均支持 `-Workers 4`（Python 为 `--workers 4`）。此时每个进程最多同时发出 4 个模型请求，默认串行，恢复时可以调整并发数。运行速度和请求耗时见 `manifest.json` 的 `performance`。
 
 交互脚本用 `-Variant self_reflection -Workers 4` 开启[TRF 并发反思](trf_interaction.md#独立反思并发)或 [Helpfulness 并发反思](helpfulness_interaction.md#独立反思并发)。不同句子可以并行，每个任务按轮次、阶段依次执行，每阶段保存断点。多次采样用 `-Variant multi_sample`，同一句的不同采样也可以并行。TRF 证据模式和 `-Variant all` 混合实验保持串行。
 
@@ -44,6 +55,8 @@ TRF 和 Helpfulness 的基线推理、多次采样、独立自我反思和双向
 
 [来源清单](config/fusion_sources.example.json) 只填 `trf` 和 `helpfulness` 两个运行目录。可在项目根目录执行 `.\scripts\fusion_agent\run.ps1 -RunId fusion-preview-01 -SourcesConfig config/fusion_sources.example.json -Limit 5 -Preview` 离线检查三条消息。[运行与恢复说明](code/fusion_agent/README.md) 包含混合策略和共用双向交互目录的示例。
 
+正式运行加上 [`-Workers 4`](code/fusion_agent/README.md#并发请求) 可同时裁决最多 4 句。每句结果立即追加到 `checkpoint_updates.jsonl`，结束时按 `idx` 排序导出。中断后保留整个目录，用原 Run ID 加 `-Resume -Workers 2` 即可调低并发数继续。
+
 ## 目录
 
 - `code/self_annotator/`：标注、解析、聚合、选择、验证与离线重聚合。
@@ -54,7 +67,7 @@ TRF 和 Helpfulness 的基线推理、多次采样、独立自我反思和双向
 - `code/bidirectional_interaction/` 负责双方同步交换最终答案、独立复核、断点恢复及用量统计。
 - `code/fusion_agent/` 负责双专家最终预测对齐、单阶段裁决和断点恢复。
 - `code/common/`：标注器所需的文件、哈希和 Qwen 聊天客户端。
-- `config/`：Qwen、GPT-6 Luna、GPT-6 Sol 标准和极简四份自我标注配置，温度均为 0.7；默认使用 `self_annotator_qwen.json`。通过 `scripts/self_annotator/run.ps1` 的 `-ConfigPath` 切换，详见 [自我标注器说明](code/self_annotator/README.md)。
+- `config/` 中的四份自标注配置共用 [annotation_defaults.json](config/annotation_defaults.json)，默认温度为 0.7。入口默认使用 `self_annotator_qwen.json`。通过 `scripts/self_annotator/run.ps1` 的 `-ConfigPath` 切换，详见 [自我标注器说明](code/self_annotator/README.md)。
 - `data/raw/skill_sentences.json`：默认输入，326 条句子。
 - `data/raw/synthetic_jd_sentences_100.json`：可选输入，100 条句子。
 - `data/raw/synthetic_jd_sentences_100_subtle.json`：另一个独立的 100 条英文岗位句子测试集，表达更含蓄，仅含 `idx` 和 `sentence`，没有人工标签。
@@ -152,10 +165,12 @@ python .\code\trf_inference\preview.py --run-id trf-preview @shared `
 
 ## TRF 和 Helpfulness 基线断点恢复
 
+两个分支共用[命令行与运行流程](code/common/inference_lifecycle.py)和[结果导出](code/common/inference_outputs.py)。TRF 仍按示例匹配特征词，Helpfulness 仍根据第二阶段评分构建第三阶段提示词。配置文件和调用参数保持原有用法。
+
 两个基线都按**整句**保存断点。每次三阶段对话成功或失败后，主线程向运行目录的 `attempts.jsonl` 追加一行，并执行 `flush` 和 `fsync`。这份日志保留所有尝试。备份时请保留整个运行目录，包括 `manifest.json`、`prompts/records.json` 和 `attempts.jsonl`。
 
 - 运行中可查看终端或 `attempts.jsonl`。正常结束或按 Ctrl+C 安全退出时，程序按每个 idx 的最后一次尝试生成四份逐句结果和 `summary.json`。在此之前，这些文件可能尚未生成或仍是上次的内容。
-- 恢复时在原命令上加 `-Resume`（Python 用 `--resume`），沿用原 RunId、输入和推理配置，可调整 `-Workers`。程序先核对配置与提示词快照，再跳过已保存为 `complete` 的句子。失败、未开始或中断时未完整保存的句子从 Stage 1 重试。省略 `-Resume` 时，已有目录会触发错误。
+- 恢复时在原命令上加 `-Resume`（Python 用 `--resume`），沿用原 RunId、输入和推理配置，可调整 `-Workers`。程序先核对配置和提示词快照，再按运行 ID、分支、模型与生成参数、每句提示词和整条尝试记录的摘要检查 `attempts.jsonl`。同名实验之间不能互换日志。成功记录的跨度和解析结果必须与 Stage 3 原始回答一致。校验通过后才跳过已完成的句子。失败、未开始或中断时未完整保存的句子从 Stage 1 重试。省略 `-Resume` 时，已有目录会触发错误。
 - 强制退出后，恢复时会截去日志末尾未写完的 JSON，完整但缺少末尾换行的记录会保留。已换行的记录若解析或校验失败，程序会报错。若全部成功记录已落盘，即使最后导出中断，也可用 `-Resume` 重建结果，无需再次请求模型。
 - `summary.json` 的 `usage_all_attempts` 累计所有已记录尝试的用量，包括失败和重试。`manifest.json` 的 `performance.checkpoint_writes` 与 `checkpoint_seconds` 统计本次在线执行的日志追加次数和耗时，不含最终导出。
 

@@ -33,7 +33,7 @@
 
 [断点模块](../code/bidirectional_interaction/checkpoints.py) 将初始状态写入 `checkpoints.jsonl`。执行期间只追加 `checkpoint_updates.jsonl`，每条记录以换行符结束，写完立即同步到磁盘。新轮次记录 `idx`、`round` 和 `workspaces`，分支尝试记录 `idx`、`round`、`branch`、`attempt` 和 `result`，其中包含成功或失败状态、回复、预测、错误和用量。
 
-[QueryState.replay()](../code/bidirectional_interaction/state.py) 按日志顺序恢复，检查轮次衔接、分支和尝试序号，拒绝覆盖成功结果。末尾未换行的残片不参与恢复。恢复时先检查输入和用量能否读取，再原子替换完整快照，最后清除日志。若替换后清理前中断，下次恢复会跳过已经合并的轮次以及分支尝试。归档实验不参与恢复。
+[QueryState.replay()](../code/bidirectional_interaction/state.py) 按日志顺序恢复，检查轮次衔接、分支和尝试序号，拒绝覆盖成功结果。末尾未换行的残片不参与恢复。正式断点和增量记录都用 `checkpoint_sha256` 核对归属与内容。输入、各轮预测跨度和用量通过校验后，才原子替换完整快照并清除日志。若替换后清理前中断，下次恢复会跳过已经合并的轮次以及分支尝试。归档实验不参与恢复。
 
 完整结果仅在初始化、恢复、正常结束或可安全提交的中断时生成。中途查看最新进度可读清单和增量日志。完整预测文件的消费者应等待本次运行结束。
 

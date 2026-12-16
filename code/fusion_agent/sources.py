@@ -3,10 +3,11 @@
 import json
 from pathlib import Path
 
-from bidirectional_interaction.prompts import BRANCHES, canonical_prediction, require
-from bidirectional_interaction.sources import required_jsonl, validate_settings
-from common.io_utils import load_json, resolve_project_path
-from common.run_contract import RUN_SCHEMA, require_run
+from common.qwen_runtime import validate_settings
+from bidirectional_interaction.prompts import BRANCHES
+from common.io_utils import load_json, require, resolve_project_path
+from common.run_contract import RUN_SCHEMA, check_identity, published_result, require_run
+from common.skill_spans import PARSER_VERSION, canonical_prediction
 from fusion_agent.aggregation import aligned_records
 
 GROUPS = {"inference": "", "multi_sample": "multi_sample_all",
@@ -40,25 +41,25 @@ def _directories(project_root, config_path):
 def _check_manifest(branch, manifest):
     require(isinstance(manifest, dict), f"{branch}: invalid manifest")
     mode = manifest.get("mode")
-    if mode == "bidirectional":
-        require_run(manifest, mode)
+    shared = mode == "bidirectional"
+    require(isinstance(mode, str) and (shared or mode in GROUPS),
+            f"{branch}: unsupported mode {mode!r}")
+    require_run(manifest, mode, None if shared else branch)
+    settings = manifest["compatibility" if mode == "inference" else "settings"]
+    if mode != "inference":
+        check_identity(manifest)
         parents = manifest.get("sources")
-        require(isinstance(parents, dict) and all(isinstance(parents.get(b), dict) for b in BRANCHES),
-                f"{branch}: expected a bidirectional run with both experts")
-    else:
-        require(isinstance(mode, str) and mode in GROUPS, f"{branch}: unsupported mode {mode!r}")
-        require_run(manifest, mode, branch)
-        if mode == "inference":
-            require(isinstance(manifest.get("compatibility"), dict), f"{branch}: missing inference settings")
-        else:
-            sources = manifest.get("sources")
-            require(isinstance(sources, dict) and isinstance(sources.get(branch), dict),
-                    f"{branch}: missing baseline source")
-    return mode
+        required = BRANCHES if shared else (branch,)
+        require(isinstance(parents, dict) and all(isinstance(parents.get(b), dict) for b in required),
+                f"{branch}: missing baseline source")
+    if shared:
+        require(isinstance(settings.get("branches"), dict), "Missing bidirectional branch settings")
+        settings = settings["branches"].get(branch)
+    validate_settings(settings)
+    return settings
 
 
-def _predictions(root, statuses):
-    rows = required_jsonl(root, "predictions.jsonl")
+def _predictions(root, rows, statuses):
     require(rows.keys() == statuses.keys(), f"{root}: prediction/status indices differ")
     results = {}
     for idx, row in rows.items():
@@ -82,43 +83,28 @@ def _predictions(root, statuses):
     return results
 
 
-def _trf_settings(manifest, mode):
-    if mode == "inference":
-        settings = manifest["compatibility"]
-    else:
-        settings = manifest.get("settings")
-        if mode == "bidirectional":
-            branches = settings.get("branches") if isinstance(settings, dict) else None
-            require(isinstance(branches, dict), "Missing bidirectional branch settings")
-            settings = branches.get("trf")
-    validate_settings(settings)
-    return settings, manifest["provider"]["resolved"]
-
-
 def freeze_sources(project_root: Path, config_path: Path, limit: int | None = None):
     roots = _directories(project_root, config_path)
     manifests = {root: load_json(root / "manifest.json") for root in set(roots.values())}
-    modes = {b: _check_manifest(b, manifests[roots[b]]) for b in BRANCHES}
-    require(roots["trf"] != roots["helpfulness"] or modes["trf"] == "bidirectional",
-            "Only bidirectional runs may supply both experts")
-    settings, provider = _trf_settings(manifests[roots["trf"]], modes["trf"])
+    settings = {b: _check_manifest(b, manifests[root]) for b, root in roots.items()}
 
     results, sources, statuses = {}, {}, {}
     for branch, root in roots.items():
-        mode = modes[branch]
         manifest = manifests[root]
+        mode = manifest["mode"]
         group = root / (branch if mode == "bidirectional" else GROUPS[mode])
         status_root = root if mode == "bidirectional" else group
         if status_root not in statuses:
-            statuses[status_root] = required_jsonl(status_root, "statuses.jsonl")
-        results[branch] = _predictions(group, statuses[status_root])
+            key = (status_root / "statuses.jsonl").relative_to(root).as_posix()
+            statuses[status_root] = published_result(root, manifest, key)
+        key = (group / "predictions.jsonl").relative_to(root).as_posix()
+        results[branch] = _predictions(group, published_result(root, manifest, key), statuses[status_root])
 
-        metadata = manifest["compatibility"] if mode == "inference" else manifest
         sources[branch] = {
-            "mode": mode, "path": str(root), "run_id": manifest.get("run_id"),
-            "parser_version": metadata.get("parser_version"),
+            "mode": mode, "path": str(root), "run_id": manifest["run_id"],
+            "parser_version": PARSER_VERSION, "schema_version": RUN_SCHEMA,
         }
-        for key in ("schema_version", "sampling_version", "voting_version", "reflection_version"):
+        for key in ("voting_version", "reflection_version"):
             if key in manifest:
                 sources[branch][key] = manifest[key]
 
@@ -126,4 +112,4 @@ def freeze_sources(project_root: Path, config_path: Path, limit: int | None = No
     records = aligned_records(results)
     require(records, "Both source runs have no sentences to adjudicate")
     snapshot = {"schema_version": RUN_SCHEMA, "records": records[:limit]}
-    return snapshot, sources, settings, provider
+    return snapshot, sources, settings["trf"], manifests[roots["trf"]]["provider"]["resolved"]

@@ -15,26 +15,26 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from common.run_contract import RUN_SCHEMA, check_prompts, prompt_hashes, read_baseline, require_run  # noqa: E402
+from common.run_contract import (  # noqa: E402
+    RUN_SCHEMA, check_identity, check_prompts, checked_checkpoint, checkpoint_identity,
+    prompt_hashes, publish_result, read_baseline, require_run, track_progress,
+)
 from common.io_utils import (  # noqa: E402
-    atomic_write_json, atomic_write_jsonl, load_json, redact_secrets,
-    resolve_project_path, sha256_json, utc_now, validate_run_id,
+    atomic_write_json, atomic_write_jsonl, indexed, load_json, redact_secrets, require,
+    required_jsonl, resolve_project_path, sha256_json, utc_now, validate_run_id,
 )
 from common.qwen_runtime import (  # noqa: E402
-    apply_resolved_provider, create_client, require_credentials,
-    resolve_provider,
+    apply_resolved_provider, create_client, require_credentials, resolve_provider,
+    validate_settings,
 )
 from common.reflection_render import empty_usage, normalized_usage  # noqa: E402
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction  # noqa: E402
 from bidirectional_interaction import checkpoints  # noqa: E402
 from bidirectional_interaction.executor import InteractionPerformance, execute_interactions  # noqa: E402
-from bidirectional_interaction.prompts import BRANCHES, require, template_material  # noqa: E402
-from bidirectional_interaction.sources import (  # noqa: E402
-    freeze_sources, indexed, required_jsonl, validate_settings,
-)
+from bidirectional_interaction.prompts import BRANCHES, template_material  # noqa: E402
+from bidirectional_interaction.sources import freeze_sources  # noqa: E402
 from bidirectional_interaction.state import QueryState  # noqa: E402
 from bidirectional_interaction.usage import add_usage, usage_rows, usage_summary  # noqa: E402
-
 
 
 def parse_args(argv=None):
@@ -59,7 +59,6 @@ def parse_args(argv=None):
 
 def _validate_resume_manifest(manifest):
     require_run(manifest, "bidirectional")
-    require(manifest.get("parser_version") == PARSER_VERSION, "Unsupported parser. Use a new run-id.")
     settings = manifest["settings"]
     require(type(settings.get("interaction_rounds")) is int and settings["interaction_rounds"] >= 1,
             "Invalid interaction round count")
@@ -76,17 +75,28 @@ def _validate_resume_manifest(manifest):
                 f"Cannot resume {branch} with a different chat provider; use a new run-id")
 
 
+def _progress(states, attempts):
+    yield attempts
+    for state in states:
+        if state.rounds:
+            previous = 2 * (len(state.rounds) - 1)
+            for branch in BRANCHES:
+                status = state.rounds[-1][branch]["status"]
+                yield previous + (2 if status == "complete" else int(status != "pending"))
+
+
 def _write_outputs(root, states, manifest, *, resume=False):
     # A checkpoint can be newer than every projection, including the manifest.
     rows = list(usage_rows(states, restoring=resume))
+    track_progress(manifest, "bidirectional", _progress(states, len(rows)), restoring=resume)
     if resume:
         manifest["usage_summary"] = usage_summary(rows)
     # Validate the entire recovered usage stream before changing any files.
     if (root / checkpoints.UPDATES).exists():
         checkpoints.save_snapshot(root, states)
-    atomic_write_jsonl(root / "statuses.jsonl", [state.status_record() for state in states])
+    publish_result(root, manifest, "statuses.jsonl", [state.status_record() for state in states])
     for branch in BRANCHES:
-        atomic_write_jsonl(root / branch / "predictions.jsonl", [
+        publish_result(root, manifest, f"{branch}/predictions.jsonl", [
             {"idx": state.record["idx"], "sentence": state.record["sentence"],
              "prediction": state.prediction(branch)} for state in states])
     atomic_write_jsonl(root / "rounds.jsonl", [
@@ -122,7 +132,9 @@ def _prepare(args, preview):
         require(bool(records), "Empty frozen inputs")
         saved = required_jsonl(root, "checkpoints.jsonl")
         require(saved.keys() == records.keys(), "Checkpoint queries differ from frozen inputs")
-        states = {idx: QueryState(record, manifest["settings"]["interaction_rounds"], saved[idx])
+        identity = check_identity(manifest)
+        states = {idx: QueryState(record, manifest["settings"]["interaction_rounds"],
+                                  checked_checkpoint(saved[idx], identity), identity=identity)
                   for idx, record in records.items()}
         checkpoints.replay_updates(root, states)
         return root, manifest, list(states.values())
@@ -141,9 +153,12 @@ def _prepare(args, preview):
         "usage_summary": usage_summary(),
     }
     apply_resolved_provider(manifest, provider)
-    states = [QueryState(record, rounds) for record in snapshot["records"]]
+    manifest["config_sha256"] = checkpoint_identity(manifest)
+    states = [QueryState(record, rounds, identity=manifest["config_sha256"])
+              for record in snapshot["records"]]
     for state in states:
         state.prepare_round()
+    track_progress(manifest, "bidirectional", _progress(states, 0))
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", snapshot)
     checkpoints.save_snapshot(root, states)

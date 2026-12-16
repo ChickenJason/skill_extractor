@@ -4,15 +4,48 @@ from collections import Counter
 
 from common.checkpoint_log import CheckpointLog, UPDATES, replay_updates
 from common.concurrent_executor import Conversation, Performance, execute_conversations
-from common.io_utils import atomic_write_json, atomic_write_jsonl, read_jsonl
+from common.io_utils import atomic_write_json, atomic_write_jsonl, indexed, read_jsonl, require
 from common.qwen_runtime import create_client
+from common.run_contract import (
+    STAGES, baseline_prompts, bind_checkpoint, check_identity, check_template, checked_checkpoint,
+    publish_result, published_result, track_progress,
+)
 
 GROUP = "multi_sample_all"
 
 
-def _require(condition, message):
-    if not condition:
-        raise ValueError(message)
+def sampling_inputs(source, limit, manifest, templates):
+    """Read verified baseline files once. Each branch keeps only its own evidence."""
+    predictions = published_result(source, manifest, "predictions.jsonl")
+    statuses = published_result(source, manifest, "statuses.jsonl")
+    snapshot = baseline_prompts(source, manifest)
+    check_template(manifest, templates(snapshot))
+    prompts = indexed(snapshot, "Baseline prompts")
+    for idx in sorted(predictions)[:limit]:
+        require(idx in prompts and idx in statuses, f"Missing baseline source record idx={idx}")
+        query, saved = predictions[idx], prompts[idx]
+        require(saved.get("sentence") == query.get("sentence"), f"Prompt sentence differs idx={idx}")
+        require("prediction" in query, f"Missing baseline prediction field idx={idx}")
+        evidence = saved.get("retrieval")
+        require(isinstance(evidence, dict) and isinstance(evidence.get("demonstrations"), list),
+                f"Missing baseline examples idx={idx}")
+        record = {"idx": idx, "sentence": query.get("sentence"), "prompts": saved.get("prompts"),
+                  "baseline_status": statuses[idx].get("status"), "baseline_prediction": query["prediction"]}
+        yield record, saved, evidence["demonstrations"]
+
+
+def validate_inputs(records):
+    by_idx = indexed(records, "Sampling inputs")
+    require(bool(by_idx), "Empty sampling inputs")
+    for idx, record in by_idx.items():
+        sentence, prompts = record.get("sentence"), record.get("prompts")
+        require(isinstance(sentence, str) and sentence.strip(), f"Missing target sentence idx={idx}")
+        require(isinstance(prompts, dict) and all(
+            isinstance(prompts.get(stage), str) and prompts[stage].strip() for stage in STAGES
+        ), f"Missing original three-stage prompts idx={idx}")
+        require(record.get("baseline_status") in ("complete", "pending", "request_error", "format_error")
+                and "baseline_prediction" in record, f"Invalid baseline state idx={idx}")
+    return [by_idx[idx] for idx in sorted(by_idx)]
 
 
 def empty_checkpoints(records, count):
@@ -23,43 +56,52 @@ def empty_checkpoints(records, count):
     ] for record in records}
 
 
-def load_checkpoints(root, records, count, *, validated_prediction):
+def _progress(states):
+    for rows in states.values():
+        for row in rows:
+            yield 2 if row["status"] == "complete" else int(row["status"] != "pending")
+
+
+def load_checkpoints(root, records, manifest, *, validated_prediction):
+    identity = check_identity(manifest)
+    count = manifest["settings"]["samples"]
     states = empty_checkpoints(records, count)
     by_id = {record["idx"]: record for record in records}
     path = root / GROUP / "checkpoints.jsonl"
-    _require(path.is_file(), "Missing sampling checkpoints")
+    require(path.is_file(), "Missing sampling checkpoints")
 
     def validate(row):
-        _require(set(row) == {"idx", "sample_id", "status", "prediction", "error"},
-                 "Invalid sampling checkpoint fields")
+        checked_checkpoint(row, identity, GROUP)
+        require(set(row) == {"idx", "sample_id", "status", "prediction", "error"},
+                "Invalid sampling checkpoint fields")
         idx, number = row["idx"], row["sample_id"]
-        _require(type(idx) is int and idx in states and type(number) is int
-                 and 1 <= number <= count, "Invalid checkpoint idx/sample_id")
+        require(type(idx) is int and idx in states and type(number) is int
+                and 1 <= number <= count, "Invalid checkpoint idx/sample_id")
         status, prediction, error = row["status"], row["prediction"], row["error"]
-        _require(status in ("complete", "request_error", "format_error", "pending"),
-                 "Invalid checkpoint status")
+        require(status in ("complete", "request_error", "format_error", "pending"),
+                "Invalid checkpoint status")
         if status == "complete":
             validated = validated_prediction(prediction, by_id[idx]["sentence"], idx)
-            _require(validated is not None and prediction == validated, "Invalid saved sample prediction")
+            require(validated is not None and prediction == validated, "Invalid saved sample prediction")
         else:
-            _require(prediction is None, "Unsuccessful sample has a prediction")
+            require(prediction is None, "Unsuccessful sample has a prediction")
         if status.endswith("_error"):
-            _require(isinstance(error, dict) and set(error) == {"stage", "type", "message"}
-                     and error["stage"] in ("stage1", "stage2", "stage3")
-                     and isinstance(error["type"], str) and isinstance(error["message"], str),
-                     "Invalid sampling checkpoint error")
+            require(isinstance(error, dict) and set(error) == {"stage", "type", "message"}
+                    and error["stage"] in ("stage1", "stage2", "stage3")
+                    and isinstance(error["type"], str) and isinstance(error["message"], str),
+                    "Invalid sampling checkpoint error")
         else:
-            _require(error is None, "Unexpected sampling checkpoint error")
+            require(error is None, "Unexpected sampling checkpoint error")
         return row
 
     seen = set()
     for row in read_jsonl(path):
         slot = validate(row)
         idx, number = slot["idx"], slot["sample_id"]
-        _require((idx, number) not in seen, "Duplicate sampling checkpoint")
+        require((idx, number) not in seen, "Duplicate sampling checkpoint")
         seen.add((idx, number))
         states[idx][number - 1] = slot
-    _require(len(seen) == len(records) * count, "Missing sampling checkpoint slots")
+    require(len(seen) == len(records) * count, "Missing sampling checkpoint slots")
 
     # Each slot is attempted at most once between compactions. Offline re-voting
     # can use this same view without ever modifying the source run.
@@ -68,21 +110,24 @@ def load_checkpoints(root, records, count, *, validated_prediction):
     def apply(row):
         slot = validate(row)
         idx, number = slot["idx"], slot["sample_id"]
-        _require(slot["status"] != "pending", "Invalid sample update")
-        _require((idx, number) not in seen, "Duplicate sample update")
+        require(slot["status"] != "pending", "Invalid sample update")
+        require((idx, number) not in seen, "Duplicate sample update")
         seen.add((idx, number))
         previous = states[idx][number - 1]
-        _require(previous["status"] != "complete" or previous == slot,
-                 "Cannot overwrite a successful sample")
+        require(previous["status"] != "complete" or previous == slot,
+                "Cannot overwrite a successful sample")
         states[idx][number - 1] = slot
 
     replay_updates(root, apply)
+    track_progress(manifest, GROUP, _progress(states), restoring=True)
     return states
 
 
-def save_checkpoints(root, states):
+def save_checkpoints(root, states, manifest):
+    track_progress(manifest, GROUP, _progress(states))
     atomic_write_jsonl(root / GROUP / "checkpoints.jsonl",
-                       (row for rows in states.values() for row in rows))
+                       (bind_checkpoint(row, manifest["config_sha256"], GROUP)
+                        for rows in states.values() for row in rows))
 
 
 def project(record, rows, manifest, *, vote_samples):
@@ -103,9 +148,9 @@ def project(record, rows, manifest, *, vote_samples):
     )
 
 
-def write_outputs(root, outputs):
-    atomic_write_jsonl(root / GROUP / "predictions.jsonl", (pair[0] for pair in outputs.values()))
-    atomic_write_jsonl(root / GROUP / "statuses.jsonl", (pair[1] for pair in outputs.values()))
+def write_outputs(root, manifest, outputs):
+    publish_result(root, manifest, f"{GROUP}/predictions.jsonl", (pair[0] for pair in outputs.values()))
+    publish_result(root, manifest, f"{GROUP}/statuses.jsonl", (pair[1] for pair in outputs.values()))
 
 
 def finish(root, manifest, states, outputs):
@@ -141,13 +186,14 @@ def execute_sampling(branch, root, manifest, records, states, *, preview, client
     def publish():
         # Only discard the log once the complete slot table is durable.
         if (root / UPDATES).exists():
-            save_checkpoints(root, states)
+            save_checkpoints(root, states, manifest)
             (root / UPDATES).unlink()
-        write_outputs(root, outputs)
+        write_outputs(root, manifest, outputs)
 
     if preview or not tasks:
         publish()
     if preview:
+        atomic_write_json(root / "manifest.json", manifest)
         return {"preview_root": str(root), "status": "preview"}
     if progress:
         progress(f"{branch.label} sampling: queries={len(records)}, pending={len(remaining)}, "
@@ -166,14 +212,14 @@ def execute_sampling(branch, root, manifest, records, states, *, preview, client
         performance = Performance(workers)
         manifest["status"] = "running"
         manifest["performance"] = {**performance.snapshot(), **log.metrics()}
-        atomic_write_json(root / "manifest.json", manifest)
         # A resume without credentials must not hide previously published votes.
         publish()
+        atomic_write_json(root / "manifest.json", manifest)
 
         def commit(task, result):
             idx, number = task.record["idx"], task.sample_id
             slot = {"idx": idx, "sample_id": number, **result}
-            with log.commit(slot):
+            with log.commit(bind_checkpoint(slot, manifest["config_sha256"], GROUP)):
                 states[idx][number - 1] = slot
                 remaining[idx] -= 1
                 if remaining[idx] == 0:
@@ -202,8 +248,8 @@ def write_reaggregated_run(branch, root, manifest, records, states, *, progress=
                for record in records}
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", {"records": records})
-    save_checkpoints(root, states)
-    write_outputs(root, outputs)
+    save_checkpoints(root, states, manifest)
+    write_outputs(root, manifest, outputs)
     if progress:
         progress(f"Offline reaggregation finished; output={root}")
     return finish(root, manifest, states, outputs)

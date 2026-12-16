@@ -18,7 +18,8 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header
+from tests.run_fixtures import publish_decisions
+from common.run_contract import STAGES
 from common.run_contract import RUN_SCHEMA
 from common.io_utils import read_jsonl, sha256_file  # noqa: E402
 from common import inference_outputs, qwen_runtime, skill_spans
@@ -146,23 +147,19 @@ class TrfCoreTests(unittest.TestCase):
             negative = decision(2, "none", digest, status="negative", existence_votes=4)
             self.assertAlmostEqual(ranking.score_decision(positive)["score"], 3.0)
             self.assertAlmostEqual(ranking.score_decision(negative)["score"], 4.0)
-            decisions = root / "decisions.jsonl"
-            decisions.write_text(json.dumps(negative) + "\n" + json.dumps(positive) + "\n")
-            loaded = retrieval.load_decisions(decisions, records)
+            loaded = retrieval.load_decisions([negative, positive], records)
             self.assertEqual(set(loaded), {1, 2})
             self.assertEqual(loaded[1]["score_source"]["accepted_span_exact_votes"], [3])
-            negative["source_sha256"] = "outdated source hash"
-            decisions.write_text(json.dumps(negative) + "\n" + json.dumps(positive) + "\n")
-            self.assertEqual(set(retrieval.load_decisions(decisions, records)), {1, 2})
-            decisions.write_text(json.dumps(positive) + "\n")
             with self.assertRaisesRegex(ValueError, "cover every"):
-                retrieval.load_decisions(decisions, records)
-            wrong = {**negative, "sentence": "different"}
-            decisions.write_text(json.dumps(positive) + "\n" + json.dumps(wrong) + "\n")
+                retrieval.load_decisions([positive], records)
             with self.assertRaisesRegex(ValueError, "does not match"):
-                retrieval.load_decisions(decisions, records)
+                retrieval.load_decisions([positive, {**negative, "sentence": "different"}], records)
 
     def test_retrieval_ties_self_exclusion_shortage_and_trf_top_k(self) -> None:
+        def retrieve(query, inputs, *, neighbors, examples, trf_top_k):
+            evidence = retrieval.retrieve(query, inputs, neighbors=neighbors, examples=examples)
+            return core.attach_trfs(evidence, inputs, trf_top_k=trf_top_k)
+
         score = {"score": 1.0}
         inputs = {
             "demos": [
@@ -182,33 +179,33 @@ class TrfCoreTests(unittest.TestCase):
             "same_dataset": False,
         }
         query = {"idx": 1, "sentence": "SQL"}
-        evidence = core.retrieve(query, inputs, neighbors=50, examples=16, trf_top_k=5)
+        evidence = retrieve(query, inputs, neighbors=50, examples=16, trf_top_k=5)
         self.assertEqual([item["idx"] for item in evidence["nearest"]], [2, 3])
         self.assertEqual([item["idx"] for item in evidence["demonstrations"]], [2, 3])
         self.assertEqual(
             [item["word"] for item in evidence["demonstrations"][0]["trfs"]],
             ["second", "first", "third"],
         )
-        evidence = core.retrieve(query, inputs, neighbors=2, examples=1, trf_top_k=2)
+        evidence = retrieve(query, inputs, neighbors=2, examples=1, trf_top_k=2)
         self.assertEqual([item["word"] for item in evidence["demonstrations"][0]["trfs"]],
                          ["second", "first"])
         inputs["demos"][1]["score_source"] = {"score": 0.7}
         inputs["demos"][2]["score_source"] = {"score": 1.0}
         self.assertEqual(
-            [item["idx"] for item in core.retrieve(query, inputs, neighbors=2,
+            [item["idx"] for item in retrieve(query, inputs, neighbors=2,
                                                    examples=2, trf_top_k=1)["demonstrations"]],
             [3, 2],
         )
         inputs["same_dataset"] = True
         inputs["demos"][0]["sentence"] = "changed"
         self.assertEqual(
-            [item["idx"] for item in core.retrieve(query, inputs, neighbors=50,
+            [item["idx"] for item in retrieve(query, inputs, neighbors=50,
                                                    examples=16, trf_top_k=5)["nearest"]],
             [2, 3],
         )
         inputs["same_dataset"] = False
         self.assertEqual(
-            [item["idx"] for item in core.retrieve(query, inputs, neighbors=50,
+            [item["idx"] for item in retrieve(query, inputs, neighbors=50,
                                                    examples=16, trf_top_k=5)["nearest"]],
             [1, 2, 3],
         )
@@ -223,15 +220,13 @@ class TrfCoreTests(unittest.TestCase):
 
     def test_stage3_strict_spans_and_no_skill(self) -> None:
         sentence = "SQL and SQL"
-        valid = skill_spans.parse_response(
-            "stage3",
-            '{"annotated_sentence":"<skill>SQL</skill> and <skill>SQL</skill>"}',
+        valid = skill_spans.parse_stage3_with_annotation('{"annotated_sentence":"<skill>SQL</skill> and <skill>SQL</skill>"}',
             sentence,
-        )
+        )[0]
         self.assertTrue(valid["has_skill"])
         self.assertEqual([item["start"] for item in valid["spans"]], [0, 8])
         self.assertEqual(
-            skill_spans.parse_response("stage3", '{"annotated_sentence":"SQL and SQL"}', sentence),
+            skill_spans.parse_stage3_with_annotation('{"annotated_sentence":"SQL and SQL"}', sentence)[0],
             {"has_skill": False, "spans": []},
         )
         bad_values = [
@@ -247,7 +242,7 @@ class TrfCoreTests(unittest.TestCase):
         ]
         for raw in bad_values:
             with self.subTest(raw=raw), self.assertRaises((ValueError, TypeError)):
-                skill_spans.parse_response("stage3", raw, sentence)
+                skill_spans.parse_stage3_with_annotation(raw, sentence)[0]
 
     def test_stage3_recovers_only_known_mojibake_outside_unique_tags(self) -> None:
         exact, audit = skill_spans.parse_response_with_reconstruction(
@@ -272,7 +267,7 @@ class TrfCoreTests(unittest.TestCase):
                     "stage3", content, sentence
                 )
                 self.assertEqual(prediction, exact)
-                self.assertEqual(skill_spans.parse_response("stage3", content, sentence), exact)
+                self.assertEqual(skill_spans.parse_stage3_with_annotation(content, sentence)[0], exact)
                 self.assertEqual(audit, {
                     "status": "projected",
                     "replacements": [{"offset": 4, "source": original, "model": repaired}],
@@ -292,9 +287,8 @@ class TrfCoreTests(unittest.TestCase):
         for sentence, annotated in cases:
             with self.subTest(sentence=ascii(sentence), annotated=annotated):
                 with self.assertRaises((ValueError, TypeError)):
-                    skill_spans.parse_response(
-                        "stage3", json.dumps({"annotated_sentence": annotated}), sentence
-                    )
+                    skill_spans.parse_stage3_with_annotation(json.dumps({"annotated_sentence": annotated}), sentence
+                    )[0]
 
     def test_stage3_prompt_uses_inline_tags_and_one_field_json(self) -> None:
         prompts = core.build_prompts(
@@ -484,8 +478,8 @@ class TrfRunTests(unittest.TestCase):
                 "prompts": {"stage1": "one", "stage2": "two", "stage3": "three"},
                 "retrieval": {"nearest": [], "demonstrations": []},
                 "status": "complete", "error": None,
-                "responses": dict.fromkeys(runner.STAGES),
-                "parsed": dict.fromkeys(runner.STAGES),
+                "responses": dict.fromkeys(STAGES),
+                "parsed": dict.fromkeys(STAGES),
                 "prediction": {"has_skill": False, "spans": []},
             }
         split = inference_outputs.split_result_records(
@@ -511,20 +505,20 @@ class TrfRunTests(unittest.TestCase):
     def test_pending_results_keep_all_query_indexes_aligned(self) -> None:
         prompts = [
             {"idx": idx, "sentence": f"sentence {idx}",
-             "prompts": {stage: stage for stage in runner.STAGES},
+             "prompts": {stage: stage for stage in STAGES},
              "retrieval": {"nearest": [], "demonstrations": []}}
             for idx in (1, 2)
         ]
         attempt = {
             "idx": 1, "status": "complete", "error": None,
-            "responses": dict.fromkeys(runner.STAGES),
-            "parsed": dict.fromkeys(runner.STAGES),
+            "responses": dict.fromkeys(STAGES),
+            "parsed": dict.fromkeys(STAGES),
             "prediction": {"has_skill": False, "spans": []},
             "created_at": "time-1",
         }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            summary = runner._write_outputs(root, prompts, [attempt], {1: attempt})
+            summary = inference_outputs.write_result_artifacts(root, prompts, [attempt], {1: attempt}, manifest={"branch": "trf"})
             self.assertEqual(summary["statuses"], {"complete": 1, "pending": 1})
             for name in inference_outputs.RESULT_FILE_NAMES:
                 self.assertEqual([row["idx"] for row in read_jsonl(root / name)], [1, 2])
@@ -547,7 +541,7 @@ class TrfRunTests(unittest.TestCase):
              "status": "unsolved"},
         ]
         decision_path = root / FIXTURE_PATHS["decisions"]
-        write_json(decision_path.parent.parent / "manifest.json", {**header("self_annotation"), "status": "completed"})
+
         decision_path.parent.mkdir(parents=True, exist_ok=True)
         decision_path.write_text("\n".join(json.dumps(item) for item in decisions) + "\n")
         audit_path = decision_path.parent.parent / "aggregated/uncertainty_audit.jsonl"
@@ -564,6 +558,7 @@ class TrfRunTests(unittest.TestCase):
         ]
         audits.append({"idx": 3, "sentence": "Unsolved", "status": "unsolved"})
         audit_path.write_text("\n".join(json.dumps(item) for item in audits) + "\n")
+        publish_decisions(decision_path, audit_path)
         write_json(root / FIXTURE_PATHS["query_input"], [
             {"idx": 1, "sentence": "SQL", "label": "SECRET GOLD"}
         ])
@@ -580,7 +575,7 @@ class TrfRunTests(unittest.TestCase):
         write_json(root / "config/self_annotator_qwen.json", {
             "model": {"name": "qwen-test"},
             "generation": {"max_tokens": 128, "timeout_seconds": 1, "max_retries": 1},
-            "provider": {"name": "test"},
+            "provider": {"name": "qwen"},
         })
 
     def test_input_paths_required_and_embedding_match_can_be_overridden(self) -> None:
@@ -693,7 +688,7 @@ class TrfRunTests(unittest.TestCase):
                 self.make_unattempted_run(self.args("--run-id", "fixture"))
                 run_root = root / "output/trf_inference/fixture"
                 prompts = json.loads((run_root / "prompts/records.json").read_text())
-                summary = runner._write_outputs(run_root, prompts, [], {})
+                summary = inference_outputs.write_result_artifacts(run_root, prompts, [], {}, manifest={"branch": "trf"})
                 self.assertEqual(summary["statuses"], {"pending": 1})
                 prediction = read_jsonl(run_root / "predictions.jsonl")[0]
                 prompt = read_jsonl(run_root / "prompts.jsonl")[0]
@@ -773,7 +768,7 @@ class TrfRunTests(unittest.TestCase):
                 result = runner.run(moved, client_factory=lambda **_: FakeClient())
                 self.assertEqual(result["statuses"], {"complete": 1})
                 write_json(alternate, [{"idx": 1, "sentence": "SQL!"}])
-                with self.assertRaisesRegex(ValueError, "prompts differ"):
+                with self.assertRaisesRegex(ValueError, "Prompt template changed"):
                     runner.run(moved)
 
     def test_historical_preview_artifacts_are_untouched(self) -> None:
@@ -885,7 +880,7 @@ class TrfRunTests(unittest.TestCase):
             manifest["compatibility"]["parser_version"] = "older-parser"
             write_json(manifest_path, manifest)
             with patch.object(runner, "PROJECT_ROOT", root):
-                with self.assertRaisesRegex(ValueError, "settings differ"):
+                with self.assertRaisesRegex(ValueError, "Invalid inference parser"):
                     runner.run(self.args(
                         "--run-id", "mojibake-recovery", "--limit", "1", "--resume"
                     ))

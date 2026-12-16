@@ -13,7 +13,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header
+from tests.run_fixtures import publish_decisions
 from common.io_utils import sha256_file  # noqa: E402
 from common.run_contract import RUN_SCHEMA
 from extract_trf import (  # noqa: E402
@@ -113,9 +113,6 @@ class ExtractTrfTests(unittest.TestCase):
             source = root / "sentences.json"
             decisions = root / "annotation" / "selected" / "decisions.jsonl"
             decisions.parent.mkdir(parents=True)
-            (decisions.parent.parent / "manifest.json").write_text(
-                json.dumps({**header("self_annotation"), "status": "completed"}), encoding="utf-8",
-            )
             output = root / "trf.json"
             source.write_text(
                 json.dumps([
@@ -141,6 +138,7 @@ class ExtractTrfTests(unittest.TestCase):
                 "accepted_span_details": [],
             }
             decisions.write_text(json.dumps(base) + "\n" + json.dumps(negative) + "\n", encoding="utf-8")
+            publish_decisions(decisions)
             result = run(source, decisions, output, min_positive_documents=1)
             self.assertEqual(result["trfs"][0]["word"], "code")
             self.assertEqual(result["trfs"][0]["token_count_skill_group"], 2)

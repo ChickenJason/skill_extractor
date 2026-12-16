@@ -13,6 +13,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.config import load_config  # noqa: E402
 from common.io_utils import atomic_write_json, load_json, resolve_project_path  # noqa: E402
 
 RESERVED_TAGS = ("<skill>", "</skill>")
@@ -91,7 +92,7 @@ def main() -> None:
     args = parser.parse_args()
 
     config_path = resolve_project_path(PROJECT_ROOT, args.config)
-    config = load_json(config_path)
+    config = load_config(config_path)
     validate_config(config)
     input_path = (
         resolve_project_path(PROJECT_ROOT, args.input)

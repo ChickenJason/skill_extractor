@@ -5,10 +5,8 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from common.io_utils import redact_secrets, utc_now
+from common.run_contract import STAGES
 from common.skill_spans import parse_response_with_reconstruction
-
-
-STAGES = ("stage1", "stage2", "stage3")
 
 
 def run_conversation(

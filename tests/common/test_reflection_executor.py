@@ -6,6 +6,8 @@ from threading import Barrier, Event, get_ident
 
 import pytest
 
+from tests.run_fixtures import comparable_bytes
+
 from tests.test_trf_interaction import fixture, raw, rendered_reflection_stage
 from tests.test_trf_reflection import ReflectionClient as TrfClient
 from tests.test_helpfulness_reflection import ReflectionClient as HelpfulnessClient
@@ -110,7 +112,7 @@ def test_out_of_order_stages_match_serial_and_only_caller_commits(branch, monkey
     assert load_json(baseline / "manifest.json")["usage_all_attempts"] == manifest["usage_all_attempts"]
     for name in ("checkpoints.jsonl", "statuses.jsonl", "predictions.jsonl"):
         path = Path("self_reflection_all") / name
-        assert (root / path).read_bytes() == (baseline / path).read_bytes()
+        assert comparable_bytes(root / path) == comparable_bytes(baseline / path)
     runner.run(options("--resume", "--workers", "4"))
     assert load_json(root / "manifest.json")["performance"] == stats
 

@@ -8,9 +8,7 @@ from typing import Any
 
 from common.io_utils import load_json
 from common.skill_prompts import build_skill_terms_stage1_prompt, TRF_STAGE3_BOUNDARY_GUIDANCE
-from demo_retrieval.core import (
-    load_embeddings, retrieve as retrieve_examples, load_inputs as load_retrieval_inputs,
-)
+from demo_retrieval.core import load_embeddings
 from demo_retrieval.ranking import cosine
 from embedding.embed_trfs import validate_trfs
 
@@ -21,11 +19,6 @@ def load_trf_inputs(paths: dict[str, Path], dimension: int) -> dict[str, Any]:
         paths["trf_embeddings"], set(words), name="TRF", dimension=dimension
     )
     return {"trf_words": words, "trf_vectors": vectors}
-
-
-def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") -> dict[str, Any]:
-    inputs = load_retrieval_inputs(paths, ranking_rule=ranking_rule)
-    return {**inputs, **load_trf_inputs(paths, inputs["dimension"])}
 
 
 def attach_trfs(
@@ -52,14 +45,6 @@ def attach_trfs(
         for demo in evidence["nearest"]
     ]
     return {"nearest": nearest, "demonstrations": demonstrations}
-
-
-def retrieve(
-    query: dict[str, Any], inputs: dict[str, Any], *, neighbors: int, examples: int,
-    trf_top_k: int,
-) -> dict[str, Any]:
-    evidence = retrieve_examples(query, inputs, neighbors=neighbors, examples=examples)
-    return attach_trfs(evidence, inputs, trf_top_k=trf_top_k)
 
 
 def build_prompts(query: dict[str, Any], evidence: dict[str, Any]) -> dict[str, str]:
@@ -96,8 +81,6 @@ def build_prompts(query: dict[str, Any], evidence: dict[str, Any]) -> dict[str, 
     return {"stage1": stage1, "stage2": stage2, "stage3": stage3}
 
 
-def template_material():
-    """Render the two example layouts with fixed slots, independent of run data."""
-    demo = {"sentence": "<example>", "trfs": [{"word": "<term>"}]}
-    return [build_prompts({"sentence": "<target>"}, {"demonstrations": demos})
-            for demos in ([], [demo])]
+def template_material(records):
+    """Use only layouts present in this experiment."""
+    return [build_prompts(row, row["retrieval"]) for row in records]

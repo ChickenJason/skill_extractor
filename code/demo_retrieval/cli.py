@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from common.run_contract import annotation_source
-from common.io_utils import read_jsonl, resolve_project_path
+from self_annotator.records import annotation_source
+from common.io_utils import resolve_project_path
 from demo_retrieval.core import load_sentences
 
 
@@ -22,22 +22,15 @@ def auto_decisions_path(project_root: Path, demo_input: Path) -> Path:
     candidates: list[tuple[datetime, str, Path]] = []
     runs_root = project_root / "output" / "self_annotator"
     for path in runs_root.glob("*/selected/decisions.jsonl"):
-        manifest_path = path.parent.parent / "manifest.json"
-        if not manifest_path.is_file():
-            continue
         try:
-            manifest = annotation_source(path)
+            manifest, rows = annotation_source(path)
             if manifest.get("status") != "completed":
                 continue
             completed_at = datetime.fromisoformat(manifest["completed_at"])
             if completed_at.tzinfo is None:
                 continue
-            rows = read_jsonl(path)
-            if any(not isinstance(row, dict) or type(row.get("idx")) is not int or
-                   not isinstance(row.get("sentence"), str) for row in rows):
-                continue
             observed = sorted(
-                ({"idx": row.get("idx"), "sentence": row.get("sentence")} for row in rows),
+                ({"idx": row["idx"], "sentence": row["sentence"]} for row in rows),
                 key=lambda row: row["idx"],
             )
         except (KeyError, TypeError, ValueError, OSError):

@@ -6,6 +6,7 @@ from collections import Counter
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from math import isfinite
 from queue import Empty, SimpleQueue
 import signal
 from threading import Event, Lock, current_thread, local, main_thread
@@ -135,20 +136,28 @@ class MeasuredClient:
         self.tokens = 0
         self.retries = 0
 
+    def _count_retries(self, attempts):
+        if type(attempts) is int and attempts > 1:
+            self.retries += attempts - 1
+
     def chat(self, *args, **kwargs):
         started = perf_counter()
         try:
             response = self.client.chat(*args, **kwargs)
         except Exception as error:
-            self.retries += max(0, (getattr(error, "attempts", None) or 1) - 1)
+            self._count_retries(getattr(error, "attempts", None))
             raise
         finally:
             self.latencies[self.stage] = (perf_counter() - started) * 1000
         if isinstance(response, dict):
-            if response.get("latency_ms") is not None:
-                self.latencies[self.stage] = response["latency_ms"]
-            self.tokens += (response.get("usage") or {}).get("total_tokens") or 0
-            self.retries += max(0, (response.get("attempts") or 1) - 1)
+            # Leave malformed responses to the caller's normal format checks.
+            latency = response.get("latency_ms")
+            if type(latency) in (int, float) and latency >= 0 and isfinite(latency):
+                self.latencies[self.stage] = latency
+            usage = response.get("usage")
+            if isinstance(usage, dict) and type(usage.get("total_tokens")) is int and usage["total_tokens"] >= 0:
+                self.tokens += usage["total_tokens"]
+            self._count_retries(response.get("attempts"))
         return response
 
 

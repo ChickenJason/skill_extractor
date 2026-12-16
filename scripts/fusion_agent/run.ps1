@@ -8,7 +8,9 @@ param(
     [switch]$Preview,
     [switch]$Resume,
     [switch]$NoProgress,
-    [string]$PythonExecutable = "python"
+    [string]$PythonExecutable = "python",
+    # Validate the original text before PowerShell can round a fractional value.
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Workers
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,6 +28,7 @@ if ($null -ne $Temperature) {
 }
 if ($null -ne $MaxTokens) { $Cli += @("--max-tokens", "$MaxTokens") }
 if ($null -ne $Limit) { $Cli += @("--limit", "$Limit") }
+if ($PSBoundParameters.ContainsKey("Workers")) { $Cli += @("--workers", $Workers) }
 if ($Resume) { $Cli += "--resume" }
 if ($NoProgress) { $Cli += "--no-progress" }
 & $PythonExecutable $Runner @Cli

@@ -15,7 +15,8 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header
+from tests.run_fixtures import publish_decisions
+from trf_interaction.core import annotate
 from common import skill_spans
 from common.run_contract import RUN_SCHEMA
 from common.io_utils import load_json, read_jsonl  # noqa: E402
@@ -57,7 +58,7 @@ class SharedRetrievalTests(unittest.TestCase):
         demo = root / "demos.json"
         query = root / "queries.json"
         decisions = root / "annotation/selected/decisions.jsonl"
-        write_json(decisions.parent.parent / "manifest.json", {**header("self_annotation"), "status": "completed"})
+
         demo_vectors = root / "demos.pkl"
         query_vectors = root / "queries.pkl"
         write_json(demo, [
@@ -88,12 +89,13 @@ class SharedRetrievalTests(unittest.TestCase):
         }])
         # The production source is JSONL; keep this fixture in that format.
         decisions.write_text("".join(json.dumps(row) + "\n" for row in load_json(decisions)))
+        publish_decisions(decisions)
         demo_vectors.write_bytes(pickle.dumps({1: [2.0, 0.0], 2: [0.0, 2.0], 3: [1.0, 1.0]}))
         query_vectors.write_bytes(pickle.dumps({1: [3.0, 0.0]}))
         write_json(root / "config/self_annotator_qwen.json", {
             "model": {"name": "qwen-fake"},
             "generation": {"max_tokens": 128, "timeout_seconds": 1, "max_retries": 1},
-            "provider": {"name": "fake"},
+            "provider": {"name": "qwen"},
         })
         return {"demo_input": demo, "query_input": query, "decisions": decisions,
                 "demo_embeddings": demo_vectors, "query_embeddings": query_vectors}
@@ -109,6 +111,7 @@ class SharedRetrievalTests(unittest.TestCase):
                 row["valid_sample_indexes"] = list(range(5))
                 row["sample_label_ids"] = {str(i): labels for i in range(5)}
             audit.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            publish_decisions(paths["decisions"], audit)
             for rule in ("exact_votes", "span_f1", "span_jaccard"):
                 if rule != "exact_votes":
                     paths["uncertainty_audit"] = audit
@@ -119,6 +122,32 @@ class SharedRetrievalTests(unittest.TestCase):
                     self.assertEqual([item["similarity"] for item in result[key]], [1., 0.])
                     self.assertEqual([item["consistency"]["score"] for item in result[key]],
                                      [5., 5.] if rule == "exact_votes" else [1., 1.])
+
+    def test_untrusted_decisions_and_audit_are_refused_but_copies_are_allowed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = self.make_fixture(root)
+            path = paths["decisions"]
+            audit = root / "audit.jsonl"
+            audit.write_text("{}\n", encoding="utf-8")
+            publish_decisions(path, audit)
+            copy = root / "copy.jsonl"
+            copy.write_bytes(audit.read_bytes())
+            retrieval_core.load_inputs({**paths, "uncertainty_audit": copy})
+            copy.write_text('{"idx": 1}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Uncertainty audit"):
+                retrieval_core.load_inputs({**paths, "uncertainty_audit": copy}, ranking_rule="span_f1")
+            path.write_bytes(path.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ValueError, "Decisions differ"):
+                retrieval_core.load_inputs(paths)
+            rows = read_jsonl(path)
+            rows[0]["dataset_id"] = "foreign"
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            from common.io_utils import sha256_file
+            manifest = path.parent.parent / "manifest.json"
+            write_json(manifest, {**load_json(manifest), "decisions_sha256": sha256_file(path)})
+            with self.assertRaisesRegex(ValueError, "identity"):
+                retrieval_core.load_inputs(paths)
 
     def test_auto_decisions_uses_latest_completed_full_idx_sentence_match(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -141,9 +170,7 @@ class SharedRetrievalTests(unittest.TestCase):
                 decision_path.write_text(
                     "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8"
                 )
-                write_json(run_root / "manifest.json", {
-                    **header("self_annotation"), "status": status, "completed_at": completed,
-                })
+                publish_decisions(decision_path, status=status, completed_at=completed)
             archived = runs / "archived/selected/decisions.jsonl"
             archived.parent.mkdir(parents=True)
             archived.write_bytes(paths["decisions"].read_bytes())
@@ -196,7 +223,7 @@ class SharedRetrievalTests(unittest.TestCase):
             self.assertEqual(loaded["records"][0], result)
             self.assertEqual(loaded["demo_vectors"][1], (1.0, 0.0))
             self.assertEqual(
-                helpful_core.annotate_example("SQL and SQL", spans),
+                annotate("SQL and SQL", {"spans": spans}),
                 "<skill>SQL</skill> and <skill>SQL</skill>",
             )
             self.assertEqual(loaded["records"][0]["demonstrations"][1]["pseudo_annotation"],
@@ -221,6 +248,7 @@ class SharedRetrievalTests(unittest.TestCase):
             paths["decisions"].write_text(
                 "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
             )
+            publish_decisions(paths["decisions"])
             inputs = retrieval_core.load_inputs(paths)
             result = retrieval_core.retrieve(inputs["queries"][0], inputs)
             annotations = {
@@ -346,6 +374,7 @@ class SharedRetrievalTests(unittest.TestCase):
             for item in rows:
                 item["status"] = "unsolved"
             paths["decisions"].write_text("".join(json.dumps(row) + "\n" for row in rows))
+            publish_decisions(paths["decisions"])
             empty = retrieval_core.load_inputs(paths)
             self.assertEqual(retrieval_core.retrieve(empty["queries"][0], empty)
                              ["demonstrations"], [])
@@ -359,6 +388,7 @@ class SharedRetrievalTests(unittest.TestCase):
             rows = read_jsonl(paths["decisions"])
             rows[0]["accepted_span_details"][1]["start"] = 4
             paths["decisions"].write_text("".join(json.dumps(row) + "\n" for row in rows))
+            publish_decisions(paths["decisions"])
             with self.assertRaisesRegex(ValueError, "does not match sentence"):
                 retrieval_core.load_inputs(paths)
             self.make_fixture(root)
@@ -414,16 +444,15 @@ class HelpfulnessConversationTests(unittest.TestCase):
         self.assertEqual([(span["start"], span["end"]) for span in prediction["spans"]],
                          [(0, 3), (6, 9)])
         self.assertEqual(reconstruction["status"], "exact")
-        self.assertEqual(skill_spans.parse_response(
-            "stage3", '{"annotated_sentence":"SQL / SQL skills ."}', sentence,
-        ), {"has_skill": False, "spans": []})
+        self.assertEqual(skill_spans.parse_stage3_with_annotation('{"annotated_sentence":"SQL / SQL skills ."}', sentence,
+        )[0], {"has_skill": False, "spans": []})
         for content in (
             '{"has_skill":true,"annotated_sentence":"<skill>SQL</skill> / SQL skills ."}',
             '{"annotated_sentence":"<skill>SQL</skill> / SQL skills!"}',
             '{"annotated_sentence":"<skill>SQL / SQL skills ."}',
         ):
             with self.subTest(content=content), self.assertRaises((ValueError, TypeError)):
-                skill_spans.parse_response("stage3", content, sentence)
+                skill_spans.parse_stage3_with_annotation(content, sentence)[0]
 
 
     def test_prompts_put_output_checks_after_examples_and_target_last(self) -> None:
@@ -502,7 +531,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
         ]), prompt, {"temperature": 0, "max_tokens": 100})
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["prediction"],
-                         skill_spans.parse_response("stage3", answer, sentence))
+                         skill_spans.parse_stage3_with_annotation(answer, sentence)[0])
         self.assertEqual([(span["start"], span["end"])
                           for span in result["prediction"]["spans"]],
                          [(0, 3), (8, 11)])
@@ -510,14 +539,12 @@ class HelpfulnessConversationTests(unittest.TestCase):
     def test_stage3_spacing_example_preserves_original_period(self) -> None:
         sentence = "supervision of Ph.D ."
         valid = '{"annotated_sentence":"<skill>supervision of Ph.D</skill> ."}'
-        self.assertEqual(skill_spans.parse_response("stage3", valid, sentence)["spans"],
+        self.assertEqual(skill_spans.parse_stage3_with_annotation(valid, sentence)[0]["spans"],
                          [{"text": "supervision of Ph.D", "start": 0, "end": 19}])
         with self.assertRaisesRegex(ValueError, "insertion or deletion"):
-            skill_spans.parse_response(
-                "stage3",
-                '{"annotated_sentence":"<skill>supervision of Ph.D.</skill>"}',
+            skill_spans.parse_stage3_with_annotation('{"annotated_sentence":"<skill>supervision of Ph.D.</skill>"}',
                 sentence,
-            )
+            )[0]
 
     def test_three_round_history_and_stage3_prediction(self) -> None:
         prompt = self.prompt_record()

@@ -2,7 +2,7 @@
 
 `code/demo_retrieval/` 不依赖 TRF 词表、TRF 向量或聊天客户端。它读取 `idx`、`sentence` JSON 数组、`{idx: embedding}` PKL 和 `selected/decisions.jsonl`，只让 `accepted`、`negative` 进入示例池。查询集中的其他字段一律丢弃。`span_f1`、`span_jaccard` 还读取同一自标注运行的 `aggregated/uncertainty_audit.jsonl`。
 
-原始输入模式只需 `--example-set` 与 `--test-set` 两个文件路径。向量从 `output/context_embeddings/<JSON 文件名>.pkl` 自动查找。决策从 `output/self_annotator/*/selected/decisions.jsonl` 中选择：只考虑当前格式的自标注运行，状态须为 `completed`，全部决策 idx 和句子须与示例集一致，然后选完成时间最新者；同一时间按运行目录名确定顺序。没有匹配运行时报错。可用 `--decisions`、`--demo-embeddings`、`--query-embeddings` 显式指定路径。显式指定决策时也校验其所属运行的清单。跨度规则的审计默认取所选决策的同一运行目录，也可用 `--uncertainty-audit` 覆盖。离线入口的 JSON 输出和快照 `manifest.json` 都记录实际路径。
+原始输入模式只需 `--example-set` 与 `--test-set` 两个文件路径。向量从 `output/context_embeddings/<JSON 文件名>.pkl` 自动查找。决策从 `output/self_annotator/*/selected/decisions.jsonl` 中选择：只考虑当前格式的自标注运行，状态须为 `completed`，全部决策 idx 和句子须与示例集一致，然后选完成时间最新者；同一时间按运行目录名确定顺序。没有匹配运行时报错。可用 `--decisions`、`--demo-embeddings`、`--query-embeddings` 显式指定路径。自动选择和显式指定的决策都要通过文件摘要、数据集标识及记录编号校验。跨度规则默认使用同一运行中的审计文件。通过 `--uncertainty-audit` 指定副本时，文件内容必须与清单中记录的 SHA-256 一致。离线入口的 JSON 输出和快照 `manifest.json` 都记录实际路径。
 
 自动查找不会生成缺失产物。句子向量程序 `code/embedding/embed_sentences.py --input <JSON>` 默认写到上述目录，也支持 `--output <PKL>`。自标注脚本 `scripts/self_annotator/run.ps1 -InputPath <JSON> -RunId <ID>` 默认写入 `output/self_annotator/<ID>/`；改变其配置里的 `output.runs_root` 后，公共检索不会自动扫描新根目录，需显式指定 `--decisions`。PKL 不保存原句，无法识别同名 JSON 内容变化造成的旧向量；修改句子后应重新生成向量。
 
@@ -30,6 +30,6 @@ python .\code\trf_inference\preview.py --run-id trf-preview @shared `
   --trf-embeddings output/context_embeddings/skill-annotations_trf.pkl --limit 1
 ```
 
-快照目录含 `manifest.json`（数据结构与排序规则、参数、输入来源、查询数、向量维度）、`records.json`（完整查询集和两层检索结果）、`selected_vectors.json`（每个入选示例的一份归一化向量）。创建时须指定新检索 ID。已有快照通过 `--retrieval-input` 复用。入选示例的句子、伪标注和向量都随快照固定。快照模式不重新加载决策或句子向量，也不混传原始检索输入参数；仍须提供 `--test-set`，程序逐条比较全部查询的 idx 和句子。省略的检索参数继承快照值，显式冲突、结构错误、示例关系不一致或向量异常都会报错。`--limit` 在完整查询校验后用于分支预览或推理。
+快照目录含 `manifest.json`（数据结构与排序规则、参数、输入来源、查询数、向量维度）、`records.json`（完整查询集和两层检索结果）、`selected_vectors.json`（每个入选示例的一份归一化向量）。创建时须指定新检索 ID。当前格式的快照通过 `--retrieval-input` 复用。旧结构的快照保留归档，请用新检索 ID 从当前格式的自标注决策重新生成。入选示例的句子、伪标注和向量都随快照固定。快照模式不重新加载决策或句子向量，也不混传原始检索输入参数；仍须提供 `--test-set`，程序逐条比较全部查询的 idx 和句子。省略的检索参数继承快照值，显式冲突、结构错误、示例关系不一致或向量异常都会报错。`--limit` 在完整查询校验后用于分支预览或推理。
 
 Python 接口：`demo_retrieval.core.load_inputs(paths, ranking_rule=...)`、`retrieve(query, inputs, neighbors=50, examples=16)`、`demo_retrieval.snapshot.save_snapshot(...)`、`load_snapshot(snapshot_dir, test_set, ...)`。`demo_retrieval.runtime.resolve_retrieval(project_root, args)` 为两个运行器提供统一的原始/快照视图。TRF 只在公共结果的副本上匹配 TRF 词；Helpfulness 使用其中的伪标注构造示例答案。

@@ -8,6 +8,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence, TypeVar
 
+from common.reflection_render import normalized_usage
+
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -84,12 +86,9 @@ def _usage_value(usage: Any) -> dict[str, int]:
     cached = _object_value(details, "cached_tokens")
     if cached is None:
         cached = _object_value(usage, "cached_tokens", 0)
-    return {
-        "prompt_tokens": int(_object_value(usage, "prompt_tokens", 0) or 0),
-        "completion_tokens": int(_object_value(usage, "completion_tokens", 0) or 0),
-        "total_tokens": int(_object_value(usage, "total_tokens", 0) or 0),
-        "cached_tokens": int(cached or 0),
-    }
+    counts = {key: _object_value(usage, key) for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
+    counts["cached_tokens"] = cached
+    return normalized_usage({key: value for key, value in counts.items() if value is not None})
 
 
 def _safe_error_text(error: BaseException, api_key: str) -> str:
@@ -241,7 +240,10 @@ class QwenClient:
             )
         content = _object_value(message, "content", "") or ""
         usage = _object_value(response, "usage")
-        usage_value = _usage_value(usage)
+        try:
+            usage_value = _usage_value(usage)
+        except ValueError as error:
+            raise QwenRequestError(str(error), attempts=attempts, retriable=False) from error
         return {
             "content": content,
             "finish_reason": _object_value(choice, "finish_reason"),

@@ -15,7 +15,8 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header
+from tests.run_fixtures import header, publish_results
+from common.skill_spans import PARSER_VERSION
 from common.run_contract import RUN_SCHEMA
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from fusion_agent import runner
@@ -71,6 +72,9 @@ class FusionTests(unittest.TestCase):
             {"idx": idx, "status": "complete" if value is not None else "format_error"}
             for idx, value in zip(indices, values, strict=True)])
 
+        if (root / "manifest.json").exists():
+            publish_results(root)
+
     def settings(self, name):
         return {
             "model": {"name": name, "enable_thinking": False, "structured_output": True},
@@ -84,7 +88,7 @@ class FusionTests(unittest.TestCase):
             atomic_write_json(root / "manifest.json", {
                 **header(branch=branch), "run_id": root.name,
                 "provider": {"resolved": "openai" if branch == "trf" else "qwen"},
-                "compatibility": self.settings(branch + "-model"),
+                "compatibility": {**self.settings(branch + "-model"), "parser_version": PARSER_VERSION},
             })
             self.write_predictions(root, values)
             self.configure(branch, root)
@@ -96,10 +100,9 @@ class FusionTests(unittest.TestCase):
             "sources": {branch: {"path": "unavailable/baseline"}},
             "provider": {"resolved": "qwen"},
         }
-        if mode == "multi_sample":
-            manifest["sampling_version"] = f"skill-{branch}-multi-sample"
         atomic_write_json(root / "manifest.json", manifest)
         self.write_predictions(root / (mode + "_all"), values)
+        publish_results(root)
         return root
 
     def interaction(self, trf, helpfulness):
@@ -116,6 +119,7 @@ class FusionTests(unittest.TestCase):
         atomic_write_jsonl(root / "statuses.jsonl", [
             {"idx": idx, "status": "complete" if value is not None else "skipped_source_invalid"}
             for idx, value in enumerate(trf, 1)])
+        publish_results(root)
         return root
 
     def run_agent(self, *options, run_id="one"):
@@ -169,8 +173,7 @@ class FusionTests(unittest.TestCase):
                     self.assertEqual(source["mode"], mode)
                     self.assertEqual(source["path"], str(roots[branch][mode].resolve()))
                     self.assertEqual(source["run_id"], roots[branch][mode].name)
-                    if mode == "multi_sample":
-                        self.assertEqual(source["sampling_version"], f"skill-{branch}-multi-sample")
+                    self.assertNotIn("sampling_version", source)
                 expected = {"inference": "trf-model", "bidirectional": "trf_both"}.get(
                     trf, f"trf_{trf}")
                 self.assertEqual(manifest["settings"]["model"]["name"], expected)
@@ -267,6 +270,7 @@ class FusionTests(unittest.TestCase):
         self.configure("trf", root)
         atomic_write_jsonl(root / "multi_sample_all/statuses.jsonl",
                            [{"idx": 1, "status": "pending"}])
+        publish_results(root)
         record, = self.preview_records()
         self.assertIsNone(record["predictions"]["trf"])
         self.assertEqual(record["source_statuses"]["trf"], "pending")
@@ -331,6 +335,7 @@ class FusionTests(unittest.TestCase):
     def test_qwen_overrides_and_bad_tag_do_not_trigger_second_stage(self):
         path = self.project / self.paths["trf"] / "manifest.json"
         atomic_write_json(path, {**load_json(path), "provider": {"resolved": "qwen"}})
+        publish_results(path.parent)
         self.client.chat.return_value = response("Use <skill>SQL and SQL in data analysis .")
         self.run_agent("--temperature", "0.25", "--max-tokens", "123", "--model", "other")
         self.credentials.assert_called_once_with("qwen")
@@ -481,8 +486,51 @@ class FusionTests(unittest.TestCase):
                      [{"idx": 1, "status": "complete", "error": "broken"}],
                      [{"idx": 1, "status": "unknown"}], [{"idx": 1}], [{"idx": "1"}]):
             atomic_write_jsonl(path, rows)
+            publish_results(path.parent)
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 self.run_agent()
+        self.credentials.assert_not_called()
+
+    def test_source_run_identity_checked_for_both_experts(self):
+        for branch in ("trf", "helpfulness"):
+            path = self.project / self.paths[branch] / "manifest.json"
+            saved = load_json(path)
+            for field in ("run_id", "parser_version", "prompt_version"):
+                broken = load_json(path)
+                if field == "run_id":
+                    broken.pop(field)
+                else:
+                    broken["compatibility"][field] = "retired"
+                atomic_write_json(path, broken)
+                with self.subTest(branch=branch, field=field), self.assertRaises(ValueError):
+                    self.run_agent()
+                self.assertFalse(self.root.exists())
+                atomic_write_json(path, saved)
+        self.credentials.assert_not_called()
+
+    def test_replaced_expert_results_are_rejected_before_freezing(self):
+        for mode in ("inference", "multi_sample", "self_reflection", "bidirectional"):
+            for name in ("predictions.jsonl", "statuses.jsonl"):
+                with self.subTest(mode=mode, name=name):
+                    self.baselines([prediction(FIRST)], [prediction(SECOND)])
+                    root = self.project / self.paths["trf"]
+                    directory = root
+                    if mode == "bidirectional":
+                        root = self.interaction([prediction(FIRST)], [prediction(SECOND)])
+                        directory = root / "trf" if name == "predictions.jsonl" else root
+                    elif mode != "inference":
+                        root = self.enhanced("trf", mode, [prediction(FIRST)])
+                        directory = root / (mode + "_all")
+                    self.configure("trf", root)
+                    row, = read_jsonl(directory / name)
+                    if name == "predictions.jsonl":
+                        row["prediction"] = prediction(SECOND)
+                    else:
+                        row["error"] = None
+                    atomic_write_jsonl(directory / name, [row])
+                    with self.assertRaisesRegex(ValueError, "Published result"):
+                        self.run_agent()
+                    self.assertFalse(self.root.exists())
         self.credentials.assert_not_called()
 
     def test_invalid_source_data_fails_before_any_call(self):
@@ -494,6 +542,7 @@ class FusionTests(unittest.TestCase):
                      [{**row, "prediction": invalid}], [{**row, "prediction": None}],
                      [{**row, "prediction": prediction(SHORT, LONG)}], [{**row, "idx": 7}]]:
             atomic_write_jsonl(file, rows)
+            publish_results(file.parent)
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 self.run_agent()
         self.credentials.assert_not_called()
@@ -503,16 +552,69 @@ class FusionTests(unittest.TestCase):
         path = self.project / self.paths["helpfulness"] / "predictions.jsonl"
         first, second = read_jsonl(path)
         atomic_write_jsonl(path, [first, {**second, "sentence": SENTENCE + " "}])
+        publish_results(path.parent)
         with self.assertRaisesRegex(ValueError, "sentences differ idx=2"):
             self.run_agent("--limit", "1")
+        self.credentials.assert_not_called()
+
+    def test_rejects_legacy_fields_inside_persisted_request_settings(self):
+        for branch, root in self.paths.items():
+            path = self.project / root / "manifest.json"
+            saved = load_json(path)
+            for block, key in (("model", "prompt_version"), ("generation", "prompt_version"),
+                               ("model", "provider")):
+                with self.subTest(branch=branch, block=block, key=key):
+                    mixed = deepcopy(saved)
+                    mixed["compatibility"][block][key] = "qwen" if key == "provider" else "old"
+                    atomic_write_json(path, mixed)
+                    with self.assertRaises(ValueError):
+                        self.run_agent()
+                    self.assertFalse(self.root.exists())
+                    atomic_write_json(path, saved)
+        self.credentials.assert_not_called()
+
+    def test_resume_rejects_mixed_checkpoint_formats_before_repairs(self):
+        self.run_agent()
+        self.credentials.reset_mock()
+        path = self.root / "checkpoints.jsonl"
+        original, = read_jsonl(path)
+        for change in ("checkpoint", "attempt", "content", "prediction", "reconstruction"):
+            with self.subTest(change=change):
+                row = deepcopy(original)
+                attempt = row["attempts"][0]
+                if change == "checkpoint":
+                    row["prompt_version"] = "old"
+                elif change == "attempt":
+                    attempt["prompt_version"] = "old"
+                elif change == "content":
+                    attempt["content"] = json.dumps({"annotated_sentence": SENTENCE, "has_skill": 0})
+                elif change == "prediction":
+                    row["prediction"] = prediction(FIRST)
+                else:
+                    attempt["reconstruction"] = {}
+                atomic_write_jsonl(path, [row])
+                before = {p: p.read_bytes() for p in self.root.iterdir()}
+                with self.assertRaisesRegex(ValueError, "idx=1"):
+                    self.run_agent("--resume")
+                self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
+                # Also exercise the semantic checks independently of the checksum.
+                from common.run_contract import bind_checkpoint
+                row.pop("checkpoint_sha256")
+                header = load_json(self.root / "manifest.json")
+                atomic_write_jsonl(path, [bind_checkpoint(row, header["config_sha256"])])
+                before = {p: p.read_bytes() for p in self.root.iterdir()}
+                with self.assertRaisesRegex(ValueError, "idx=1"):
+                    self.run_agent("--resume")
+                self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
         self.credentials.assert_not_called()
 
     def test_obsolete_resume_rejected_before_any_request(self):
         self.run_agent()
         manifest = self.root / "manifest.json"
-        atomic_write_json(manifest, {**load_json(manifest), "schema_version": 1})
-        with self.assertRaisesRegex(ValueError, "Incompatible fusion run"):
-            self.run_agent("--resume")
+        for version in range(1, RUN_SCHEMA):
+            atomic_write_json(manifest, {**load_json(manifest), "schema_version": version})
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "Incompatible fusion run"):
+                self.run_agent("--resume")
         self.assertEqual(self.client.chat.call_count, 1)
 
     def test_powershell_launches_real_preview_in_temporary_project(self):

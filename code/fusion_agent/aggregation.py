@@ -1,6 +1,7 @@
 """Align the two published answers without merging or ranking them."""
 
-from bidirectional_interaction.prompts import BRANCHES, require
+from common.io_utils import require
+from bidirectional_interaction.prompts import BRANCHES
 
 
 def aligned_records(results):

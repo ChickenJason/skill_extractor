@@ -13,6 +13,8 @@
 | `config/self_annotator_gpt6_sol.json` | `gpt-6-sol` | `skill_annotation_gpt.txt` | 严格 JSON Schema |
 | `config/self_annotator_gpt6_sol_minimal.json` | `gpt-6-sol` | `skill_annotation_minimal.txt` | 严格 JSON Schema |
 
+四份配置通过 `defaults` 引用同目录的 [annotation_defaults.json](../../config/annotation_defaults.json)。公共文件包含数据、采样、聚合、输出和通用模型设置。各配置指定服务商、模型名、响应约束与模板。加载时先读取公共值，再用当前配置覆盖同名字段。自定义配置也可以直接提供全部字段。运行清单保存展开后的实际设置。
+
 模板位于 `code/self_annotator/prompt_template/`。GPT 两份标准配置共用同一模板。极简模板要求保留动作及必要的对象或补足语，仅在各跨度可独立表达含义时拆分并列技能。
 
 GPT 配置同时启用 `model.structured_output=true` 和 `model.strict_schema=true`。请求发送 `response_format.type="json_schema"`、`strict=true`，只允许一个必填字符串字段 `annotated_sentence`，禁止额外字段。配置冲突、接口不支持或模型拒绝都会显式失败，不会退回 JSON mode。原始响应的 `response_format` 字段记录请求格式；模型拒绝记录为不可重试的失败样本。
@@ -74,9 +76,11 @@ GPT 配置同时启用 `model.structured_output=true` 和 `model.strict_schema=t
 
 主入口在同一进程内完成采样、解析、聚合和选择。每次启动都会加载模板并校验占位符，恢复时还核对原始输入和冻结提示词的哈希。只有待采样的句子需要模型凭据。
 
-- 每个 `idx` 以原始响应文件中的最后一条记录为准。采样未完成的句子仍整句重试五次。响应变化后，只对相关句子重新解析、聚合和选择。程序按 `idx` 合并结果，原子更新输出文件及汇总。
-- `manifest.json` 的 `postprocessing` 保存解析器标识、各句响应摘要、文件大小和修改时间，以及上次验证结果。整次运行已完成且文件未变化时，恢复直接返回该结果。缺失派生文件时从已有数据重建相应阶段。
-- 通过校验后，若首次执行在采样完成后中断，可从原始回复重建后续阶段。独立检查可使用 `validator.py`。
+- 每条响应都要与运行 ID、模型、冻结原句、提示词和五个采样位置匹配。每个 `idx` 取同一运行中最后一次合法重试的结果。独立解析的 `--input` 必须与本运行的原始回答内容相同。采样未完成的句子仍整句重试五次。响应变化后，只对相关句子重新解析、聚合和选择。程序按 `idx` 合并结果，原子更新输出文件及汇总。
+- `manifest.json` 的 `postprocessing` 保存解析器标识、各句响应摘要、JSONL 与 `selected/annotations.json` 的内容摘要、各 `summary.json` 的大小和修改时间，以及上次验证结果。运行完成后，只有文件未变化，且解析、共识、不确定性审计、决策与正式标注的五项发布摘要均匹配时，恢复才会直接返回缓存结果。缺失派生文件时从已有数据重建相应阶段。
+- 单独运行 `parse_answers.py` 或 `consensus.py` 时，若新内容改变，程序先撤销下游结果的发布摘要及缓存，保留原文件。请依次执行后续聚合和选择，或在主入口使用 `-Resume`。在重新发布前，检索和抽取会拒绝旧决策。内容一致的重算不会使已发布的决策失效。
+- `manifest.json` 用 `annotations_sha256` 校验正式标注。只读验证会先核对解析结果、共识和决策，再从 `decisions.jsonl` 的 `accepted` 和 `negative` 记录重建预期标注，逐条比对字段类型、内容和顺序。即使文件长度和修改时间相同，替换后的标注也不能命中缓存。
+- 通过校验后，若首次执行在采样完成后中断，可从原始回复重建后续阶段。独立检查可使用 `validator.py`。检索和抽取都会核对决策文件与清单中的摘要和数据集身份。显式指定的审计文件也须与已发布的内容一致。
 
 ## 输入、输出与离线验证
 
@@ -109,7 +113,7 @@ python .\code\self_annotator\validator.py `
 
 ## 离线重聚合
 
-已完成且采用当前格式的自标注运行可离线重聚合。提供含 `manifest.json` 和 `raw/responses.jsonl` 的来源目录并指定新 Run ID。
+已完成且采用当前格式的自标注运行可离线重聚合。提供含 `manifest.json`、`prompts/records.json` 和 `raw/responses.jsonl` 的来源目录并指定新 Run ID。
 
 ```powershell
 .\scripts\self_annotator\run.ps1 `

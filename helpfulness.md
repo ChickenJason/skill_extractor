@@ -96,4 +96,8 @@ $helpfulnessParams = @{
 
 离线 `preview.py` 和新运行目录内的 `prompts/records.json` 保存阶段 1、2 的固定提示词，以及阶段 3 含 `<score from Stage 2>`、`<reason from Stage 2>` 占位符的**模板**。这份快照用于预览和 `--resume` 一致性检查，不能当作阶段 3 实际发送的提示词。恢复时还校验使用本次评分和理由渲染的模板。正文或快照变化需要新 Run ID。恢复比较允许检索浮点分数约 `1e-12` 内的数值漂移，仍严格核对示例顺序、句子、伪标注及提示词内容。
 
+恢复时，根据本次实际示例和固定评分占位符校验动态提示词的拼接方式。对于已执行到第三阶段的请求，还会从保存的第二阶段回答重建评分和理由，核对当时发送的完整提示词。仅修改本次没有使用的无示例文案，不会阻止包含示例的运行继续。
+
 在线运行时，`attempts.jsonl` 每次尝试会记录 `stage3_prompt`；只有到达阶段 3 时它才有实际文本。`prompts.jsonl` 的 `prompts.stage3` 取当前尝试中实际发送的文本；尚未到达阶段 3（包括阶段 1、2 失败或尚未执行）时为 `null`。`process.jsonl` 保存三轮原始响应和解析结果，`predictions.jsonl` 保存最终跨度或 `null`，`statuses.jsonl` 保存状态与错误，`summary.json` 和 `manifest.json` 保存整次运行信息。按 `--resume` 重试失败查询时，从阶段 1 重走三轮，并以最新尝试更新这些逐句结果。
+
+[公共导出逻辑](code/common/inference_outputs.py)在 `manifest.json` 的 `results_sha256` 中记录每份逐句结果的摘要。下游核对所用文件，并按 `published_prompt_hashes` 检查选中句子的实际提示词。若导出中断，请从原运行的 `attempts.jsonl` 恢复后再启动下游。

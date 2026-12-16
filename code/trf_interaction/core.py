@@ -6,11 +6,11 @@ from copy import deepcopy
 import json
 from typing import Any
 
+from common.run_contract import STAGES
 from common.skill_prompts import TRF_STAGE3_BOUNDARY_GUIDANCE
 
 VARIANTS = ("evidence", "evidence_answer", "self_reflection")
 SCOPES = ("all", "disagree")
-STAGES = ("stage1", "stage2", "stage3")
 
 
 def span_keys(prediction: dict[str, Any]) -> list[tuple[int, int, str]]:

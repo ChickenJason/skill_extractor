@@ -11,6 +11,7 @@ from tests.test_bidirectional_interaction import (
 from bidirectional_interaction import checkpoints, state
 from common import skill_spans
 from common.io_utils import append_jsonl, load_json, read_jsonl
+from common.run_contract import bind_checkpoint
 from self_annotator import parse_answers
 
 
@@ -121,6 +122,28 @@ def test_corrupt_committed_update_fails_before_writes_or_requests(setup, monkeyp
     assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
 
 
+@pytest.mark.parametrize("fault", ["span", "foreign", "usage"])
+def test_bound_invalid_branch_log_is_never_published(setup, monkeypatch, fault):
+    root = interrupt_after(setup, monkeypatch, 1)
+    path = root / checkpoints.UPDATES
+    event, = read_jsonl(path)
+    event.pop("checkpoint_sha256")
+    identity = load_json(root / "manifest.json")["config_sha256"]
+    if fault == "span":
+        event["result"]["prediction"] = {
+            "has_skill": True, "spans": [{"text": "SQL", "start": False, "end": 3}]}
+    elif fault == "usage":
+        event["result"]["usage"]["total_tokens"] = -1
+    else:
+        identity = "b" * 64
+    path.write_text(json.dumps(bind_checkpoint(event, identity)) + "\n", encoding="utf-8")
+    monkeypatch.setattr(runner, "require_credentials", lambda *_: pytest.fail("unexpected request"))
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError):
+        runner.run(args(None, "--resume"))
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
 def test_log_recovery_after_concurrent_partial_failure_preserves_usage(setup, monkeypatch):
     roots, clients, factory, _ = setup
     clients["trf"].actions[1] = {"content": "bad", "usage": {"total_tokens": 23}}
@@ -154,3 +177,16 @@ def test_stage3_scans_tags_only_once(source, model, expected, monkeypatch):
         prediction, audit, _ = skill_spans.parse_stage3_with_annotation(content, "Use SQL" + source)
     assert scans.call_count == 1 and audit["status"] == expected
     assert prediction["spans"] == [{"text": "SQL", "start": 4, "end": 7}]
+
+
+def test_earlier_valid_round_cannot_undo_a_completed_run(setup, monkeypatch):
+    _, _, factory, calls = setup
+    root = interrupt_after(setup, monkeypatch, 2)
+    path = root / "checkpoints.jsonl"
+    initial = path.read_bytes()
+    assert runner.run(args(None, "--resume"), client_factory=factory)["status"] == "completed"
+    path.write_bytes(initial)
+    calls.clear()
+    with pytest.raises(ValueError, match="checkpoint progress"):
+        runner.run(args(None, "--resume"), client_factory=factory)
+    assert path.read_bytes() == initial and not calls

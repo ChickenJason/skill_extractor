@@ -12,9 +12,10 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from self_annotator.config import load_config  # noqa: E402
 from common.io_utils import (  # noqa: E402
     SelfAnnotationRunPaths, atomic_write_json, atomic_write_jsonl, build_self_annotation_run_paths,
-    load_json, read_jsonl, resolve_project_path, sha256_json,
+    load_json, read_jsonl, resolve_project_path, sha256_file, sha256_json,
 )
 from self_annotator import ask_qwen, consensus, parse_answers, selection  # noqa: E402
 from self_annotator.generate_prompts import (  # noqa: E402
@@ -22,6 +23,7 @@ from self_annotator.generate_prompts import (  # noqa: E402
     load_prompt_template,
     validate_records,
 )
+from self_annotator.records import ARTIFACTS, frozen_records  # noqa: E402
 from self_annotator.validator import validate_outputs  # noqa: E402
 
 
@@ -39,7 +41,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _file_stamps(paths: SelfAnnotationRunPaths) -> dict:
-    """Identify completed artifacts without reopening full response and audit files."""
+    """Identify cached projections and verify the source log even after a same-size replacement."""
     stamps = {}
     for directory, names in (
         (paths.raw, ("responses.jsonl", "summary.json")),
@@ -52,7 +54,8 @@ def _file_stamps(paths: SelfAnnotationRunPaths) -> dict:
                 stat = (directory / name).stat()
             except FileNotFoundError:
                 continue
-            stamps[f"{directory.name}/{name}"] = [stat.st_size, stat.st_mtime_ns]
+            stamps[f"{directory.name}/{name}"] = (sha256_file(directory / name)
+                                                if name != "summary.json" else [stat.st_size, stat.st_mtime_ns])
     return stamps
 
 
@@ -100,7 +103,9 @@ def _publish(paths, manifest, latest, cache, stamps, sampled=None):
     parse_all = not current("parsed/samples.jsonl")
     if changed or parse_all:
         if latest is None:
-            latest = ask_qwen.load_latest_query_records(paths.raw / "responses.jsonl")
+            latest = ask_qwen.load_latest_query_records(
+                paths.raw / "responses.jsonl", manifest, frozen_records(paths.root, manifest),
+            )
         dirty = indexes if parse_all else changed
         fresh = parse_answers.parse_raw_records([latest[idx] for idx in sorted(dirty)])
         parsed = _merge(parsed_path, fresh, dirty, indexes)
@@ -142,7 +147,6 @@ def _publish(paths, manifest, latest, cache, stamps, sampled=None):
             annotation_schema=compatibility["annotation_schema"], consensus_schema=compatibility["consensus_schema"],
             dataset_id=compatibility["dataset_id"], source_sha256=compatibility["input_sha256"],
         )
-        result = validate_outputs(paths, manifest)
     else:
         if not current("selected/summary.json"):
             selection.write_selection_summary(
@@ -150,12 +154,18 @@ def _publish(paths, manifest, latest, cache, stamps, sampled=None):
                 read_jsonl(paths.selected / "decisions.jsonl"),
                 compatibility["annotation_schema"], compatibility["consensus_schema"],
             )
-        result = cache["result"]
 
+    files = _file_stamps(paths)
+    hashes = {key: files[name] for key, name in ARTIFACTS.items()}
+    if changed or select_all or any(manifest.get(k) != v for k, v in hashes.items()):
+        manifest.update(hashes)
+        result = validate_outputs(paths, manifest)
+    else:
+        result = cache["result"]
     manifest["postprocessing"] = {
         "parser_version": parse_answers.PARSER_VERSION,
         "responses": fingerprints,
-        "files": _file_stamps(paths),
+        "files": files,
         "result": result,
     }
     atomic_write_json(paths.manifest, manifest)
@@ -164,7 +174,7 @@ def _publish(paths, manifest, latest, cache, stamps, sampled=None):
 
 def run(args: argparse.Namespace) -> dict[str, object]:
     config_path = resolve_project_path(PROJECT_ROOT, args.config).resolve()
-    value = load_json(config_path)
+    value = load_config(config_path)
     input_path = resolve_project_path(PROJECT_ROOT, args.input or value["input"]).resolve()
     if args.limit is not None and args.limit < 0:
         raise ValueError("--limit must be non-negative")
@@ -200,12 +210,18 @@ def run(args: argparse.Namespace) -> dict[str, object]:
     if args.resume:
         previous = ask_qwen.load_resume_manifest(paths, compatibility, config)
         cache = previous.get("postprocessing", {})
-        if cache.get("parser_version") != parse_answers.PARSER_VERSION:
+        if (not isinstance(cache, dict) or cache.get("parser_version") != parse_answers.PARSER_VERSION
+                or not isinstance(cache.get("files"), dict) or not isinstance(cache.get("responses"), dict)
+                or not isinstance(cache.get("result"), dict)
+                or len(cache["responses"]) != compatibility["selected_count"]
+                or "raw/responses.jsonl" not in cache["files"]
+                or any(name not in cache["files"] for name in ARTIFACTS.values())
+                or cache["result"].get("decisions_sha256") != cache["files"]["selected/decisions.jsonl"]):
             cache = {}
         stamps = _file_stamps(paths)
         if previous["status"] == "completed" and cache:
             saved = cache["files"]
-            if saved == stamps:
+            if saved == stamps and all(previous.get(k) == stamps[name] for k, name in ARTIFACTS.items()):
                 return cache["result"]
             if saved.get("raw/responses.jsonl") == stamps.get("raw/responses.jsonl"):
                 return _publish(paths, previous, None, cache, stamps)

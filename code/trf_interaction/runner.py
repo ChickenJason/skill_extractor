@@ -15,31 +15,32 @@ if str(PROJECT_ROOT / "code") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
 from common.io_utils import (  # noqa: E402
-    append_jsonl, atomic_write_json, atomic_write_jsonl, load_json, read_jsonl,
+    append_jsonl, atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, require,
     resolve_project_path, utc_now, validate_run_id,
 )
 from common.qwen_runtime import (  # noqa: E402
-    apply_resolved_provider, create_client, require_credentials,
-    require_resume_provider, resolve_provider,
+    apply_resolved_provider, check_resume_request, inherited_request, create_client, require_credentials, require_resume_provider,
+    validate_settings,
 )
-from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction  # noqa: E402
+from common.skill_spans import PARSER_VERSION, canonical_prediction, parse_response_with_reconstruction  # noqa: E402
 from common.reflection_checkpoints import publish_groups  # noqa: E402
 from common.reflection_render import empty_usage  # noqa: E402
-from common.run_contract import RUN_SCHEMA, check_prompts, prompt_hashes, require_run  # noqa: E402
-from trf_interaction.AskQwen_interaction import run_stage4  # noqa: E402
+from common.reflection_state import validate_reflection_metadata  # noqa: E402
+from common.run_contract import (  # noqa: E402
+    REFLECTION_CHECKPOINT, RUN_SCHEMA, bind_checkpoint, check_identity, check_prompts,
+    checked_checkpoint, checkpoint_identity, prompt_hashes, publish_result, require_run, track_attempts,
+)
+from trf_interaction.AskQwen_interaction import check_stage4_response, run_stage4  # noqa: E402
 from trf_interaction.reflection_runner import run_mixed_reflections  # noqa: E402
 from trf_interaction.core import (  # noqa: E402
     VARIANTS, changed_spans, cohort, groups, prompt_record,
     schedule, source_errors,
 )
 from trf_interaction.reflection import (  # noqa: E402
-    CHECKPOINT_VERSION, template_material,
+    template_material,
     freeze_prompts, prepare_group_states, has_errors,
-    validate_reflection_manifest,
 )
-from trf_interaction.sources import (  # noqa: E402
-    freeze_sources, require, validate_generation, validate_snapshot,
-)
+from trf_interaction.sources import freeze_sources, validate_snapshot  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -106,17 +107,15 @@ def _path(value: str) -> Path:
 
 def _validate_settings(settings: dict[str, Any], sources: dict[str, Any]) -> None:
     groups(settings["variant"], settings["scope"])
-    reflects = settings["variant"] in ("all", "self_reflection")
+    reflects = settings["variant"] == "all"
     rounds = settings.get("reflection_rounds")
     require((type(rounds) is int and rounds >= 0) if reflects else rounds is None,
             "Invalid reflection round configuration")
-    if settings["variant"] != "self_reflection" or settings["scope"] != "all":
-        require("helpfulness" in sources, "Selected groups require a Helpfulness source")
-    validate_generation(settings["model"], settings["generation"])
+    require("helpfulness" in sources, "Selected groups require a Helpfulness source")
+    validate_settings(settings)
 
 
-def _prepare(args: argparse.Namespace, *, preview: bool = False):
-    validate_run_id(args.run_id)
+def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
     for name in ("limit", "max_tokens"):
         require(getattr(args, name) is None or getattr(args, name) > 0, f"--{name} must be positive")
     require(args.reflection_rounds is None or type(args.reflection_rounds) is int
@@ -125,13 +124,11 @@ def _prepare(args: argparse.Namespace, *, preview: bool = False):
     root = (base / ".previews" if preview else base) / args.run_id
     if args.resume:
         require(not preview, "Offline preview does not accept --resume")
-        manifest = load_json(root / "manifest.json")
-        require_run(manifest, "trf_interaction", "trf")
-        require(manifest.get("parser_version") == PARSER_VERSION
-                and manifest.get("run_id") == args.run_id, "Incompatible interaction manifest")
+        manifest = require_run(saved_manifest, "trf_interaction", "trf")
+        require(manifest["run_id"] == args.run_id, "Incompatible interaction manifest")
         settings = manifest["settings"]
         if settings["variant"] == "all":
-            validate_reflection_manifest(manifest, mixed=True)
+            validate_reflection_metadata(manifest, mixed=True)
         snapshot = load_json(root / "input_snapshot.json")
         validate_snapshot(snapshot)
         _validate_settings(settings, snapshot["sources"])
@@ -139,13 +136,7 @@ def _prepare(args: argparse.Namespace, *, preview: bool = False):
                 and manifest.get("retrieval") == snapshot["parameters"]
                 and settings["limit"] == snapshot["limit"]
                 and settings == snapshot.get("interaction_settings"), "Manifest differs from frozen inputs")
-        for name in ("variant", "scope", "limit", "reflection_rounds"):
-            requested = getattr(args, name)
-            require(requested is None or requested == settings[name], f"Resume {name} conflicts with snapshot")
-        for name, saved in (("model", settings["model"]["name"]),
-                            ("max_tokens", settings["generation"]["max_tokens"])):
-            require(getattr(args, name) is None or getattr(args, name) == saved,
-                    f"Resume {name} conflicts with snapshot")
+        check_resume_request(args, settings, "variant", "scope", "reflection_rounds")
         for arg, branch in ((args.trf_run, "trf"), (args.helpfulness_run, "helpfulness")):
             require(arg is None or str(_path(arg)) == snapshot["sources"].get(branch, {}).get("path"),
                     "Resume source path conflicts with frozen source")
@@ -166,23 +157,20 @@ def _prepare(args: argparse.Namespace, *, preview: bool = False):
         )
         reflection_states = prepare_group_states(
             root, snapshot["records"], [g for g in selected_groups if g.startswith("self_reflection_")],
-            settings["reflection_rounds"], resume_manifest=manifest,
+            settings["reflection_rounds"], manifest, resume=True,
         )
-        return root, snapshot, manifest, reflection_states
+        if not reflection_states:
+            check_identity(manifest)
+        return root, snapshot, manifest, reflection_states, prepared
     if root.exists():
         raise FileExistsError(f"Run ID already exists: {root}. Use --resume or a new run-id.")
     snapshot = freeze_sources(_path(args.trf_run), _path(args.helpfulness_run) if args.helpfulness_run else None,
                               limit=args.limit)
     inherited = snapshot["sources"]["trf"]["manifest"]["compatibility"]
-    model, generation = deepcopy(inherited["model"]), deepcopy(inherited["generation"])
-    if args.model is not None:
-        model["name"] = args.model
-    if args.max_tokens is not None:
-        generation["max_tokens"] = args.max_tokens
-    validate_generation(model, generation)
+    model, generation = inherited_request(inherited, args)
     variant = args.variant or "all"
-    rounds = (1 if args.reflection_rounds is None else args.reflection_rounds) if variant in ("all", "self_reflection") else None
-    settings = {"variant": variant, "scope": args.scope or ("all" if variant == "self_reflection" else "both"),
+    rounds = (1 if args.reflection_rounds is None else args.reflection_rounds) if variant == "all" else None
+    settings = {"variant": variant, "scope": args.scope or "both",
                 "limit": args.limit, "reflection_rounds": rounds, "model": model, "generation": generation}
     snapshot["interaction_settings"] = deepcopy(settings)
     _validate_settings(settings, snapshot["sources"])
@@ -199,7 +187,7 @@ def _prepare(args: argparse.Namespace, *, preview: bool = False):
     reflection_groups = [g for g in selected_groups if g.startswith("self_reflection_")]
     if reflection_groups:
         freeze_prompts(snapshot["records"], rounds or 0, reflection_groups)
-        manifest["reflection_checkpoint_version"] = CHECKPOINT_VERSION
+        manifest["reflection_checkpoint_version"] = REFLECTION_CHECKPOINT
         manifest["reflection_usage"] = {"usage_all_attempts": empty_usage(), "usage_requests": []}
     # Exclusive creation prevents accidental overwrite of another experiment.
     prepared_prompts = {g: [prompt_record(r, g) for r in snapshot["records"]]
@@ -207,6 +195,7 @@ def _prepare(args: argparse.Namespace, *, preview: bool = False):
     manifest.update(prompt_hashes(
         [prepared_prompts, template_material(snapshot["records"], rounds)], snapshot["records"],
     ))
+    manifest["config_sha256"] = checkpoint_identity(manifest)
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "input_snapshot.json", snapshot)
     atomic_write_json(root / "cohort.json", cohort(snapshot["records"], evidence_groups, 0))
@@ -214,26 +203,38 @@ def _prepare(args: argparse.Namespace, *, preview: bool = False):
         atomic_write_json(root / group / "prompts" / "records.json",
                           prepared_prompts[group])
         atomic_write_jsonl(root / group / "attempts.jsonl", [])
-    reflection_states = prepare_group_states(root, snapshot["records"], reflection_groups, rounds)
-    atomic_write_json(root / "manifest.json", manifest)
-    return root, snapshot, manifest, reflection_states
+    reflection_states = prepare_group_states(root, snapshot["records"], reflection_groups, rounds, manifest)
+    return root, snapshot, manifest, reflection_states, prepared_prompts
 
 
-def _attempts(root: Path, records: list[dict[str, Any]], group: str, reflection_rounds: int = 1):
+def _attempts(root: Path, records: list[dict[str, Any]], group: str, prompts, identity):
     attempts = read_jsonl(root / group / "attempts.jsonl")
     by_id = {r["idx"]: r for r in records}
     latest = {}
     for attempt in attempts:
         idx = attempt.get("idx")
+        checked_checkpoint(attempt, identity, group)
+        require(set(attempt) == {"idx", "created_at", "status", "messages", "responses", "parsed",
+                                 "prediction", "error", "reconstruction", "elapsed_ms"}
+                and type(attempt["elapsed_ms"]) is int and attempt["elapsed_ms"] >= 0
+                and all(isinstance(attempt[k], dict) and set(attempt[k]) == {"stage4"}
+                        for k in ("responses", "parsed")), f"{group}: invalid attempt fields idx={idx}")
         require(type(idx) is int and idx in by_id, f"{group}: unknown attempt idx")
         require(schedule(by_id[idx], group) == "pending", f"{group}: attempt for skipped query")
-        require(attempt.get("messages") == prompt_record(by_id[idx], group)["messages"],
+        require(attempt.get("messages") == prompts[idx]["messages"],
                 f"{group}: attempt history differs from frozen conversation")
         status = attempt.get("status")
         require(status in ("complete", "format_error", "request_error"), f"{group}: invalid attempt status")
-        raw = attempt.get("responses", {}).get("stage4")
-        parsed = attempt.get("parsed", {}).get("stage4")
+        raw = attempt["responses"]["stage4"]
+        parsed = attempt["parsed"]["stage4"]
+        if raw is not None:
+            try:
+                check_stage4_response(raw)
+            except ValueError as error:
+                raise ValueError(f"{group}: invalid response metadata idx={idx}") from error
         if status == "complete":
+            require(raw is not None, f"{group}: invalid response idx={idx}")
+            canonical_prediction(by_id[idx]["sentence"], attempt["prediction"])
             prediction, audit = parse_response_with_reconstruction("stage3", raw["content"], by_id[idx]["sentence"])
             require(attempt.get("prediction") == prediction and parsed == {**prediction, "reconstruction": audit}
                     and attempt.get("reconstruction") == audit and attempt.get("error") is None,
@@ -243,7 +244,7 @@ def _attempts(root: Path, records: list[dict[str, Any]], group: str, reflection_
                     and isinstance(attempt.get("error"), dict) and attempt["error"].get("stage") == "stage4",
                     f"{group}: invalid failed attempt")
             require((status == "request_error" and raw is None)
-                    or (status == "format_error" and isinstance(raw, dict) and isinstance(raw.get("content"), str)),
+                    or (status == "format_error" and raw is not None),
                     f"{group}: missing failed response")
         require(latest.get(idx, {}).get("status") != "complete", f"{group}: attempted a completed query again")
         latest[idx] = attempt
@@ -251,13 +252,13 @@ def _attempts(root: Path, records: list[dict[str, Any]], group: str, reflection_
 
 
 def _write_group(root: Path, records: list[dict[str, Any]], group: str,
-                 attempts: list[dict[str, Any]], latest: dict[int, Any], reflection_rounds: int = 1) -> dict[str, Any]:
+                 attempts: list[dict[str, Any]], latest: dict[int, Any], frozen, manifest) -> dict[str, Any]:
     predictions, prompts, statuses, process = [], [], [], []
     counts: Counter = Counter()
     changed_count = 0
     for record in records:
         idx = record["idx"]
-        prepared = prompt_record(record, group)
+        prepared = frozen[idx]
         attempt = latest.get(idx)
         status = attempt["status"] if attempt else prepared["scheduled_status"]
         baseline = record["trf"]["prediction"]
@@ -282,19 +283,19 @@ def _write_group(root: Path, records: list[dict[str, Any]], group: str,
                         "elapsed_ms": attempt["elapsed_ms"] if attempt else None,
                         "created_at": attempt["created_at"] if attempt else None,
                         "source_record": {"path": "../input_snapshot.json", "idx": idx}})
-    summary = _group_summary(records, group, attempts, counts, changed_count, reflection_rounds)
+    summary = _group_summary(records, group, attempts, counts, changed_count)
     for filename, rows in (("predictions.jsonl", predictions), ("prompts.jsonl", prompts),
                            ("statuses.jsonl", statuses), ("process.jsonl", process)):
-        atomic_write_jsonl(root / group / filename, rows)
+        publish_result(root, manifest, f"{group}/{filename}", rows)
     atomic_write_json(root / group / "summary.json", summary)
     return summary
 
 
-def _group_summary(records, group, attempts, counts, changed_count, reflection_rounds):
+def _group_summary(records, group, attempts, counts, changed_count):
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     requests, unknown_requests, client_ms = 0, 0, 0
     for attempt in attempts:
-        raw = attempt["responses"][attempt.get("stage", "stage4")]
+        raw = attempt["responses"]["stage4"]
         number = (raw if raw is not None else attempt["error"]).get("attempts")
         if type(number) is int and number >= 1:
             requests += number
@@ -302,15 +303,15 @@ def _group_summary(records, group, attempts, counts, changed_count, reflection_r
             unknown_requests += 1
         if raw is not None:
             for key in usage:
-                usage[key] += int(raw.get("usage", {}).get(key, 0) or 0)
-            client_ms += raw.get("latency_ms", 0) or 0
+                usage[key] += raw.get("usage", {}).get(key, 0)
+            client_ms += raw.get("latency_ms", 0)
     summary = {"updated_at": utc_now(), "expected_queries": len(records), "statuses": dict(counts),
-               "planned_logical_calls": cohort(records, [group], reflection_rounds)["planned_logical_calls"],
+               "planned_logical_calls": cohort(records, [group], 0)["planned_logical_calls"],
                "eligible_queries": sum(not source_errors(r, group) for r in records),
                "selected_queries": sum(schedule(r, group) == "pending" for r in records),
                "logical_calls_all_attempts": len(attempts), "client_request_attempts_known": requests,
                "calls_with_unknown_request_count": unknown_requests,
-               "successful_responses": sum(a["responses"][a.get("stage", "stage4")] is not None for a in attempts),
+               "successful_responses": sum(a["responses"]["stage4"] is not None for a in attempts),
                "prediction_changes": changed_count, "skipped_queries": sum(v for k, v in counts.items() if k.startswith("skipped_")),
                "format_errors_all_attempts": sum(a["status"] == "format_error" for a in attempts),
                "request_errors_all_attempts": sum(a["status"] == "request_error" for a in attempts),
@@ -345,13 +346,15 @@ def run(args: argparse.Namespace, *, client_factory: Callable[..., Any] | None =
     sampling = bool(args.reaggregate_from) or args.variant == "multi_sample"
     saved = None
     variant = args.variant
-    if args.resume and args.variant is None:
+    if args.resume:
         require(not preview, "Offline preview does not accept --resume")
         saved = load_json(PROJECT_ROOT / "output" / "trf_interaction" / args.run_id / "manifest.json")
-        require(saved.get("mode") in ("multi_sample", "self_reflection", "trf_interaction"),
-                "Invalid run mode. Use a new run-id.")
-        sampling = saved["mode"] == "multi_sample"
-        variant = saved["settings"]["variant"]
+        require(isinstance(saved, dict) and saved.get("mode") in (
+            "multi_sample", "self_reflection", "trf_interaction",
+        ), "Invalid run mode. Use a new run-id.")
+        if variant is None:
+            sampling = saved["mode"] == "multi_sample"
+            variant = "self_reflection" if saved["mode"] == "self_reflection" else None
     if sampling:
         from trf_interaction.sampling_runner import run as run_sampling
         return run_sampling(args, project_root=PROJECT_ROOT, client_factory=client_factory,
@@ -363,20 +366,36 @@ def run(args: argparse.Namespace, *, client_factory: Callable[..., Any] | None =
     if variant == "self_reflection":
         from trf_interaction.reflection_runner import run as run_reflection
         return run_reflection(args, project_root=PROJECT_ROOT, credentials=require_credentials,
-                              client_factory=client_factory, progress=progress, preview=preview)
+                              client_factory=client_factory, progress=progress, preview=preview,
+                              saved_manifest=saved)
+
     def report(text):
         if progress is not None:
             progress(text)
     report("Validating source records or frozen interaction snapshot...")
-    root, snapshot, manifest, reflection_states = _prepare(args, preview=preview)
+    root, snapshot, manifest, reflection_states, prepared = _prepare(args, saved, preview=preview)
     records = snapshot["records"]
-    states, summaries = {}, {}
-    for group in manifest["groups"]:
-        if group not in reflection_states:
-            attempts, latest = _attempts(root, records, group)
-            states[group] = (attempts, latest)
-            summaries[group] = _write_group(root, records, group, attempts, latest)
-    summary = _write_summary(root, snapshot, manifest, summaries)
+    frozen = {g: {p["idx"]: p for p in prompts} for g, prompts in prepared.items()}
+    identity = manifest["config_sha256"]
+    states = {g: _attempts(root, records, g, frozen[g], identity) if args.resume else ([], {})
+              for g in frozen}
+    for group, (attempts, latest) in states.items():
+        track_attempts(manifest, group, records, attempts, latest, restoring=args.resume)
+    # No recovery writes until every evidence log and reflection group has passed.
+    if reflection_states:
+        publish_groups(root, reflection_states, manifest, recovering=args.resume)
+    elif not args.resume:
+        atomic_write_json(root / "manifest.json", manifest)
+    summaries = {}
+
+    def publish(groups):
+        for group in groups:
+            if group in summaries:
+                track_attempts(manifest, group, records, *states[group])
+            summaries[group] = _write_group(root, records, group, *states[group], frozen[group], manifest)
+        return _write_summary(root, snapshot, manifest, summaries)
+
+    summary = publish(states)
     report(f"Cohort: N={summary['cohort']['N']}, D={summary['cohort']['D']}, "
            f"planned calls={summary['cohort']['planned_logical_calls']}")
     if preview:
@@ -385,10 +404,7 @@ def run(args: argparse.Namespace, *, client_factory: Callable[..., Any] | None =
                if schedule(r, g) == "pending" and states[g][1].get(r["idx"], {}).get("status") != "complete"]
     pending_reflections = sum(s.has_pending() for rows in reflection_states.values() for s in rows.values())
     if pending or pending_reflections:
-        client_model = {
-            **manifest["settings"]["model"],
-            "provider": resolve_provider(manifest["settings"]["model"], manifest),
-        }
+        client_model = {**manifest["settings"]["model"], "provider": manifest["provider"]["resolved"]}
         api_key, base_url = require_credentials(client_model)
         client = create_client(api_key=api_key, base_url=base_url, model=client_model,
                                generation=manifest["settings"]["generation"], client_factory=client_factory)
@@ -397,17 +413,26 @@ def run(args: argparse.Namespace, *, client_factory: Callable[..., Any] | None =
         if args.resume:
             manifest["resumed_at"] = utc_now()
         atomic_write_json(root / "manifest.json", manifest)
-        for position, (group, record) in enumerate(pending, 1):
-            attempts, latest = states[group]
-            report(f"{position}/{len(pending) + pending_reflections} {group} idx={record['idx']} stage4 requesting...")
-            attempt = run_stage4(client, prompt_record(record, group),
-                                 manifest["settings"]["generation"], secrets=[api_key])
-            append_jsonl(root / group / "attempts.jsonl", attempt)
-            attempts.append(attempt)
-            latest[record["idx"]] = attempt
-            summaries[group] = _write_group(root, records, group, attempts, latest)
-            summary = _write_summary(root, snapshot, manifest, summaries)
-            report(f"{group} idx={record['idx']} stage4 status={attempt['status']}")
+        # Each attempt is durable immediately. Batch the full result files.
+        dirty = set()
+        try:
+            for position, (group, record) in enumerate(pending, 1):
+                attempts, latest = states[group]
+                idx = record["idx"]
+                report(f"{position}/{len(pending) + pending_reflections} {group} idx={idx} stage4 requesting...")
+                attempt = run_stage4(client, frozen[group][idx],
+                                     manifest["settings"]["generation"], secrets=[api_key])
+                append_jsonl(root / group / "attempts.jsonl", bind_checkpoint(attempt, identity, group))
+                attempts.append(attempt)
+                latest[idx] = attempt
+                dirty.add(group)
+                report(f"{group} idx={idx} stage4 status={attempt['status']}")
+                if position % 32 == 0:
+                    summary = publish(dirty)
+                    dirty.clear()
+        finally:
+            if dirty:
+                summary = publish(dirty)
         if pending_reflections:
             run_mixed_reflections(root, manifest, reflection_states, client, api_key, progress)
     errors = sum(summary["statuses"].get(s, 0) for s in ("format_error", "request_error", "pending"))
@@ -428,8 +453,7 @@ def main(argv=None, *, preview=False) -> int:
         progress = None if args.no_progress else lambda text: print(f"[TRF interaction] {text}", file=sys.stderr, flush=True)
         result = run(args, progress=progress, preview=preview)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return int(not preview and (result.get("has_errors", False) or result.get("failed_samples", 0) > 0 or any(
-            result.get("statuses", {}).get(s, 0) for s in ("format_error", "request_error", "pending", "no_valid_samples", "technical_error"))))
+        return int(not preview and result["has_errors"])
     except Exception as error:
         print(f"TRF interaction failed: {error}", file=sys.stderr)
         return 1

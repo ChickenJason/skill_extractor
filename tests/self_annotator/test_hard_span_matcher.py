@@ -10,7 +10,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from common.io_utils import load_json  # noqa: E402
+from self_annotator.config import load_config  # noqa: E402
 from self_annotator.hard_span_matcher import (  # noqa: E402
     anchor_coverage,
     dynamic_threshold,
@@ -20,7 +20,7 @@ from self_annotator.hard_span_matcher import (  # noqa: E402
 )
 
 
-CONFIG = load_json(PROJECT_ROOT / "config" / "self_annotator_qwen.json")["aggregation"]["hard_match"]
+CONFIG = load_config(PROJECT_ROOT / "config" / "self_annotator_qwen.json")["aggregation"]["hard_match"]
 
 
 def member(label: str, text: str, start: int, end: int, indexes: list[int]) -> dict:

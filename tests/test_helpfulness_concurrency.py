@@ -10,6 +10,8 @@ from threading import Barrier, Event, get_ident
 
 import pytest
 
+from tests.run_fixtures import comparable_bytes
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "code"))
 from common.sampling_lifecycle import GROUP
@@ -136,7 +138,7 @@ def test_sampling_stable_order_independent_histories_and_offline_revoting(source
     assert [(r["idx"], r["sample_id"]) for r in states] == [
         (i, n) for i in (1, 3) for n in range(1, 6)
     ]
-    assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error"} for r in states)
+    assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error", "checkpoint_sha256"} for r in states)
     assert len(clients) == 4
     for client in clients:
         assert [len(m) for m in client.messages] == [1, 3, 5] * client.sample_number
@@ -153,9 +155,9 @@ def test_sampling_stable_order_independent_histories_and_offline_revoting(source
     serial = runner.run(sampling.args(source, "--run-id", "serial", "--limit", "2"),
                         client_factory=lambda **_: sampling.FakeClient())
     for filename in ("predictions.jsonl", "statuses.jsonl", "checkpoints.jsonl"):
-        expected = read_jsonl(group / filename)
-        assert read_jsonl(sampling.group(revote) / filename) == expected
-        assert read_jsonl(sampling.group(serial) / filename) == expected
+        expected = comparable_bytes(group / filename)
+        assert comparable_bytes(sampling.group(revote) / filename) == expected
+        assert comparable_bytes(sampling.group(serial) / filename) == expected
 
 
 def test_retry_waits_for_all_failed_slots_before_republishing(source, monkeypatch):
