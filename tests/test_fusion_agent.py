@@ -88,7 +88,7 @@ class FusionTests(unittest.TestCase):
             atomic_write_json(root / "manifest.json", {
                 **header(branch=branch), "run_id": root.name,
                 "provider": {"resolved": "openai" if branch == "trf" else "qwen"},
-                "compatibility": {**self.settings(branch + "-model"), "parser_version": PARSER_VERSION},
+                "settings": self.settings(branch + "-model"),
             })
             self.write_predictions(root, values)
             self.configure(branch, root)
@@ -499,8 +499,10 @@ class FusionTests(unittest.TestCase):
                 broken = load_json(path)
                 if field == "run_id":
                     broken.pop(field)
+                elif field == "parser_version":
+                    broken[field] = "retired"
                 else:
-                    broken["compatibility"][field] = "retired"
+                    broken["settings"][field] = "retired"
                 atomic_write_json(path, broken)
                 with self.subTest(branch=branch, field=field), self.assertRaises(ValueError):
                     self.run_agent()
@@ -565,7 +567,7 @@ class FusionTests(unittest.TestCase):
                                ("model", "provider")):
                 with self.subTest(branch=branch, block=block, key=key):
                     mixed = deepcopy(saved)
-                    mixed["compatibility"][block][key] = "qwen" if key == "provider" else "old"
+                    mixed["settings"][block][key] = "qwen" if key == "provider" else "old"
                     atomic_write_json(path, mixed)
                     with self.assertRaises(ValueError):
                         self.run_agent()

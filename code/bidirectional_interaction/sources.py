@@ -12,8 +12,8 @@ from bidirectional_interaction.prompts import BRANCHES, build_task
 def _load_source(root, branch):
     """Read the run once. Only index alignment is global to all samples."""
     manifest = read_baseline(root, branch)
-    compatibility = manifest["compatibility"]
-    settings = {key: compatibility[key] for key in ("model", "generation")}
+    source_settings = manifest["settings"]
+    settings = {key: source_settings[key] for key in ("model", "generation")}
     validate_settings(settings)
     predictions = published_result(root, manifest, "predictions.jsonl")
     statuses = published_result(root, manifest, "statuses.jsonl")
@@ -27,7 +27,7 @@ def _load_source(root, branch):
         "predictions": predictions, "statuses": statuses, "process": process, "prompts": prompts,
         "manifest": manifest, "settings": settings, "provider": manifest["provider"]["resolved"],
         "metadata": {"path": str(root.resolve()), "run_id": manifest.get("run_id"),
-                     "parser_version": compatibility.get("parser_version")},
+                     "parser_version": manifest.get("parser_version")},
     }
 
 

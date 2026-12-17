@@ -2,23 +2,12 @@
 
 from __future__ import annotations
 
-import argparse
-import sys
 from pathlib import Path
 from typing import Any
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CODE_ROOT = PROJECT_ROOT / "code"
-if str(CODE_ROOT) not in sys.path:
-    sys.path.insert(0, str(CODE_ROOT))
-
-from self_annotator.records import check_artifact, published_hashes  # noqa: E402
-from self_annotator.config import load_annotation_run  # noqa: E402
-from common.io_utils import (  # noqa: E402
+from common.io_utils import (
     atomic_write_json,
     atomic_write_jsonl,
-    read_jsonl,
     utc_now,
 )
 
@@ -141,38 +130,3 @@ def write_selection_summary(
             ),
         },
     )
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-id", required=True)
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=PROJECT_ROOT / "config" / "self_annotator_qwen.json",
-    )
-    args = parser.parse_args()
-
-    config, paths, manifest = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
-    check_artifact(paths.aggregated / "consensus.jsonl", manifest.get("consensus_sha256"))
-    check_artifact(paths.aggregated / "uncertainty_audit.jsonl", manifest.get("audit_sha256"))
-    check_artifact(paths.parsed / "samples.jsonl", manifest.get("parsed_sha256"))
-    formal, decisions = select_annotations(
-        read_jsonl(paths.aggregated / "consensus.jsonl")
-    )
-    write_selection_outputs(
-        paths.selected,
-        formal,
-        decisions,
-        annotation_schema=config["annotation_schema"],
-        consensus_schema=config["consensus_schema"],
-        dataset_id=manifest["compatibility"]["dataset_id"],
-        source_sha256=manifest["compatibility"]["input_sha256"],
-    )
-    manifest.update(published_hashes(paths))
-    atomic_write_json(paths.manifest, manifest)
-    print(f"selected {len(formal)}/{len(decisions)} formal annotations -> {paths.selected}")
-
-
-if __name__ == "__main__":
-    main()

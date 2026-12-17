@@ -143,10 +143,10 @@ class QwenRuntimeTests(unittest.TestCase):
 
     def test_apply_and_resume_resolved_provider(self) -> None:
         manifest = {
-            "compatibility": {"model": {"name": "configured-model"}},
+            "settings": {"model": {"name": "configured-model"}},
             "provider": {"name": "test", "base_url": None, "api_key": "<redacted>"},
         }
-        compatibility = dict(manifest["compatibility"])
+        settings = dict(manifest["settings"])
         self.assertEqual(
             apply_resolved_provider(
                 manifest, {"name": "configured-model"}, {"provider": {"name": "chatgpt"}},
@@ -156,7 +156,7 @@ class QwenRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(manifest["provider"]["name"], "test")
         self.assertEqual(manifest["provider"]["resolved"], "openai")
-        self.assertEqual(manifest["compatibility"], compatibility)
+        self.assertEqual(manifest["settings"], settings)
         self.assertEqual(require_resume_provider(manifest, "openai"), "openai")
         with self.assertRaisesRegex(ValueError, "Cannot resume with chat provider"):
             require_resume_provider(manifest, "qwen")

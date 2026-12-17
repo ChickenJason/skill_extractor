@@ -50,8 +50,7 @@ def save_source(source, *, sentence="Use SQL .", demos=None):
         evidence = {"demonstrations": deepcopy(demos)}
         records.append({**query, **build_prompts(query, evidence),
                         "retrieval": evidence})
-    atomic_write_json(source / "manifest.json", {**header(branch="helpfulness", records=records), "compatibility": {
-        "parser_version": PARSER_VERSION,
+    atomic_write_json(source / "manifest.json", {**header(branch="helpfulness", records=records), "settings": {
         "model": {"name": "qwen-fake", "enable_thinking": False, "structured_output": True},
         "generation": {"temperature": 0, "max_tokens": 4096,
                        "timeout_seconds": 2, "max_retries": 1},

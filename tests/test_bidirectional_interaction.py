@@ -40,7 +40,6 @@ def make_sources(root, count=1):
     for branch_index, branch in enumerate(BRANCHES):
         directory = root / branch
         settings = {
-            "parser_version": PARSER_VERSION,
             "model": {"name": branch + "-model", "enable_thinking": False, "structured_output": True},
             "generation": {"temperature": branch_index * .5, "max_tokens": 1024 + branch_index,
                            "timeout_seconds": 120., "max_retries": 2},
@@ -63,7 +62,7 @@ def make_sources(root, count=1):
         atomic_write_json(directory / "prompts/records.json", snapshots)
         atomic_write_json(directory / "manifest.json", {**header(branch=branch, records=snapshots),
                                                         "published_prompt_hashes": published_prompt_hashes(rows["prompts"]),
-                                                        "run_id": branch, "compatibility": settings})
+                                                        "run_id": branch, "settings": settings})
         publish_results(directory)
         roots[branch] = directory
     return roots

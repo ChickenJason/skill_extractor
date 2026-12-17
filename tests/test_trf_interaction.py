@@ -102,10 +102,9 @@ def source_fixture(root):
                               "responses": responses, "parsed": parsed, "example_id_map": mapping})
             snapshots.append({**query, "retrieval": evidence, "prompts": prompts})
             prompt_rows.append({"idx": idx, "prompts": prompts})
-        settings = {"parser_version": PARSER_VERSION,
-                    "retrieval": parameters, "model": {"name": "fixture-qwen", "enable_thinking": False, "structured_output": True},
+        settings = {"retrieval": parameters, "model": {"name": "fixture-qwen", "enable_thinking": False, "structured_output": True},
                     "generation": {"temperature": 0., "max_tokens": 1024, "timeout_seconds": 120., "max_retries": 5}}
-        manifest = {**header(branch=branch, records=snapshots), "run_id": branch, "status": "completed_with_errors", "compatibility": settings,
+        manifest = {**header(branch=branch, records=snapshots), "run_id": branch, "status": "completed_with_errors", "settings": settings,
                     "summary": {"expected_queries": 7, "statuses": {"complete": 6, "format_error": 1}}}
         if branch == "helpfulness":
             manifest["published_prompt_hashes"] = published_prompt_hashes(prompt_rows)
@@ -579,9 +578,9 @@ def test_source_corruption_rejected_even_outside_limit(fixture, damage):
     elif damage == "duplicate":
         mutate_rows(peer / "statuses.jsonl", lambda rows: rows.append(deepcopy(rows[0])))
     elif damage == "parameters":
-        mutate_json(peer / "manifest.json", lambda m: m["compatibility"]["retrieval"].update(examples=17))
+        mutate_json(peer / "manifest.json", lambda m: m["settings"]["retrieval"].update(examples=17))
     elif damage == "ranking_version":
-        mutate_json(peer / "manifest.json", lambda m: m["compatibility"]["retrieval"].update(ranking_version="old"))
+        mutate_json(peer / "manifest.json", lambda m: m["settings"]["retrieval"].update(ranking_version="old"))
     with pytest.raises((ValueError, FileNotFoundError)):
         sources.freeze_sources(trf, peer, limit=1)
 
@@ -666,36 +665,29 @@ def test_source_responses_are_not_reparsed_during_run_or_resume(fixture):
     {"has_skill": True, "spans": [{"start": -1, "end": 2, "text": "Use"},
                                    {"start": 0, "end": 3, "text": "Use"}]},
 ])
-def test_saved_prediction_contents_are_trusted_and_preserved(fixture, branch, prediction):
+def test_invalid_saved_prediction_contents_are_rejected(fixture, branch, prediction):
     _, roots = fixture
     mutate_rows(roots[branch] / "predictions.jsonl", lambda rows: rows[0].update(prediction=prediction))
-    frozen = sources.freeze_sources(roots["trf"], roots["helpfulness"])
-    sources.validate_snapshot(frozen)
-    assert frozen["records"][0][branch]["prediction"] == prediction
-    assert frozen["records"][0]["eligible"]
+    with pytest.raises(ValueError):
+        sources.freeze_sources(roots["trf"], roots["helpfulness"])
 
 
 @pytest.mark.parametrize("annotation", [
     {"has_skill": False, "spans": [{"start": 0, "end": 3, "text": "SQL"}]},
-    {"has_skill": True, "spans": [{"start": 8, "end": 11, "text": "SQL"},
-                                   {"start": 0, "end": 3, "text": "SQL"}]},
     {"has_skill": True, "spans": [{"start": 1, "end": 3, "text": "SQL"}]},
     {"has_skill": "upstream", "spans": [], "upstream_note": "retained"},
 ])
-def test_saved_pseudo_labels_are_trusted_and_preserved(fixture, annotation):
+def test_invalid_saved_pseudo_labels_are_rejected(fixture, annotation):
     _, roots = fixture
     def change_labels(rows):
         for key in ("nearest", "demonstrations"):
             rows[0]["retrieval"][key][0]["pseudo_annotation"] = deepcopy(annotation)
     mutate_rows(roots["helpfulness"] / "process.jsonl", change_labels)
-    frozen = sources.freeze_sources(roots["trf"], roots["helpfulness"])
-    sources.validate_snapshot(frozen)
-    record = frozen["records"][0]
-    assert record["helpfulness"]["demonstrations"][0]["pseudo_annotation"] == annotation
-    assert record["eligible"]
+    with pytest.raises(ValueError):
+        sources.freeze_sources(roots["trf"], roots["helpfulness"])
 
 
-def test_trusted_annotations_survive_run_and_resume(fixture):
+def test_canonicalized_annotations_survive_run_and_resume(fixture):
     _, roots = fixture
     mutate_rows(roots["trf"] / "predictions.jsonl", lambda rows: rows[0]["prediction"].update(
         upstream_note="retained"))
@@ -711,10 +703,10 @@ def test_trusted_annotations_survive_run_and_resume(fixture):
     root = Path(result["run_root"])
     frozen = load_json(root / "input_snapshot.json")
     record = frozen["records"][0]
-    assert record["trf"]["prediction"]["upstream_note"] == "retained"
+    assert "upstream_note" not in record["trf"]["prediction"]
     annotation = record["helpfulness"]["demonstrations"][0]["pseudo_annotation"]
-    assert annotation["upstream_note"] == "retained"
-    assert [s["start"] for s in annotation["spans"]] == [8, 0]
+    assert "upstream_note" not in annotation
+    assert [s["start"] for s in annotation["spans"]] == [0, 8]
     assert '<skill>SQL</skill> and <skill>SQL</skill>' in client.messages[0][-1]["content"]
     retry = Client()
     resumed = runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]),
@@ -936,7 +928,7 @@ def test_source_manifests_are_read_once_and_frozen(fixture, monkeypatch, changed
             changed = deepcopy(value)
             changed["run_id"] = "different-run"
             for field in ("inputs", "model", "generation", "retrieval"):
-                changed["compatibility"][field] = {"changed": True}
+                changed["settings"][field] = {"changed": True}
             atomic_write_json(path, changed)
         return value
 
@@ -953,8 +945,8 @@ def test_source_manifests_are_read_once_and_frozen(fixture, monkeypatch, changed
     for branch in roots:
         assert frozen["sources"][branch]["manifest"] == original[branch]
     settings = load_json(root / "manifest.json")["settings"]
-    assert settings["model"] == original["trf"]["compatibility"]["model"]
-    assert settings["generation"] == original["trf"]["compatibility"]["generation"]
+    assert settings["model"] == original["trf"]["settings"]["model"]
+    assert settings["generation"] == original["trf"]["settings"]["generation"]
 
 
 @pytest.mark.parametrize("field", ["schema_version", "parser_version"])
@@ -1011,3 +1003,37 @@ def test_evidence_commits_individually_and_publishes_in_batches(fixture, monkeyp
     assert len(commits) == result["logical_calls_all_attempts"] == 5
     assert sorted(rendered) == list(range(1, 8))
     assert writes == [0, len(commits)]
+
+
+@pytest.mark.parametrize("tail", ["torn_json", "no_newline"])
+def test_torn_tail_evidence_log_recovers_and_committed_corruption_fails(fixture, monkeypatch, tail):
+    _, roots = fixture
+    append = runner.append_jsonl
+
+    def crash(path, attempt):
+        if attempt["idx"] == 2:
+            payload = (json.dumps(attempt).encode("utf-8")
+                       if tail == "no_newline" else b'{"idx":2,"status":')
+            with path.open("ab") as stream:
+                stream.write(payload)
+            raise OSError("simulated torn write")
+        append(path, attempt)
+
+    with monkeypatch.context() as patch_ctx:
+        patch_ctx.setattr(runner, "append_jsonl", crash)
+        with pytest.raises(OSError, match="simulated torn write"):
+            runner.run(args(roots, "--variant", "evidence", "--scope", "all", "--limit", "3"),
+                       client_factory=lambda **_: Client())
+
+    resumed = runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]),
+                         client_factory=lambda **_: Client())
+    assert resumed["statuses"] == {"complete": 3}
+    log_path = Path(resumed["run_root"]) / "evidence_all/attempts.jsonl"
+    assert log_path.read_bytes().endswith(b"\n")
+    assert [r["idx"] for r in read_jsonl(log_path)] == [1, 2, 3]
+
+    with log_path.open("ab") as stream:
+        stream.write(b'{"corrupt":\n')
+    with pytest.raises(ValueError):
+        runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]),
+                   client_factory=lambda **_: Client())

@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 from typing import Any
 
-from common.io_utils import atomic_write_json, sha256_json, utc_now
+from common.io_utils import (
+    atomic_write_json, load_json, read_jsonl, read_recoverable_jsonl, sha256_json, utc_now,
+)
 from common.skill_spans import canonical_prediction, parse_stage3_with_annotation
 from common.run_contract import STAGES, checked_checkpoint, publish_result, published_prompt_hashes, track_attempts
 
@@ -15,8 +17,8 @@ from common.run_contract import STAGES, checked_checkpoint, publish_result, publ
 RESULT_FILE_NAMES = (
     "predictions.jsonl", "prompts.jsonl", "statuses.jsonl", "process.jsonl"
 )
-RESUME_COMPATIBILITY_FIELDS = (
-    "parser_version", "model", "generation", "retrieval", "limit",
+RESUME_SETTINGS_FIELDS = (
+    "model", "generation", "retrieval", "limit",
 )
 
 
@@ -67,63 +69,60 @@ def latest_attempts(
     that attempt and add its separator before any new results can be appended.
     """
     latest: dict[int, dict[str, Any]] = {}
-    attempts: list[dict[str, Any]] = []
     if not attempt_path.exists():
-        track_attempts(manifest, "inference", prompts, attempts, latest, restoring=True)
-        return latest, attempts
+        track_attempts(manifest, "inference", prompts, [], latest, restoring=True)
+        return latest, []
 
     expected = {row["idx"]: row for row in prompts}
-    tail_start = None
-    with attempt_path.open("rb") as stream:
-        for number, line in enumerate(stream, 1):
-            if not line.strip():
-                continue
-            terminated = line.endswith(b"\n")
-            try:
-                attempt = json.loads(line)
-            except (json.JSONDecodeError, UnicodeDecodeError) as error:
-                if terminated:
-                    raise ValueError(f"Invalid JSONL at {attempt_path}:{number}: {error}") from error
-                # A killed writer may have stopped within a UTF-8 character.
-                tail_start = stream.tell() - len(line)
-                break
-            if not isinstance(attempt, dict):
-                raise ValueError(f"Invalid attempt at {attempt_path}:{number}")
-            idx = attempt.get("idx")
-            if type(idx) is not int or idx not in expected:
-                raise ValueError(f"Attempt record has unexpected idx: {idx!r}")
-            identity = attempt_identity(manifest, expected[idx])
-            if any(attempt.get(k) != v for k, v in identity.items()):
-                raise ValueError(f"Attempt for another run or prompt idx={idx}. Use a new run-id.")
-            _validate_attempt(attempt, expected[idx], manifest)
-            if latest.get(idx, {}).get("status") == "complete":
-                raise ValueError(f"Invalid attempt after completed query idx={idx}")
-            latest[idx] = attempt
-            attempts.append(attempt)
-            if not terminated:
-                tail_start = stream.tell()
-        end = stream.tell()
 
+    def validate(attempt: dict[str, Any]) -> None:
+        idx = attempt.get("idx")
+        if type(idx) is not int or idx not in expected:
+            raise ValueError(f"Attempt record has unexpected idx: {idx!r}")
+        identity = attempt_identity(manifest, expected[idx])
+        if any(attempt.get(k) != v for k, v in identity.items()):
+            raise ValueError(f"Attempt for another run or prompt idx={idx}. Use a new run-id.")
+        _validate_attempt(attempt, expected[idx], manifest)
+        if latest.get(idx, {}).get("status") == "complete":
+            raise ValueError(f"Invalid attempt after completed query idx={idx}")
+        latest[idx] = attempt
+
+    attempts, repair = read_recoverable_jsonl(attempt_path, validate)
     track_attempts(manifest, "inference", prompts, attempts, latest, restoring=True)
-    if tail_start is not None:
-        with attempt_path.open("r+b") as stream:
-            if stream.seek(0, os.SEEK_END) != end:
-                raise ValueError(f"Attempt log changed during recovery: {attempt_path}")
-            if tail_start == end:
-                stream.write(b"\n")
-            else:
-                stream.truncate(tail_start)
-            stream.flush()
-            os.fsync(stream.fileno())
+    repair()
     return latest, attempts
 
 
 def same_resume_settings(saved: Any, current: dict[str, Any]) -> bool:
     return (
         isinstance(saved, dict)
-        and all(field in saved for field in RESUME_COMPATIBILITY_FIELDS)
-        and all(saved[field] == current[field] for field in RESUME_COMPATIBILITY_FIELDS)
+        and all(field in saved for field in RESUME_SETTINGS_FIELDS)
+        and all(saved[field] == current[field] for field in RESUME_SETTINGS_FIELDS)
     )
+
+
+def outputs_intact(root: Path, manifest: dict[str, Any], expected_queries: int) -> bool:
+    """Check whether a completed run's projections and summary already match its manifest."""
+    if manifest.get("status") != "completed":
+        return False
+    hashes = manifest.get("results_sha256")
+    summary = manifest.get("summary")
+    summary_path = root / "summary.json"
+    if (not isinstance(hashes, dict) or set(hashes) != set(RESULT_FILE_NAMES)
+            or not isinstance(summary, dict) or not summary_path.is_file()):
+        return False
+    try:
+        if load_json(summary_path) != summary:
+            return False
+        if summary.get("statuses", {}).get("complete") != expected_queries:
+            return False
+        for name in RESULT_FILE_NAMES:
+            path = root / name
+            if not path.is_file() or sha256_json(read_jsonl(path)) != hashes[name]:
+                return False
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
 
 
 def split_result_records(

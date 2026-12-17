@@ -17,10 +17,7 @@ def normalized_usage(usage: Any | None = None) -> dict[str, int]:
     if not isinstance(usage, dict):
         raise ValueError("Invalid token usage")
     counts = empty_usage()
-    for key, value in usage.items():
-        if isinstance(value, str) and value.isdecimal():
-            value = int(value)
-        counts[key] = value
+    counts.update(usage)
     if not valid_usage_counts(counts):
         raise ValueError("Invalid token usage")
     return counts

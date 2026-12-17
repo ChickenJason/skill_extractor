@@ -3,18 +3,18 @@ param(
     [string]$HelpfulnessRun,
     [ValidateSet("multi_sample", "self_reflection")][string]$Variant,
     [ValidateSet("all")][string]$Scope,
-    [ValidateRange(1, 2147483647)][Nullable[int]]$Samples,
-    [ValidateRange(0, 2147483647)][Nullable[int]]$ReflectionRounds,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Samples,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -ge 0 })][string]$ReflectionRounds,
     [Nullable[double]]$Temperature,
     [Nullable[double]]$IouThreshold,
-    [ValidateRange(1, 2147483647)][Nullable[int]]$Limit,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Limit,
     [string]$Model,
-    [ValidateRange(1, 2147483647)][Nullable[int]]$MaxTokens,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$MaxTokens,
     [switch]$Resume,
     [string]$ReaggregateFrom,
     [switch]$NoProgress,
     [string]$PythonExecutable = "python",
-    [ValidateRange(1, 2147483647)][Nullable[int]]$Workers
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Workers
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,11 +30,11 @@ $Optional = @{ "helpfulness-run" = $HelpfulnessRun; "variant" = $Variant;
 foreach ($Entry in $Optional.GetEnumerator()) {
     if ($Entry.Value) { $Cli += @("--$($Entry.Key)", $Entry.Value) }
 }
-if ($null -ne $Samples) { $Cli += @("--samples", "$Samples") }
-if ($null -ne $Workers) { $Cli += @("--workers", "$Workers") }
-if ($null -ne $ReflectionRounds) { $Cli += @("--reflection-rounds", "$ReflectionRounds") }
-if ($null -ne $Limit) { $Cli += @("--limit", "$Limit") }
-if ($null -ne $MaxTokens) { $Cli += @("--max-tokens", "$MaxTokens") }
+if ($PSBoundParameters.ContainsKey("Samples")) { $Cli += @("--samples", $Samples) }
+if ($PSBoundParameters.ContainsKey("Workers")) { $Cli += @("--workers", $Workers) }
+if ($PSBoundParameters.ContainsKey("ReflectionRounds")) { $Cli += @("--reflection-rounds", $ReflectionRounds) }
+if ($PSBoundParameters.ContainsKey("Limit")) { $Cli += @("--limit", $Limit) }
+if ($PSBoundParameters.ContainsKey("MaxTokens")) { $Cli += @("--max-tokens", $MaxTokens) }
 if ($null -ne $Temperature) {
     $Cli += @("--temperature", ([double]$Temperature).ToString([Globalization.CultureInfo]::InvariantCulture))
 }

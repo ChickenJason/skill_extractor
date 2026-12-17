@@ -61,10 +61,6 @@ def resolve_provider(*sources: str | dict[str, Any] | None) -> str:
         if not isinstance(source, dict):
             raise TypeError("provider source must be a string or a dict")
         model = source.get("model")
-        if not isinstance(model, dict):
-            settings = source.get("settings")
-            if isinstance(settings, dict):
-                model = settings.get("model")
         if isinstance(model, dict) and model.get("provider"):
             return normalize_provider(model["provider"])
         provider = source.get("provider")
@@ -83,7 +79,7 @@ def apply_resolved_provider(
     *sources: str | dict[str, Any] | None,
     name: str | None = None,
 ) -> str:
-    """Write the canonical chat provider onto a run manifest, not compatibility."""
+    """Write the canonical chat provider onto a run manifest header."""
 
     resolved = resolve_provider(*sources)
     block = manifest.get("provider")

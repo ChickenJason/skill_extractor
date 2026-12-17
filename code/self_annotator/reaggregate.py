@@ -14,7 +14,7 @@ if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
 from self_annotator.config import load_config  # noqa: E402
-from common.run_contract import RUN_SCHEMA, require_run  # noqa: E402
+from common.run_contract import RUN_SCHEMA, checkpoint_identity, require_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
     atomic_write_jsonl,
@@ -52,17 +52,17 @@ def _validate_source(
     source_manifest = require_run(load_json(manifest_path), "self_annotation")
     if source_manifest.get("status") not in {"completed", "completed_with_errors"}:
         raise ValueError("Source run must be completed before offline reaggregation")
-    source_compatibility = source_manifest.get("compatibility", {})
-    source_schema = source_compatibility.get("annotation_schema")
+    source_settings = source_manifest.get("settings", {})
+    source_schema = source_settings.get("annotation_schema")
     if source_schema != config["annotation_schema"]:
         raise ValueError("Source annotation schema is incompatible with the active config")
-    if source_compatibility.get("generation", {}).get("samples") != 5:
+    if source_settings.get("generation", {}).get("samples") != 5:
         raise ValueError("Source run must use the fixed five-sample protocol")
 
-    if not all(source_compatibility.get(k) for k in ("dataset_id", "input_sha256")):
+    if not all(source_settings.get(k) for k in ("dataset_id", "input_sha256")):
         raise ValueError("Missing source dataset identity")
-    latest = load_latest_query_records(raw_path, source_manifest, frozen_records(source_root, source_manifest))
-    if len(latest) != source_compatibility["selected_count"]:
+    latest, _ = load_latest_query_records(raw_path, source_manifest, frozen_records(source_root, source_manifest))
+    if len(latest) != source_settings["selected_count"]:
         raise ValueError("Missing raw answers for offline reaggregation")
     records = [latest[idx] for idx in sorted(latest)]
     return raw_path, records, source_manifest
@@ -84,10 +84,10 @@ def reaggregate_run(
     if paths.root.exists():
         raise FileExistsError(f"Target run directory is not empty: {paths.root}")
     paths.root.mkdir(parents=True, exist_ok=False)
-    compatibility = {
+    settings = {
         "selected_count": len(raw_records),
-        "dataset_id": source_manifest["compatibility"]["dataset_id"],
-        "input_sha256": source_manifest["compatibility"]["input_sha256"],
+        "dataset_id": source_manifest["settings"]["dataset_id"],
+        "input_sha256": source_manifest["settings"]["input_sha256"],
         "annotation_schema": config["annotation_schema"],
         "consensus_schema": config["consensus_schema"],
         "generation": config["generation"],
@@ -110,8 +110,9 @@ def reaggregate_run(
         "status": "running",
         "created_at": utc_now(),
         "network_called": False,
-        "compatibility": compatibility,
+        "settings": settings,
     }
+    manifest["config_sha256"] = checkpoint_identity(manifest)
     atomic_write_json(paths.manifest, manifest)
     atomic_write_json(
         paths.raw / "source_reference.json",
@@ -140,8 +141,8 @@ def reaggregate_run(
             decisions,
             annotation_schema=config["annotation_schema"],
             consensus_schema=config["consensus_schema"],
-            dataset_id=compatibility["dataset_id"],
-            source_sha256=compatibility["input_sha256"],
+            dataset_id=settings["dataset_id"],
+            source_sha256=settings["input_sha256"],
         )
 
         if (

@@ -36,14 +36,14 @@ def validate_outputs(paths: SelfAnnotationRunPaths, manifest: dict[str, Any]) ->
     require_run(manifest, "self_annotation")
     if manifest.get("status") not in {"completed", "completed_with_errors"}:
         raise ValueError("Self-annotation run is not completed")
-    compatibility = manifest.get("compatibility", {})
+    settings = manifest.get("settings", {})
     decisions = checked_decisions(paths.selected / "decisions.jsonl", manifest,
                                   paths.aggregated / "uncertainty_audit.jsonl")
     check_artifact(paths.parsed / "samples.jsonl", manifest.get("parsed_sha256"))
     consensus = paths.aggregated / "consensus.jsonl"
     check_artifact(consensus, manifest.get("consensus_sha256"))
     rows = sorted(read_jsonl(consensus), key=lambda row: row["idx"])
-    expected_decisions = decision_records(rows, compatibility["dataset_id"], compatibility["input_sha256"])
+    expected_decisions = decision_records(rows, settings["dataset_id"], settings["input_sha256"])
     if sha256_json(decisions) != sha256_json(expected_decisions):
         raise ValueError("Selected decisions differ from published consensus")
     path = paths.selected / "annotations.json"
@@ -51,7 +51,7 @@ def validate_outputs(paths: SelfAnnotationRunPaths, manifest: dict[str, Any]) ->
     annotations = load_json(path)
     expected = annotation_records(
         (row for row in decisions if row["status"] in ("accepted", "negative")),
-        compatibility["dataset_id"], compatibility["input_sha256"],
+        settings["dataset_id"], settings["input_sha256"],
     )
     # JSON distinguishes an integer label or index from an equal Python boolean.
     if sha256_json(annotations) != sha256_json(expected):
@@ -59,7 +59,7 @@ def validate_outputs(paths: SelfAnnotationRunPaths, manifest: dict[str, Any]) ->
     summary = load_json(paths.selected / "summary.json")
     if len(annotations) != summary.get("formal_annotations"):
         raise ValueError("Formal annotation count differs from selected summary")
-    dataset_id = compatibility.get("dataset_id")
+    dataset_id = settings.get("dataset_id")
     return {
         "run_id": paths.root.name,
         "status": "valid",

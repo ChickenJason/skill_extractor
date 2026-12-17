@@ -124,13 +124,15 @@ class PromptAndPathTests(unittest.TestCase):
             self.assertEqual(full["aggregation"], defaults["aggregation"])
             self.assertEqual(full["generation"], defaults["generation"])
             self.assertEqual(full["model"], {**defaults["model"], **profile["model"]})
-            self.assertEqual(full, load_config(path, inference=True))
             full["generation"]["temperature"] = 0
             self.assertEqual(load_config(path)["generation"]["temperature"], 0.7)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "custom.json"
             atomic_write_json(path, full)
             self.assertEqual(load_config(path), full)
+            atomic_write_json(path, {"model": full["model"], "generation": full["generation"], "provider": full["provider"]})
+            with self.assertRaisesRegex(KeyError, "Missing config fields"):
+                load_config(path)
             atomic_write_json(path.with_name("annotation_defaults.json"), defaults)
             atomic_write_json(path, {**profile, "generation": {"temperature": 0}})
             self.assertEqual(load_config(path), full)
@@ -155,12 +157,14 @@ class PromptAndPathTests(unittest.TestCase):
             sha256_file(dataset_path),
             "0c426247d64c23db7228edb20400565161e671f715abe1351fe609ed813d27a8",
         )
-        script = PROJECT_ROOT / "code" / "self_annotator" / "generate_prompts.py"
+        script = PROJECT_ROOT / "code" / "self_annotator" / "runner.py"
         with tempfile.TemporaryDirectory() as directory:
             completed = subprocess.run(
                 [
                     sys.executable,
                     str(script),
+                    "--run-id",
+                    "validate-only",
                     "--config",
                     "config/self_annotator_qwen.json",
                     "--input",
@@ -497,7 +501,7 @@ class OfflineReplayTests(unittest.TestCase):
                     **header("self_annotation"), "run_id": "source-five",
                     "prompts_sha256": sha256_file(prompts),
                     "status": "completed",
-                    "compatibility": {
+                    "settings": {
                         "annotation_schema": "skill-inline-span-v1",
                         "selected_count": 2, "generation": {"samples": 5},
                         "model": {"name": "fake-model"}, "limit": None,

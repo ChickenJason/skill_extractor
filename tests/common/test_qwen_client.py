@@ -221,10 +221,10 @@ class QwenTests(unittest.TestCase):
                 api_key="test-key", base_url="https://example.invalid/v1", max_retries=0,
                 http_client=httpx.Client(transport=httpx.MockTransport(respond)),
             ) as sdk:
-                previous = {"run_id": "sdk-test", "compatibility": {
+                previous = {"run_id": "sdk-test", "settings": {
                     "selected_count": 3, "model": loaded["model"],
                 }}
-                latest = ASK.load_latest_query_records(response_path, previous, queries)
+                latest, _ = ASK.load_latest_query_records(response_path, previous, queries)
                 client = ASK.build_client(loaded, client=sdk)
                 ASK._sample_pending(lambda: client, ASK._pending_queries(queries, latest),
                                     loaded["generation"], response_path, latest, True,
@@ -233,7 +233,7 @@ class QwenTests(unittest.TestCase):
             self.assertEqual(summary["statuses"], {"complete": 3})
             self.assertEqual(summary["total_calls"], 15)
             self.assertTrue(response_path.read_text(encoding="utf-8").startswith(history))
-            latest = ASK.load_latest_query_records(response_path, previous, queries)
+            latest, _ = ASK.load_latest_query_records(response_path, previous, queries)
             self.assertEqual(latest[2], completed)
             self.assertTrue(all(s["content"] for r in latest.values() for s in r["samples"]))
         self.assertEqual(len(requests), 10)
@@ -270,12 +270,12 @@ class QwenTests(unittest.TestCase):
                 with self.assertRaises(MissingEnvironmentVariable):
                     ASK.RuntimeConfig(load_config(path)).credentials
 
-    def test_manifest_compatibility_contains_schema_and_aggregation(self) -> None:
+    def test_manifest_settings_contains_schema_and_aggregation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             prompt_path = Path(directory) / "prompts.json"
             prompt_path.write_text("[]", encoding="utf-8")
             config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
-            payload = ASK.compatibility_payload(
+            payload = ASK.settings_payload(
                 input_path=prompt_path, records=[], config=config, limit=None, template="<sentence_json>"
             )
             self.assertEqual(
@@ -304,7 +304,7 @@ class QwenTests(unittest.TestCase):
             prompts.write_text(json.dumps(prompt_records), encoding="utf-8")
             config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             ASK.validate_source_alignment(source, prompt_records, None)
-            payload = ASK.compatibility_payload(
+            payload = ASK.settings_payload(
                 input_path=prompts,
                 source_input_path=source,
                 records=prompt_records,
@@ -366,27 +366,22 @@ class QwenTests(unittest.TestCase):
             config["provider"]["name"] = "openai"
             config["output"]["runs_root"] = str(Path(directory) / "runs")
             paths = ASK.build_run_paths(config, "annotator-test")
-            compatibility = {"model": {"name": config["model"]["name"]},
-                             "template_sha256": "a" * 64, "prompt_input_sha256": "b" * 64}
-            manifest = ASK.create_manifest(paths, compatibility=compatibility, config=config,
+            settings = {"model": {"name": config["model"]["name"]},
+                        "template_sha256": "a" * 64, "prompt_input_sha256": "b" * 64}
+            manifest = ASK.create_manifest(paths, settings=settings, config=config,
                                            base_url="https://api.openai.com/v1")
             self.assertEqual(manifest["provider"]["name"], "openai")
             self.assertEqual(manifest["provider"]["resolved"], "openai")
-            self.assertNotIn("provider", manifest["compatibility"])
+            self.assertNotIn("provider", manifest["settings"])
             config["provider"]["name"] = "aliyun-model-studio"
             with self.assertRaisesRegex(ValueError, "Cannot resume with chat provider"):
-                ASK.load_resume_manifest(paths, compatibility, config)
+                ASK.load_resume_manifest(paths, settings, config)
 
 
     def test_invalid_token_counts_are_request_errors(self):
-        fake = FakeSDK()
-        fake.completions.create = lambda **kw: {
-            "choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": "1"}}
-        result = fake_client(fake).chat([{"role": "user", "content": "test"}], temperature=0, max_tokens=16)
-        self.assertEqual(result["usage"]["total_tokens"], 1)
-        for count in (-1, True, 0.5, "invalid"):
+        for count in (-1, True, 0.5, "1", "invalid"):
             fake = FakeSDK()
-            fake.completions.create = lambda **kw: {
+            fake.completions.create = lambda count=count, **kw: {
                 "choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": count}}
             with self.assertRaisesRegex(QwenRequestError, "token usage"):
                 fake_client(fake).chat([{"role": "user", "content": "test"}], temperature=0, max_tokens=16)

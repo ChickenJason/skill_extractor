@@ -49,7 +49,7 @@ class ReflectionPerformance(Performance):
         attempted = self.completed_stages + self.failed_stages
         elapsed = perf_counter() - self.started
         remaining = self.total_stages - attempted - self.skipped_stages
-        eta = elapsed * remaining / attempted
+        eta = elapsed * remaining / attempted if attempted else 0.0
         return (
             f"tasks={sum(self.statuses.values())}/{self.total_tasks} "
             f"stages={attempted}/{self.total_stages} skipped={self.skipped_stages} active={active} "

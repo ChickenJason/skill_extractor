@@ -1,4 +1,4 @@
-"""Current annotation configuration and identity checks for standalone stages."""
+"""Current annotation configuration and identity checks."""
 
 from pathlib import Path
 from typing import Any
@@ -36,7 +36,7 @@ def validate_structure(config: dict[str, Any]) -> None:
         raise ValueError("Invalid consensus schema")
 
 
-def load_config(path: Path, *, inference=False) -> dict[str, Any]:
+def load_config(path: Path) -> dict[str, Any]:
     """Expand one sibling defaults file. The effective settings define the run."""
     config = load_json(path)
     if not isinstance(config, dict):
@@ -50,8 +50,7 @@ def load_config(path: Path, *, inference=False) -> dict[str, Any]:
                 value = {**defaults[key], **value}
             defaults[key] = value
         config = defaults
-    if not inference or config.keys() != MODEL_FIELDS:
-        validate_structure(config)
+    validate_structure(config)
     resolve_provider(config)
     return config
 
@@ -62,7 +61,7 @@ def load_annotation_run(project_root: Path, config_path: Path, run_id: str):
     manifest = require_run(load_json(paths.manifest), "self_annotation")
     if manifest.get("run_id") != run_id:
         raise ValueError("Run ID differs from the annotation manifest")
-    settings = manifest["compatibility"]
+    settings = manifest["settings"]
     for field in ("annotation_schema", "consensus_schema", "aggregation"):
         if settings.get(field) != config[field]:
             raise ValueError(f"Run {field} differs from the active configuration")

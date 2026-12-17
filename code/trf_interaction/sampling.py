@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+import shutil
 from typing import Callable
 
 from common import sampling_lifecycle as lifecycle
@@ -101,7 +102,7 @@ def _prepare(branch, root, args, project_root, preview, saved_manifest):
     require(requested is not None, f"New runs require --{branch.name}-run")
     source = resolve_project_path(project_root, requested).resolve()
     source_manifest = read_baseline(source, branch.name)
-    inherited = source_manifest["compatibility"]
+    inherited = source_manifest["settings"]
     model, generation = inherited_request(inherited, args, default_temperature=0.7)
     count = 5 if args.samples is None else args.samples
     iou_threshold = DEFAULT_IOU_THRESHOLD if args.iou_threshold is None else args.iou_threshold
@@ -116,10 +117,14 @@ def _prepare(branch, root, args, project_root, preview, saved_manifest):
     manifest = _new_manifest(branch, args.run_id, settings, source, records,
                              source_manifest["provider"]["resolved"], preview)
     root.mkdir(parents=True, exist_ok=False)
-    atomic_write_json(root / "input_snapshot.json", {"records": records})
-    lifecycle.save_checkpoints(root, states, manifest)
-    if not preview:
-        atomic_write_json(root / "manifest.json", manifest)
+    try:
+        atomic_write_json(root / "input_snapshot.json", {"records": records})
+        lifecycle.save_checkpoints(root, states, manifest)
+        if not preview:
+            atomic_write_json(root / "manifest.json", manifest)
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
     return manifest, records, states
 
 

@@ -2,29 +2,13 @@
 
 from __future__ import annotations
 
-import argparse
 import difflib
 import json
 import re
-import sys
-from pathlib import Path
 from typing import Any
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CODE_ROOT = PROJECT_ROOT / "code"
-if str(CODE_ROOT) not in sys.path:
-    sys.path.insert(0, str(CODE_ROOT))
-
-from self_annotator.records import frozen_records, load_latest_query_records, prepare_republication  # noqa: E402
-from self_annotator.config import ANNOTATION_SCHEMA, load_annotation_run  # noqa: E402
-from common.io_utils import (  # noqa: E402
-    atomic_write_json,
-    atomic_write_jsonl,
-    sha256_file,
-    resolve_project_path,
-    utc_now,
-)
+from self_annotator.config import ANNOTATION_SCHEMA
+from common.io_utils import utc_now
 
 OPEN_TAG = "<skill>"
 CLOSE_TAG = "</skill>"
@@ -395,52 +379,3 @@ def build_parse_summary(parsed_records: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "failure_reasons": errors,
     }
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-id", required=True)
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=PROJECT_ROOT / "config" / "self_annotator_qwen.json",
-    )
-    parser.add_argument("--input", type=Path)
-    parser.add_argument("--output", type=Path)
-    args = parser.parse_args()
-
-    config, paths, manifest = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
-    input_path = (
-        resolve_project_path(PROJECT_ROOT, args.input)
-        if args.input is not None
-        else paths.raw / "responses.jsonl"
-    )
-    output_path = (
-        resolve_project_path(PROJECT_ROOT, args.output)
-        if args.output is not None
-        else paths.parsed / "samples.jsonl"
-    )
-    raw = paths.raw / "responses.jsonl"
-    if not input_path.is_file() or (input_path.resolve() != raw.resolve()
-                                    and sha256_file(input_path) != sha256_file(raw)):
-        raise ValueError("Input must match this run's raw answers")
-    latest = load_latest_query_records(raw, manifest, frozen_records(paths.root, manifest))
-    if (manifest["status"] in ("completed", "completed_with_errors")
-            and len(latest) != manifest["compatibility"]["selected_count"]):
-        raise ValueError("Missing raw answers for a completed run")
-    parsed_records = parse_raw_records([latest[idx] for idx in sorted(latest)])
-    canonical = output_path.resolve() == (paths.parsed / "samples.jsonl").resolve()
-    if canonical:
-        hashes = prepare_republication(paths, manifest, parsed_sha256=parsed_records)
-    atomic_write_jsonl(output_path, parsed_records)
-    summary = build_parse_summary(parsed_records)
-    summary["annotation_schema"] = config["annotation_schema"]
-    atomic_write_json(output_path.parent / "summary.json", summary)
-    if canonical:
-        manifest.update(hashes)
-        atomic_write_json(paths.manifest, manifest)
-    print(f"parsed {len(parsed_records)} inline samples -> {output_path}")
-
-
-if __name__ == "__main__":
-    main()

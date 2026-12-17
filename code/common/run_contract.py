@@ -5,7 +5,7 @@ import re
 
 from common.io_utils import atomic_write_jsonl, load_json, required_jsonl, sha256_json, validate_run_id
 
-RUN_SCHEMA = 5
+RUN_SCHEMA = 6
 STAGES = ("stage1", "stage2", "stage3")
 VOTING_VERSION = "skill-trf-half-consensus-fallback-v4-iou"
 REFLECTION_CHECKPOINT = 2
@@ -28,30 +28,25 @@ def require_run(manifest, mode, branch=None):
     if not isinstance(manifest.get("run_id"), str):
         raise ValueError("Missing run ID. Use a new run-id.")
     validate_run_id(manifest["run_id"])
-    baseline = mode in ("self_annotation", "inference")
-    key, other = ("compatibility", "settings") if baseline else ("settings", "compatibility")
-    settings = manifest.get(key)
-    if not isinstance(settings, dict) or other in manifest:
+    settings = manifest.get("settings")
+    if not isinstance(settings, dict) or "compatibility" in manifest:
         raise ValueError(f"Incompatible {mode} settings. Use a new run-id.")
 
     # Only structural identifiers used by this mode belong in a run header.
     expected = {}
-    if not baseline:
+    if mode != "self_annotation":
         expected["parser_version"] = PARSER_VERSION
     if mode == "multi_sample":
         expected["voting_version"] = VOTING_VERSION
-    if mode == "self_reflection" and branch == "trf":
+    if (mode == "self_reflection" and branch == "trf") or (
+        mode == "trf_interaction" and settings.get("variant") == "all"
+    ):
         expected["reflection_version"] = REFLECTION_CHECKPOINT
-    if mode == "trf_interaction" and settings.get("variant") == "all":
-        expected["reflection_checkpoint_version"] = REFLECTION_CHECKPOINT
     if any(type(manifest.get(k)) is not type(v) or manifest[k] != v for k, v in expected.items()):
         raise ValueError(f"Incompatible {mode} run. Use a new run-id.")
-    for block, allowed in ((manifest, {"schema_version", *expected}),
-                           (settings, {"parser_version"} if mode == "inference" else set())):
+    for block, allowed in ((manifest, {"schema_version", *expected}), (settings, set())):
         if any(name.endswith("version") and name not in allowed for name in block):
             raise ValueError("Incompatible run metadata. Use a new run-id.")
-    if mode == "inference" and settings.get("parser_version") != PARSER_VERSION:
-        raise ValueError("Invalid inference parser or settings. Use a new run-id.")
     provider = manifest.get("provider")
     if ("model" in manifest or not isinstance(provider, dict)
             or provider.keys() - {"name", "resolved", "api_key", "base_url"}
@@ -72,14 +67,17 @@ def require_run(manifest, mode, branch=None):
     return manifest
 
 
-def checkpoint_identity(manifest):
+def checkpoint_identity(manifest, *, settings_override=None):
     """Only immutable, result-affecting fields belong to a run's checkpoint identity."""
-    keys = ("schema_version", "run_id", "mode", "branch", "settings", "compatibility", "sources", "sources_config",
+    keys = ("schema_version", "run_id", "mode", "branch", "settings", "sources", "sources_config",
             "input_sha256", "template_sha256", "prompts_sha256", "groups", "retrieval",
             "offline_reaggregation", "reaggregation_source",
-            "parser_version", "voting_version", "reflection_version", "reflection_checkpoint_version")
-    return sha256_json({**{k: manifest[k] for k in keys if k in manifest},
-                        "provider": manifest["provider"]["resolved"]})
+            "parser_version", "voting_version", "reflection_version")
+    payload = {k: manifest[k] for k in keys if k in manifest}
+    if settings_override is not None:
+        payload["settings"] = settings_override
+    payload["provider"] = manifest["provider"]["resolved"]
+    return sha256_json(payload)
 
 
 def check_identity(manifest):

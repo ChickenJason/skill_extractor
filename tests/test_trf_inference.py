@@ -24,6 +24,7 @@ from common.run_contract import RUN_SCHEMA
 from common.io_utils import read_jsonl, sha256_file  # noqa: E402
 from common import inference_outputs, qwen_runtime, skill_spans
 from demo_retrieval import core as retrieval, ranking
+from self_annotator.config import load_config
 from trf_inference import AskQwen_trf, core, runner  # noqa: E402
 
 
@@ -572,11 +573,11 @@ class TrfRunTests(unittest.TestCase):
         write_pickle(root / FIXTURE_PATHS["trf_embeddings"], {
             "sql": [1.0, 0.0], "skill": [0.0, 1.0]
         })
-        write_json(root / "config/self_annotator_qwen.json", {
-            "model": {"name": "qwen-test"},
-            "generation": {"max_tokens": 128, "timeout_seconds": 1, "max_retries": 1},
-            "provider": {"name": "qwen"},
-        })
+        cfg = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
+        cfg["model"]["name"] = "qwen-test"
+        cfg["generation"].update(max_tokens=128, timeout_seconds=1, max_retries=1)
+        cfg["provider"]["name"] = "qwen"
+        write_json(root / "config/self_annotator_qwen.json", cfg)
 
     def test_input_paths_required_and_embedding_match_can_be_overridden(self) -> None:
         with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
@@ -608,7 +609,7 @@ class TrfRunTests(unittest.TestCase):
                     (root / "output/trf_inference/custom-match/manifest.json").read_text()
                 )
                 self.assertEqual(
-                    Path(manifest["compatibility"]["inputs"]["query_embeddings"]["path"]),
+                    Path(manifest["settings"]["inputs"]["query_embeddings"]["path"]),
                     alternate.resolve(),
                 )
 
@@ -643,7 +644,7 @@ class TrfRunTests(unittest.TestCase):
                     run_root = root / "output/trf_inference" / run_id
                     manifest = json.loads((run_root / "manifest.json").read_text())
                     self.assertEqual(
-                        manifest["compatibility"]["retrieval"]["ranking_rule"], rule
+                        manifest["settings"]["retrieval"]["ranking_rule"], rule
                     )
                     process = read_jsonl(run_root / "process.jsonl")[0]
                     self.assertEqual(
@@ -651,9 +652,9 @@ class TrfRunTests(unittest.TestCase):
                         rule,
                     )
                     if rule == "exact_votes":
-                        self.assertNotIn("uncertainty_audit", manifest["compatibility"]["inputs"])
+                        self.assertNotIn("uncertainty_audit", manifest["settings"]["inputs"])
                     else:
-                        self.assertIn("uncertainty_audit", manifest["compatibility"]["inputs"])
+                        self.assertIn("uncertainty_audit", manifest["settings"]["inputs"])
                 with self.assertRaisesRegex(ValueError, "settings differ"):
                     runner.run(self.args(
                         "--run-id", "ranking-span_f1", "--ranking-rule", "span_jaccard",
@@ -768,7 +769,7 @@ class TrfRunTests(unittest.TestCase):
                 result = runner.run(moved, client_factory=lambda **_: FakeClient())
                 self.assertEqual(result["statuses"], {"complete": 1})
                 write_json(alternate, [{"idx": 1, "sentence": "SQL!"}])
-                with self.assertRaisesRegex(ValueError, "Prompt template changed"):
+                with self.assertRaisesRegex(ValueError, "Resume prompts differ"):
                     runner.run(moved)
 
     def test_historical_preview_artifacts_are_untouched(self) -> None:
@@ -875,12 +876,12 @@ class TrfRunTests(unittest.TestCase):
             manifest_path = run_root / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(
-                manifest["compatibility"]["parser_version"], skill_spans.PARSER_VERSION
+                manifest["parser_version"], skill_spans.PARSER_VERSION
             )
-            manifest["compatibility"]["parser_version"] = "older-parser"
+            manifest["parser_version"] = "older-parser"
             write_json(manifest_path, manifest)
             with patch.object(runner, "PROJECT_ROOT", root):
-                with self.assertRaisesRegex(ValueError, "Invalid inference parser"):
+                with self.assertRaisesRegex(ValueError, "Incompatible inference run"):
                     runner.run(self.args(
                         "--run-id", "mojibake-recovery", "--limit", "1", "--resume"
                     ))
@@ -956,7 +957,7 @@ class TrfRunTests(unittest.TestCase):
                 for name in inference_outputs.RESULT_FILE_NAMES:
                     self.assertEqual([r["idx"] for r in read_jsonl(path / name)], [1, 2, 3])
                 manifest = json.loads((path / "manifest.json").read_text())
-                self.assertNotIn("workers", manifest["compatibility"])
+                self.assertNotIn("workers", manifest["settings"])
                 stats = manifest.pop("performance")
                 self.assertEqual((stats["workers"], stats["completed_tasks"],
                                   stats["failed_tasks"], stats["total_tokens"]), (2, 2, 1, 30))

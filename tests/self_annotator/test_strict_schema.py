@@ -275,64 +275,64 @@ class ManifestSchemaTests(unittest.TestCase):
         self.config["output"]["runs_root"] = str(self.root / "runs")
         self.paths = ASK.build_run_paths(self.config, "schema-test")
 
-    def compatibility(self, config=None):
-        return ASK.compatibility_payload(
+    def settings(self, config=None):
+        return ASK.settings_payload(
             input_path=self.input_path, records=[], template="<sentence_json>",
             config=self.config if config is None else config, limit=None,
         )
 
-    def manifest(self, compatibility, *, resume=False):
+    def manifest(self, settings, *, resume=False):
         if resume:
-            previous = ASK.load_resume_manifest(self.paths, compatibility, self.config)
+            previous = ASK.load_resume_manifest(self.paths, settings, self.config)
             return ASK._mark_resumed(self.paths, previous)
-        return ASK.create_manifest(self.paths, compatibility=compatibility,
+        return ASK.create_manifest(self.paths, settings=settings,
                                    config=self.config, base_url="https://example.invalid/v1")
 
     def test_strict_manifest_records_mode_identity_hash_and_resumes(self) -> None:
-        compatibility = self.compatibility()
-        self.assertEqual(compatibility["model"], {
+        settings = self.settings()
+        self.assertEqual(settings["model"], {
             "name": "test-model", "enable_thinking": False, "structured_output": True,
             "strict_schema": True, "response_schema_name": "skill_inline_annotation",
             "response_schema_sha256": sha256_json(EXPECTED_FORMAT["json_schema"]["schema"]),
         })
-        manifest = self.manifest(compatibility)
-        self.assertEqual(manifest["compatibility"], compatibility)
-        resumed = self.manifest(self.compatibility(), resume=True)
+        manifest = self.manifest(settings)
+        self.assertEqual(manifest["settings"], settings)
+        resumed = self.manifest(self.settings(), resume=True)
         self.assertIn("resumed_at", resumed)
 
     def test_qwen_manifest_records_non_strict_mode_and_resumes(self) -> None:
         self.config["provider"]["name"] = "qwen"
         self.config["model"]["strict_schema"] = False
-        compatibility = self.compatibility()
-        self.assertEqual(compatibility["model"], {
+        settings = self.settings()
+        self.assertEqual(settings["model"], {
             "name": "test-model", "enable_thinking": False, "structured_output": True,
             "strict_schema": False, "response_schema_name": None,
             "response_schema_sha256": None,
         })
-        self.manifest(compatibility)
-        resumed = self.manifest(self.compatibility(), resume=True)
+        self.manifest(settings)
+        resumed = self.manifest(self.settings(), resume=True)
         self.assertIn("resumed_at", resumed)
 
     def test_manifest_without_mode_metadata_cannot_resume_or_be_rewritten(self) -> None:
         self.config["provider"]["name"] = "qwen"
         self.config["model"]["strict_schema"] = False
-        old_payload = self.compatibility()
+        old_payload = self.settings()
         for field in ("strict_schema", "response_schema_name", "response_schema_sha256"):
             del old_payload["model"][field]
         self.manifest(old_payload)
         before = self.paths.manifest.read_bytes()
         with self.assertRaisesRegex(ValueError, "does not match"):
-            self.manifest(self.compatibility(), resume=True)
+            self.manifest(self.settings(), resume=True)
         self.assertEqual(self.paths.manifest.read_bytes(), before)
 
     def test_strict_run_cannot_resume_in_json_object_mode(self) -> None:
-        self.manifest(self.compatibility())
+        self.manifest(self.settings())
         self.config["model"]["strict_schema"] = False
         with self.assertRaisesRegex(ValueError, "does not match"):
-            self.manifest(self.compatibility(), resume=True)
+            self.manifest(self.settings(), resume=True)
 
     def test_model_and_temperature_changes_block_resume(self) -> None:
-        self.manifest(self.compatibility())
+        self.manifest(self.settings())
         for section, field, value in (
             ("model", "name", "different-model"),
             ("generation", "temperature", 0.4),
@@ -341,10 +341,10 @@ class ManifestSchemaTests(unittest.TestCase):
                 changed = deepcopy(self.config)
                 changed[section][field] = value
                 with self.assertRaisesRegex(ValueError, "does not match"):
-                    self.manifest(self.compatibility(changed), resume=True)
+                    self.manifest(self.settings(changed), resume=True)
 
     def test_schema_identity_or_definition_changes_block_resume(self) -> None:
-        self.manifest(self.compatibility())
+        self.manifest(self.settings())
         changed_schema = deepcopy(ASK.ANNOTATION_RESPONSE_SCHEMA)
         changed_schema["properties"]["annotated_sentence"]["minLength"] = 1
         for name, value in (
@@ -353,7 +353,7 @@ class ManifestSchemaTests(unittest.TestCase):
         ):
             with self.subTest(field=name), patch.object(ASK, name, value):
                 with self.assertRaisesRegex(ValueError, "does not match"):
-                    self.manifest(self.compatibility(), resume=True)
+                    self.manifest(self.settings(), resume=True)
 
 
 if __name__ == "__main__":

@@ -282,7 +282,7 @@ def test_pending_source_and_unused_metadata_do_not_block_sampling(sampling_fixtu
     _, roots = sampling_fixture
     mark_source_pending(roots["trf"], {1})
     (roots["trf"] / "process.jsonl").unlink()
-    mutate_json(roots["trf"] / "manifest.json", lambda x: x["compatibility"].pop("retrieval"))
+    mutate_json(roots["trf"] / "manifest.json", lambda x: x["settings"].pop("retrieval"))
     publish_results(roots["trf"])
     result = runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: SamplingClient())
     assert not result["has_errors"]

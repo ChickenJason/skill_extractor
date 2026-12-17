@@ -52,8 +52,8 @@ inference_outputs.py     按 idx 导出预测、提示词、状态、过程和�
 | 用途 | PowerShell 参数 | Python 参数 | 要求或默认值 |
 | --- | --- | --- | --- |
 | 本次推理 | `-RunId` | `--run-id` | 必填。新运行使用未占用的名称 |
-| 目标句子 | `-TestSet` | `--test-set` | 两种输入方式都必须提供 |
-| TRF 词表与向量 | `-TrfInput`、`-TrfEmbeddings` | `--trf-input`、`--trf-embeddings` | 两者都必须提供，包括使用公共检索快照时 |
+| 目标句子 | `-TestSet` | `--test-set` | 新建运行与预览必填，恢复时可省略 |
+| TRF 词表与向量 | `-TrfInput`、`-TrfEmbeddings` | `--trf-input`、`--trf-embeddings` | 新建运行与预览必填，恢复时可省略 |
 | 直接检索 | `-ExampleSet`、`-Decisions` | `--example-set`、`--decisions` | 显式提供示例句子和对应的完整自标注决策 |
 | 复用快照 | `-RetrievalInput` | `--retrieval-input` | 指向已有的公共检索目录，与直接检索二选一 |
 | 指定句子向量 | `-DemoEmbeddings`、`-QueryEmbeddings` | `--demo-embeddings`、`--query-embeddings` | 仅直接检索时可用，默认按 JSON 文件名查找 |
@@ -434,7 +434,7 @@ output/trf_inference/<run-id>/
 | `statuses.jsonl` | `idx`、`status`、`error`。错误记录含 `stage`、`type`、`message`，请求失败还记录 `attempts` |
 | `process.jsonl` | `idx`、`retrieval`、`responses`、`parsed`、`created_at`。响应按阶段保存正文、结束原因、耗时、尝试次数、响应 ID、请求格式和用量 |
 | `summary.json` | `expected_queries`、`statuses`、`attempt_records`、`successful_stage_calls` 和 `usage_all_attempts`。汇总保留全部已记录尝试中实际返回的响应与用量，包括后来重试过的句子 |
-| `manifest.json` | 当前为 `schema_version=5`、`mode=inference`、`branch=trf`。记录输入路径、模型、生成与检索设置、提示词和配置摘要、断点进度、性能与结果摘要 |
+| `manifest.json` | 当前为 `schema_version=6`、`mode=inference`、`branch=trf`。记录输入路径、模型、生成与检索设置、提示词和配置摘要、断点进度、性能与结果摘要 |
 
 下游读取逐句文件时按 `results_sha256` 核对实际使用的内容。要继续开展实验，可将当前格式的基线用作[证据交互、反思和多次采样](trf_interaction.md)、[双向交互](../code/bidirectional_interaction/README.md)或[双专家汇聚](fusion_agent.md)的输入。独立全量反思只需 TRF 基线，按分歧筛选或做证据交互还需要 Helpfulness 来源。[反思与采样流程](trf_reflection_sampling_flow.md)另列每轮的输入、输出和提示词。
 
@@ -520,16 +520,16 @@ $trfParams = @{
 
 #### Input
 
-保留原运行目录、输入文件和参数，尤其是 `manifest.json`、`prompts/records.json` 与 `attempts.jsonl`。在第 2.2 节同一 PowerShell 会话中复用 `$trfParams`。重新打开终端时先重新定义该参数表。
+保留原运行目录，尤其是 `manifest.json`、`prompts/records.json` 与 `attempts.jsonl`。恢复时只需指定原 `-RunId` 和 `-Resume`，无需重复传入数据与向量路径（显式传入时仍会做一致性校验）。
 
 ```powershell
-.\scripts\trf_inference\run.ps1 @trfParams -Resume -Workers 2
+.\scripts\trf_inference\run.ps1 -RunId trf-demo -Resume -Workers 2
 ```
 
 #### Process
 
 1. 每句尝试结束后主线程立即追加 `attempts.jsonl`，并执行 `flush` 和 `fsync`。并发运行时按 Ctrl+C 会停止分配新任务，等待在途请求结束，保存可提交的结果。若在同一句的三次请求之间强制退出，该句没有独立的阶段断点。
-2. 恢复时核对运行 ID、分支、服务商、模型、生成设置、检索参数、`limit` 和解析器版本。程序根据本次输入重新生成提示词及检索记录，核对 `template_sha256`、`prompts_sha256` 和冻结快照。输入文件可迁移，但重新生成的记录必须一致。
+2. 恢复时直接读取冻结的 `manifest.json` 与 `prompts/records.json`，核对运行 ID、分支、服务商、模型、生成设置、检索参数、`limit`、解析器版本以及当前代码模板的 `template_sha256`、`prompts_sha256`，无需重新加载 `.pkl` 向量或重跑检索。显式传入的参数或输入文件若与冻结记录冲突会报错。
 3. 逐行核对尝试归属、配置与记录摘要、查询编号及提示词摘要。成功记录还会重新解析 Stage 3 并核对预测和原文还原记录。已确认的日志进度不能倒退，同一句成功后不能再有新尝试。
 4. 如果末行缺少换行但内容完整，校验通过后补上换行。若末尾只有尚未写完的 JSON 片段，校验通过后截去该片段。已换行的损坏记录或混入其他运行的记录会导致恢复失败。
 5. 跳过 `complete`，其余句子从 Stage 1 开始。可以调整并发数。若要更换排序规则、模型、提示词内容或查询范围，应另建运行。

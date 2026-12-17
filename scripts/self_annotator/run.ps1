@@ -1,13 +1,13 @@
 param(
     [Parameter(Mandatory = $true)] [string]$RunId,
     [string]$InputPath,
-    [Nullable[int]]$Limit = $null,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -ge 0 })][string]$Limit,
     [switch]$Resume,
     [switch]$FailFast,
     [string]$ReaggregateFrom,
     [string]$ConfigPath,
     [string]$PythonExecutable = "python",
-    [ValidateRange(1, 2147483647)] [Nullable[int]]$Workers
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Workers
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,8 +25,8 @@ if ($ReaggregateFrom) {
         "--config", $Config, "--run-id", $RunId
     )
     if ($InputPath) { $Arguments += @("--input", $InputPath) }
-    if ($null -ne $Limit) { $Arguments += @("--limit", "$Limit") }
-    if ($null -ne $Workers) { $Arguments += @("--workers", "$Workers") }
+    if ($PSBoundParameters.ContainsKey("Limit")) { $Arguments += @("--limit", $Limit) }
+    if ($PSBoundParameters.ContainsKey("Workers")) { $Arguments += @("--workers", $Workers) }
     if ($Resume) { $Arguments += "--resume" }
     if ($FailFast) { $Arguments += "--fail-fast" }
 }

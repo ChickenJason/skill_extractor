@@ -82,8 +82,8 @@ python .\code\self_annotator\runner.py --run-id validation-only --validate-only
 # 新建运行，处理输入文件的前 10 句
 .\scripts\self_annotator\run.ps1 -RunId self-demo -InputPath .\data\raw\skill_sentences.json -Limit 10 -Workers 4
 
-# 在原运行上续跑，保持输入和条数限制，调整并发数
-.\scripts\self_annotator\run.ps1 -RunId self-demo -InputPath .\data\raw\skill_sentences.json -Limit 10 -Resume -Workers 2
+# 在原运行上续跑，可省略 -InputPath 和 -Limit（沿用冻结设置），调整并发数
+.\scripts\self_annotator\run.ps1 -RunId self-demo -Resume -Workers 2
 ```
 
 #### Output
@@ -118,7 +118,7 @@ python .\code\self_annotator\runner.py --run-id validation-only --validate-only
 
 - [config.py](../code/self_annotator/config.py) 从所选配置文件的目录读取 `defaults` 指定的公共设置，再用所选配置覆盖相应字段。同一配置块内按字段合并。配置格式为 `schema_version=1`，标注协议为 `skill-inline-span-v1`，共识协议为 `span-xmlc-majority-anchor-overlap-v2`。
 - 新建时先校验整个输入数组，再按 `--limit` 截取。若目标目录已经存在则拒绝覆盖。有待采样句子时先检查凭据，再创建目录并写入 Prompt 快照。
-- 续跑时逐句核对模板渲染结果与冻结快照，检查输入路径和内容、选中索引、条数限制、服务商、模型、响应格式、采样及聚合配置。仅重命名模板时同步更新 `prompt.template` 即可，正文变化需新建运行。
+- 续跑时逐句核对模板渲染结果与冻结快照，检查输入内容摘要、选中索引、条数限制、服务商、模型、响应格式、采样及聚合配置（可省略 `--input` 和 `--limit`，支持运行目录迁移后续跑）。仅重命名模板时同步更新 `prompt.template` 即可，正文变化需新建运行。
 - 主流程在同一进程内依次调用 `ask_qwen.py`、`parse_answers.py`、`consensus.py` 和 `selection.py` 的处理函数。初次发布前用 `validator.py` 校验结果，最后将文件摘要和验证结果写入清单。
 - 续跑时，`postprocessing` 保存的逐句响应摘要决定哪些句子需要重新解析、聚合和筛选。缓存完整时只更新有变化的句子，按 `idx` 合并并原子替换各输出文件。若某阶段文件缺失或内容变化，则从上游重建该阶段。
 - 若状态为 `completed`，解析器版本、缓存文件记录和五项发布摘要均匹配，则直接返回上次验证结果。JSONL 和正式标注按内容摘要核对，各 `summary.json` 按文件大小与修改时间核对。
@@ -148,7 +148,7 @@ output/self_annotator/<run-id>/
 └── run.log
 ```
 
-`manifest.json` 的运行格式为 `schema_version=5`、`mode=self_annotation`。`compatibility` 记录输入和实际运行参数，`performance` 记录最近一次在线采样统计，`postprocessing` 记录后处理缓存。只有实际发起采样时才会生成 `run.log`。
+`manifest.json` 的运行格式为 `schema_version=6`、`mode=self_annotation`。`settings` 记录输入和实际运行参数，`performance` 记录最近一次在线采样统计，`postprocessing` 记录后处理缓存。只有实际发起采样时才会生成 `run.log`。
 
 ### 1.3 生成零样本 Prompt
 
@@ -227,7 +227,7 @@ model.strict_schema=false（默认 Qwen 使用 JSON 对象，三份 GPT 配置�
 
 #### Input
 
-主流程直接传入本次采样后的最新记录。独立解析时还需同一运行的 `manifest.json` 和 `prompts/records.json`。默认读取 `raw/responses.jsonl`。指定 `--input` 时，该文件的内容必须与本次运行的原始响应一致。
+主流程直接传入本次采样后的最新记录（离线重聚合由 `reaggregate.py` 调用）。
 
 #### Process
 
@@ -261,8 +261,6 @@ model.strict_schema=false（默认 Qwen 使用 JSON 对象，三份 GPT 配置�
 直接解析成功记为 `ok`，恢复成功记为 `recovered`，请求或解析失败记为 `failed`。`recovery_methods` 列出恢复步骤，`reconstruction_status` 区分 `exact` 和 `projected`，投影恢复时 `source_edit_summary` 记录原句与去标签文本的差异。
 
 `parsed/summary.json` 汇总各状态数量、恢复方法和失败原因。
-
-独立运行时，如果写回默认位置的解析结果有变化，程序先撤销旧的下游摘要和后处理缓存。此时需依次重新聚合、筛选，或通过主入口 `-Resume` 重建结果。
 
 ### 1.6 存在性投票与跨度共识
 
@@ -330,8 +328,6 @@ model.strict_schema=false（默认 Qwen 使用 JSON 对象，三份 GPT 配置�
 
 Jaccard 按 `label_id` 集合计算。两个空集的相似度为 1，没有可比较的样本对时均值为 `null`。标签熵取所有出现过的跨度在有效回答中出现与否的二元熵均值。跨度数量同时记录每次采样的值、均值、最小值和最大值。
 
-单独执行 `consensus.py` 时先核对 `parsed_sha256`。若共识或不确定性审计发生变化，旧决策与正式标注的摘要会失效，需重新执行 `selection.py` 或通过主入口续跑。
-
 ### 1.7 跨度家族硬匹配
 
 **[code/self_annotator/hard_span_matcher.py](../code/self_annotator/hard_span_matcher.py)**
@@ -380,14 +376,14 @@ threshold = min(0.85, 0.45 + 0.05 × (word_units - 1))
 
 #### Input
 
-读取 `aggregated/consensus.jsonl` 和 `manifest.json`。单独执行 `selection.py` 时先核对解析、共识和不确定性审计文件的 SHA-256。
+由主流程或离线重聚合传入共识结果与清单信息。
 
 #### Process
 
 - 检查 `idx` 唯一、原句为字符串、状态合法，且 `spans` 为字符串列表。
 - `accepted` 必须满足 `has_skill=1` 且跨度非空。`negative` 必须满足 `has_skill=0` 且 `spans=[]`。这两类进入正式标注。
 - `unsolved` 和 `abstained` 只保留在完整决策中，要求 `has_skill=null` 且 `spans=[]`。
-- 两份结果都按 `idx` 排序，`record_id` 为 `str(idx)`。`dataset_id` 和 `source_sha256` 分别取自清单中的 `compatibility.dataset_id` 和 `compatibility.input_sha256`。
+- 两份结果都按 `idx` 排序，`record_id` 为 `str(idx)`。`dataset_id` 和 `source_sha256` 分别取自清单中的 `settings.dataset_id` 和 `settings.input_sha256`。
 
 #### Output
 
@@ -498,7 +494,7 @@ output/self_annotator/<new-run-id>/
 └── manifest.json
 ```
 
-派生清单记录 `run_kind=offline_reaggregation`、`network_called=false` 和 `source_unchanged=true`（成功时）。`compatibility` 保存来源 Run ID、路径、哈希、数据集标识、输入摘要、选中条数及本次聚合设置。
+派生清单记录 `run_kind=offline_reaggregation`、`network_called=false` 和 `source_unchanged=true`（成功时）。`settings` 保存来源 Run ID、路径、哈希、数据集标识、输入摘要、选中条数及本次聚合设置。
 
 `raw/source_reference.json` 保存来源引用。原始响应和 Prompt 快照仍保存在原运行中。若需补采失败句子，用原 Run ID 加 `-Resume`。若需再次重聚合，仍指定原始目录。
 

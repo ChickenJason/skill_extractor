@@ -15,7 +15,7 @@
 | `config/self_annotator_gpt6_sol.json` | `gpt-6-sol` | `skill_annotation_gpt.txt` | 严格 JSON Schema |
 | `config/self_annotator_gpt6_sol_minimal.json` | `gpt-6-sol` | `skill_annotation_minimal.txt` | 严格 JSON Schema |
 
-四份配置通过 `defaults` 引用同目录的 [annotation_defaults.json](../../config/annotation_defaults.json)。公共文件包含数据、采样、聚合、输出和通用模型设置。各配置指定服务商、模型名、响应约束与模板。加载时先读取公共值，再用当前配置覆盖同名字段。自定义配置也可以直接提供全部字段。运行清单在 `compatibility` 中记录输入、模型、采样和聚合设置，另存模板与提示词快照的摘要。
+四份配置通过 `defaults` 引用同目录的 [annotation_defaults.json](../../config/annotation_defaults.json)。公共文件包含数据、采样、聚合、输出和通用模型设置。各配置指定服务商、模型名、响应约束与模板。加载时先读取公共值，再用当前配置覆盖同名字段。自定义配置也可以直接提供全部字段。运行清单在 `settings` 中记录输入、模型、采样和聚合设置，另存模板与提示词快照的摘要。
 
 模板位于 `code/self_annotator/prompt_template/`。GPT 两份标准配置共用同一模板。极简模板要求保留动作及必要的对象或补足语，仅在各跨度可独立表达含义时拆分并列技能。
 
@@ -78,17 +78,16 @@ GPT 配置同时启用 `model.structured_output=true` 和 `model.strict_schema=t
 
 `manifest.json` 的 `performance` 记录最近一次在线采样的并发数、耗时、每分钟处理的句数、各采样位置的平均请求耗时、重试次数和 Token 用量。`raw/summary.json` 仍按整次运行中每个 `idx` 的最新记录汇总。
 
-中断后保持原输入、条数限制、模型和采样设置，使用同一 Run ID 加 `-Resume`。程序校验服务商、响应结构、模板正文和提示词快照。模板仅改名时，请同步更新配置中的 `prompt.template`。正文有变动时须使用新 Run ID。
+中断后使用同一 Run ID 加 `-Resume`（可省略 `-InputPath` 和 `-Limit`，直接沿用冻结设置，支持运行目录迁移后续跑）。程序校验服务商、响应结构、模板正文和提示词快照。模板仅改名时，请同步更新配置中的 `prompt.template`。正文有变动时须使用新 Run ID。
 
 ### 断点恢复与增量处理
 
 主入口在同一进程内完成采样、解析、聚合和选择。每次启动都会加载模板并校验占位符，恢复时还核对原始输入和冻结提示词的哈希。只有待采样的句子需要模型凭据。
 
-- 读取原始响应时，先逐行核对运行 ID、模型、冻结原句、提示词和五个采样位置，再按 `idx` 取最后一组。独立解析的 `--input` 必须与本运行的原始回答内容相同。
+- 读取原始响应时，先逐行核对运行 ID、模型、冻结原句、提示词和五个采样位置，再按 `idx` 取最后一组。末尾若因强制中断留下未换行的半截记录，校验通过后会自动修复或截断。
 - 每句 5 次请求全部成功记为 `complete`，部分成功记为 `partial_failed`，全部失败记为 `failed`。默认会处理其余句子，有不完整的句子时运行状态为 `completed_with_errors`，仍会发布后处理结果。`-Resume` 只对缺失或未完整成功的句子重新采样 5 次。已收到 5 次成功响应的句子即使解析失败，也不会自动补采。
 - 响应变化后，缓存有效时只对相关句子重新解析、聚合和筛选。程序按 `idx` 合并结果，原子更新输出文件及汇总。
 - `manifest.json` 的 `postprocessing` 保存解析器标识、各句响应摘要、JSONL 与 `selected/annotations.json` 的内容摘要、各 `summary.json` 的大小和修改时间，以及上次验证结果。运行完成后，只有文件未变化，且解析、共识、不确定性审计、决策与正式标注的五项发布摘要均匹配时，恢复才会直接返回缓存结果。缺失派生文件时从已有数据重建相应阶段。
-- 单独运行 `parse_answers.py` 或 `consensus.py` 时，若新内容改变，程序先撤销下游结果的发布摘要及缓存，保留原文件。请依次执行后续聚合和选择，或在主入口使用 `-Resume`。在重新发布前，检索和抽取会拒绝旧决策。内容一致的重算不会使已发布的决策失效。
 - `manifest.json` 用 `annotations_sha256` 校验正式标注。只读验证会先核对解析结果、共识和决策，再从 `decisions.jsonl` 的 `accepted` 和 `negative` 记录重建预期标注，逐条比对字段类型、内容和顺序。即使文件长度和修改时间相同，替换后的标注也不能命中缓存。
 - 通过校验后，若首次执行在采样完成后中断，可从原始回复重建后续阶段。独立检查可使用 `validator.py`。检索和抽取都会核对决策文件与清单中的摘要和数据集身份。显式指定的审计文件也须与已发布的内容一致。
 
@@ -110,7 +109,7 @@ GPT 配置同时启用 `model.structured_output=true` 和 `model.strict_schema=t
 - `aggregated/uncertainty_audit.jsonl` 记录有效回答间的跨度集合 Jaccard、标签熵和跨度数量，对应清单中的 `audit_sha256`。
 - `selected/annotations.json` 只含 `accepted` 和 `negative`，`spans` 为字符串列表。
 - `selected/decisions.jsonl` 保留四类决策、投票结果、接受的字符区间和判定原因。`unsolved` 与 `abstained` 的 `has_skill` 为 `null`，`spans` 为空。
-- `manifest.json` 记录运行状态、输入、配置与结果摘要。当前运行采用 `schema_version=5` 和 `mode=self_annotation`。
+- `manifest.json` 记录运行状态、输入、配置与结果摘要。当前运行采用 `schema_version=6` 和 `mode=self_annotation`。
 
 以下校验不调用模型：
 

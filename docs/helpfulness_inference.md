@@ -80,8 +80,8 @@ $helpfulnessParams = @{
 默认一次执行一条对话。在上面的 PowerShell 命令末尾加 `-Workers 4`（Python 为 `--workers 4`）即可同时推理最多 4 条句子。参数须为正整数。每条对话仍按 Stage 1 → Stage 2 → Stage 3 执行，工作线程各自复用客户端。并发上限按单个进程计算，同时启动多个脚本时会叠加。若出现接口限流，可中断后降低并发数恢复。
 
 ```powershell
-# 复用上述参数和原有 RunId，已完成的句子会跳过
-.\scripts\helpfulness_inference\run.ps1 @helpfulnessParams -Resume -Workers 2
+# 仅需指定原有 RunId 与 -Resume（无需重传数据路径），已完成的句子会跳过
+.\scripts\helpfulness_inference\run.ps1 -RunId $helpfulnessParams.RunId -Resume -Workers 2
 ```
 
 并发数不参与恢复时的参数校验，每次省略时均按 1 执行。离线预览不会启动线程池。主线程按完成顺序将每句尝试追加到 `attempts.jsonl` 并同步到磁盘。按 Ctrl+C 后停止分派新任务，并发中的请求可能要等到响应或超时。正常结束或安全中断时才按 idx 排序生成四份逐句结果和汇总，运行中请看终端或日志。使用 `-Resume` 跳过已保存的成功句子，其余句子从 Stage 1 重试。同一 Run ID 省略 `-Resume` 时会报错并保留原目录。详见[基线断点恢复](../README.md#trf-和-helpfulness-基线断点恢复)。

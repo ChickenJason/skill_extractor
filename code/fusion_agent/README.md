@@ -35,7 +35,7 @@
 
 | 策略 | 清单依据 | 预测和状态的位置 |
 |---|---|---|
-| 基础推理 | `compatibility` | 根目录 |
+| 基础推理 | `mode=inference` | 根目录 |
 | 多次采样 | `mode=multi_sample` | `multi_sample_all/` |
 | 自我反思 | `mode=self_reflection` | `self_reflection_all/` |
 | 双向交互 | `mode=bidirectional` | `trf/` 或 `helpfulness/` 下的预测，根目录下的共享状态 |
@@ -78,7 +78,7 @@
 
 请先生成当前格式的专家运行，再把两个目录写入清单。历史目录只供归档查看。
 
-默认继承所选 TRF 运行的模型、服务提供方、最大输出长度、超时和请求重试设置，温度默认为 0。基础推理取 `compatibility`，采样和反思取 `settings`，双向交互取 `settings.branches.trf`。Qwen 使用 `DASHSCOPE_API_KEY`、`DASHSCOPE_BASE_URL`，OpenAI 使用 `OPENAI_API_KEY` 和可选的 `OPENAI_BASE_URL`。`-Model` 只更换同一服务上的模型名称。
+默认继承所选 TRF 运行的模型、服务提供方、最大输出长度、超时和请求重试设置，温度默认为 0。基础推理、采样和反思取 `settings`，双向交互取 `settings.branches.trf`。Qwen 使用 `DASHSCOPE_API_KEY`、`DASHSCOPE_BASE_URL`，OpenAI 使用 `OPENAI_API_KEY` 和可选的 `OPENAI_BASE_URL`。`-Model` 只更换同一服务上的模型名称。
 
 ```powershell
 .\scripts\fusion_agent\run.ps1 -RunId fusion-base-01 -SourcesConfig config/fusion_sources.example.json -Workers 4

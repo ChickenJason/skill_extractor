@@ -203,9 +203,10 @@ class Performance:
     def progress(self, total: int, active: int) -> str:
         done = sum(self.statuses.values())
         elapsed = perf_counter() - self.started
-        eta = elapsed * (total - done) / done
+        eta = elapsed * (total - done) / done if done else 0.0
+        ratio = done / total if total else 1.0
         return (
-            f"{done}/{total} ({done / total:.1%}) active={active} "
+            f"{done}/{total} ({ratio:.1%}) active={active} "
             f"{60 * done / max(elapsed, 1e-6):.1f} tasks/min "
             f"elapsed={elapsed:.1f}s ETA={eta:.1f}s "
             f"request_errors={self.statuses['request_error']} "

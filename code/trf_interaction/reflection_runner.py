@@ -123,7 +123,7 @@ def prepare(args, project_root, preview, saved_manifest):
     peer_root = path(args.helpfulness_run) if scope != "all" else None
     source_manifest = read_baseline(trf_root, "trf")
     peer_manifest = read_baseline(peer_root, "helpfulness") if peer_root else None
-    inherited = source_manifest["compatibility"]
+    inherited = source_manifest["settings"]
     model, generation = inherited_request(inherited, args)
     validate_settings({"model": model, "generation": generation})
     records = _source_records(trf_root, peer_root, args.limit, rounds, scope, source_manifest, peer_manifest)

@@ -3,8 +3,8 @@ param(
     [string]$SourcesConfig,
     [string]$Model,
     [Nullable[double]]$Temperature,
-    [ValidateRange(1, 2147483647)][Nullable[int]]$MaxTokens,
-    [ValidateRange(1, 2147483647)][Nullable[int]]$Limit,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$MaxTokens,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Limit,
     [switch]$Preview,
     [switch]$Resume,
     [switch]$NoProgress,
@@ -26,8 +26,8 @@ if ($Model) { $Cli += @("--model", $Model) }
 if ($null -ne $Temperature) {
     $Cli += @("--temperature", ([double]$Temperature).ToString([Globalization.CultureInfo]::InvariantCulture))
 }
-if ($null -ne $MaxTokens) { $Cli += @("--max-tokens", "$MaxTokens") }
-if ($null -ne $Limit) { $Cli += @("--limit", "$Limit") }
+if ($PSBoundParameters.ContainsKey("MaxTokens")) { $Cli += @("--max-tokens", $MaxTokens) }
+if ($PSBoundParameters.ContainsKey("Limit")) { $Cli += @("--limit", $Limit) }
 if ($PSBoundParameters.ContainsKey("Workers")) { $Cli += @("--workers", $Workers) }
 if ($Resume) { $Cli += "--resume" }
 if ($NoProgress) { $Cli += "--no-progress" }

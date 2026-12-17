@@ -25,6 +25,7 @@ from demo_retrieval.cli import auto_decisions_path, raw_paths  # noqa: E402
 from demo_retrieval.runtime import resolve_retrieval  # noqa: E402
 from helpfulness_inference import core as helpful_core, runner as helpful_runner  # noqa: E402
 from helpfulness_inference.AskQwen_helpfulness import run_conversation  # noqa: E402
+from self_annotator.config import load_config
 from trf_inference import core as trf_core, runner as trf_runner  # noqa: E402
 
 
@@ -92,11 +93,11 @@ class SharedRetrievalTests(unittest.TestCase):
         publish_decisions(decisions)
         demo_vectors.write_bytes(pickle.dumps({1: [2.0, 0.0], 2: [0.0, 2.0], 3: [1.0, 1.0]}))
         query_vectors.write_bytes(pickle.dumps({1: [3.0, 0.0]}))
-        write_json(root / "config/self_annotator_qwen.json", {
-            "model": {"name": "qwen-fake"},
-            "generation": {"max_tokens": 128, "timeout_seconds": 1, "max_retries": 1},
-            "provider": {"name": "qwen"},
-        })
+        cfg = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
+        cfg["model"]["name"] = "qwen-fake"
+        cfg["generation"].update(max_tokens=128, timeout_seconds=1, max_retries=1)
+        cfg["provider"]["name"] = "qwen"
+        write_json(root / "config/self_annotator_qwen.json", cfg)
         return {"demo_input": demo, "query_input": query, "decisions": decisions,
                 "demo_embeddings": demo_vectors, "query_embeddings": query_vectors}
 
@@ -819,8 +820,82 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 )
                 self.assertEqual(result["statuses"], {"complete": 1})
                 self.assertEqual(client.call_parameters, [(0.0, 2048)] * 3)
+                resumed = helpful_runner.run(helpful_runner.parse_args(["--run-id", "tokens", "--resume"]))
+                self.assertEqual(resumed["statuses"], {"complete": 1})
                 with self.assertRaisesRegex(ValueError, "settings differ"):
-                    helpful_runner.run(helpful_runner.parse_args([*base, "--resume"]))
+                    helpful_runner.run(helpful_runner.parse_args([*base, "--max-tokens", "4096", "--resume"]))
+
+    def test_auto_decisions_resume_is_immune_to_newer_self_annotation_runs(self) -> None:
+        import shutil
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = SharedRetrievalTests().make_fixture(root)
+            initial_decisions = root / "output/self_annotator/aaa-initial/selected/decisions.jsonl"
+            initial_decisions.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(paths["decisions"], initial_decisions)
+            publish_decisions(initial_decisions, completed_at="2025-01-01T00:00:00Z")
+            client = FakeClient([
+                '{"has_skill":true,"skills":["SQL"]}',
+                '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
+                '{"example_id":2,"score":2,"reason":"Other"}]}',
+                '{"annotated_sentence":"Use <skill>SQL</skill>"}',
+            ], fail_at=2)
+            with patch.object(helpful_runner, "PROJECT_ROOT", root), patch.dict(
+                "os.environ", {"DASHSCOPE_API_KEY": "fake",
+                               "DASHSCOPE_BASE_URL": "https://example.invalid"}
+            ):
+                first = helpful_runner.run(
+                    helpful_runner.parse_args([
+                        "--run-id", "auto-dec",
+                        "--example-set", str(paths["demo_input"]),
+                        "--test-set", str(paths["query_input"]),
+                        "--demo-embeddings", str(paths["demo_embeddings"]),
+                        "--query-embeddings", str(paths["query_embeddings"]),
+                    ]),
+                    client_factory=lambda **_: client,
+                )
+                self.assertEqual(first["statuses"], {"request_error": 1})
+                newer_decisions = root / "output/self_annotator/zzz-newer/selected/decisions.jsonl"
+                newer_decisions.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(paths["decisions"], newer_decisions)
+                publish_decisions(newer_decisions, completed_at="2099-01-01T00:00:00Z")
+                retry = FakeClient([
+                    '{"has_skill":true,"skills":["SQL"]}',
+                    '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
+                    '{"example_id":2,"score":2,"reason":"Other"}]}',
+                    '{"annotated_sentence":"Use <skill>SQL</skill>"}',
+                ])
+                second = helpful_runner.run(
+                    helpful_runner.parse_args(["--run-id", "auto-dec", "--resume"]),
+                    client_factory=lambda **_: retry,
+                )
+                self.assertEqual(second["statuses"], {"complete": 1})
+
+            shell = shutil.which("pwsh") or shutil.which("powershell")
+            if shell:
+                capture = root / "capture.ps1"
+                capture.write_text("$args | ConvertTo-Json -Compress\n$global:LASTEXITCODE = 0\n")
+                for script_rel, parser in (
+                    ("scripts/trf_inference/run.ps1", trf_runner.parse_args),
+                    ("scripts/helpfulness_inference/run.ps1", helpful_runner.parse_args),
+                ):
+                    script = PROJECT_ROOT / script_rel
+                    proc = subprocess.run(
+                        [shell, "-NoProfile", "-NonInteractive", "-File", str(script),
+                         "-RunId", "resumed-only", "-Resume", "-PythonExecutable", str(capture)],
+                        capture_output=True, text=True, check=True,
+                    )
+                    parsed = parser(json.loads(proc.stdout)[1:])
+                    self.assertTrue(parsed.resume)
+                    self.assertIsNone(parsed.query_input)
+                    bad = subprocess.run(
+                        [shell, "-NoProfile", "-NonInteractive", "-File", str(script),
+                         "-RunId", "resumed-only", "-Resume", "-Workers", "1.5",
+                         "-PythonExecutable", str(capture)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(bad.returncode, 0)
 
 
 if __name__ == "__main__":

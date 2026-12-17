@@ -7,6 +7,7 @@ from collections import Counter
 from copy import deepcopy
 import json
 from pathlib import Path
+import shutil
 import sys
 from typing import Any, Callable
 
@@ -15,7 +16,7 @@ if str(PROJECT_ROOT / "code") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
 from common.io_utils import (  # noqa: E402
-    append_jsonl, atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, require,
+    append_jsonl, atomic_write_json, atomic_write_jsonl, load_json, read_recoverable_jsonl, require,
     resolve_project_path, utc_now, validate_run_id,
 )
 from common.qwen_runtime import (  # noqa: E402
@@ -166,7 +167,7 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
         raise FileExistsError(f"Run ID already exists: {root}. Use --resume or a new run-id.")
     snapshot = freeze_sources(_path(args.trf_run), _path(args.helpfulness_run) if args.helpfulness_run else None,
                               limit=args.limit)
-    inherited = snapshot["sources"]["trf"]["manifest"]["compatibility"]
+    inherited = snapshot["sources"]["trf"]["manifest"]["settings"]
     model, generation = inherited_request(inherited, args)
     variant = args.variant or "all"
     rounds = (1 if args.reflection_rounds is None else args.reflection_rounds) if variant == "all" else None
@@ -187,7 +188,7 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
     reflection_groups = [g for g in selected_groups if g.startswith("self_reflection_")]
     if reflection_groups:
         freeze_prompts(snapshot["records"], rounds or 0, reflection_groups)
-        manifest["reflection_checkpoint_version"] = REFLECTION_CHECKPOINT
+        manifest["reflection_version"] = REFLECTION_CHECKPOINT
         manifest["reflection_usage"] = {"usage_all_attempts": empty_usage(), "usage_requests": []}
     # Exclusive creation prevents accidental overwrite of another experiment.
     prepared_prompts = {g: [prompt_record(r, g) for r in snapshot["records"]]
@@ -196,22 +197,32 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
         [prepared_prompts, template_material(snapshot["records"], rounds)], snapshot["records"],
     ))
     manifest["config_sha256"] = checkpoint_identity(manifest)
-    root.mkdir(parents=True, exist_ok=False)
-    atomic_write_json(root / "input_snapshot.json", snapshot)
-    atomic_write_json(root / "cohort.json", cohort(snapshot["records"], evidence_groups, 0))
     for group in evidence_groups:
-        atomic_write_json(root / group / "prompts" / "records.json",
-                          prepared_prompts[group])
-        atomic_write_jsonl(root / group / "attempts.jsonl", [])
-    reflection_states = prepare_group_states(root, snapshot["records"], reflection_groups, rounds, manifest)
+        track_attempts(manifest, group, snapshot["records"], [], {})
+    root.mkdir(parents=True, exist_ok=False)
+    try:
+        atomic_write_json(root / "input_snapshot.json", snapshot)
+        atomic_write_json(root / "cohort.json", cohort(snapshot["records"], evidence_groups, 0))
+        for group in evidence_groups:
+            atomic_write_json(root / group / "prompts" / "records.json",
+                              prepared_prompts[group])
+            atomic_write_jsonl(root / group / "attempts.jsonl", [])
+        reflection_states = prepare_group_states(root, snapshot["records"], reflection_groups, rounds, manifest)
+        if reflection_states:
+            publish_groups(root, reflection_states, manifest)
+        else:
+            atomic_write_json(root / "manifest.json", manifest)
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
     return root, snapshot, manifest, reflection_states, prepared_prompts
 
 
 def _attempts(root: Path, records: list[dict[str, Any]], group: str, prompts, identity):
-    attempts = read_jsonl(root / group / "attempts.jsonl")
     by_id = {r["idx"]: r for r in records}
     latest = {}
-    for attempt in attempts:
+
+    def validate(attempt: dict[str, Any]) -> None:
         idx = attempt.get("idx")
         checked_checkpoint(attempt, identity, group)
         require(set(attempt) == {"idx", "created_at", "status", "messages", "responses", "parsed",
@@ -248,7 +259,9 @@ def _attempts(root: Path, records: list[dict[str, Any]], group: str, prompts, id
                     f"{group}: missing failed response")
         require(latest.get(idx, {}).get("status") != "complete", f"{group}: attempted a completed query again")
         latest[idx] = attempt
-    return attempts, latest
+
+    attempts, repair = read_recoverable_jsonl(root / group / "attempts.jsonl", validate)
+    return attempts, latest, repair
 
 
 def _write_group(root: Path, records: list[dict[str, Any]], group: str,
@@ -377,15 +390,22 @@ def run(args: argparse.Namespace, *, client_factory: Callable[..., Any] | None =
     records = snapshot["records"]
     frozen = {g: {p["idx"]: p for p in prompts} for g, prompts in prepared.items()}
     identity = manifest["config_sha256"]
-    states = {g: _attempts(root, records, g, frozen[g], identity) if args.resume else ([], {})
-              for g in frozen}
+    states = {}
+    repairs = []
+    for g in frozen:
+        if args.resume:
+            attempts, latest, repair = _attempts(root, records, g, frozen[g], identity)
+            states[g] = (attempts, latest)
+            repairs.append(repair)
+        else:
+            states[g] = ([], {})
     for group, (attempts, latest) in states.items():
         track_attempts(manifest, group, records, attempts, latest, restoring=args.resume)
     # No recovery writes until every evidence log and reflection group has passed.
-    if reflection_states:
-        publish_groups(root, reflection_states, manifest, recovering=args.resume)
-    elif not args.resume:
-        atomic_write_json(root / "manifest.json", manifest)
+    if args.resume and reflection_states:
+        publish_groups(root, reflection_states, manifest, recovering=True)
+    for repair in repairs:
+        repair()
     summaries = {}
 
     def publish(groups):

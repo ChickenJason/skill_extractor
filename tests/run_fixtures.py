@@ -18,9 +18,12 @@ def header(mode="inference", branch=None, records=()):
         "schema_version": RUN_SCHEMA, "mode": mode, "run_id": "fixture",
         **({"branch": branch} if branch else {}),
         "provider": {"resolved": "qwen"},
-        **({"parser_version": PARSER_VERSION} if mode not in ("self_annotation", "inference") else {}),
+        **({"parser_version": PARSER_VERSION} if mode != "self_annotation" else {}),
         **({"voting_version": VOTING_VERSION} if mode == "multi_sample" else {}),
-        **({"reflection_version": REFLECTION_CHECKPOINT} if mode == "self_reflection" and branch == "trf" else {}),
+        **({"reflection_version": REFLECTION_CHECKPOINT} if (
+            (mode == "self_reflection" and branch == "trf")
+            or (mode == "trf_interaction" and branch is None)
+        ) else {}),
         **prompt_hashes(templates, records),
     }
 
@@ -32,12 +35,14 @@ def publish_decisions(path, audit=None, **kwargs):
         row.update(record_id=str(row["idx"]), dataset_id="fixture")
         row.setdefault("source_sha256", digest)
     atomic_write_jsonl(path, rows)
-    atomic_write_json(path.parent.parent / "manifest.json", {
+    manifest = {
         **header("self_annotation"), "status": "completed", "run_id": path.parent.parent.name,
-        "compatibility": {"dataset_id": "fixture", "input_sha256": digest, "selected_count": len(rows)},
+        "settings": {"dataset_id": "fixture", "input_sha256": digest, "selected_count": len(rows)},
         "decisions_sha256": sha256_file(path), **kwargs,
         **({"audit_sha256": sha256_file(audit)} if audit else {}),
-    })
+    }
+    manifest["config_sha256"] = checkpoint_identity(manifest)
+    atomic_write_json(path.parent.parent / "manifest.json", manifest)
 
 
 def comparable_bytes(path):

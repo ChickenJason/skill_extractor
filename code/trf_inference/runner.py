@@ -37,8 +37,10 @@ def load_inputs(project_root, args):
 
 
 def _prompt_records(inputs, args, progress=None):
+    top_k = 5 if args.trf_top_k is None else args.trf_top_k
+
     def prepare(query, evidence):
-        retrieval = attach_trfs(evidence, inputs, trf_top_k=args.trf_top_k)
+        retrieval = attach_trfs(evidence, inputs, trf_top_k=top_k)
         return {"prompts": build_prompts(query, retrieval), "retrieval": retrieval}
 
     return prompt_records(inputs, args, progress, prepare)

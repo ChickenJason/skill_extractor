@@ -2,19 +2,9 @@
 
 from __future__ import annotations
 
-import argparse
 import json
-import sys
 from pathlib import Path
 from typing import Any
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CODE_ROOT = PROJECT_ROOT / "code"
-if str(CODE_ROOT) not in sys.path:
-    sys.path.insert(0, str(CODE_ROOT))
-
-from self_annotator.config import load_config  # noqa: E402
-from common.io_utils import atomic_write_json, load_json, resolve_project_path  # noqa: E402
 
 RESERVED_TAGS = ("<skill>", "</skill>")
 
@@ -74,55 +64,3 @@ def generate_prompts(
         }
         for item in records
     ]
-
-
-def main() -> None:
-    from self_annotator.ask_qwen import validate_config
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=PROJECT_ROOT / "config" / "self_annotator_qwen.json",
-    )
-    parser.add_argument("--input", type=Path)
-    parser.add_argument("--output", type=Path)
-    parser.add_argument("--limit", type=int)
-    parser.add_argument("--validate-only", action="store_true")
-    args = parser.parse_args()
-
-    config_path = resolve_project_path(PROJECT_ROOT, args.config)
-    config = load_config(config_path)
-    validate_config(config)
-    input_path = (
-        resolve_project_path(PROJECT_ROOT, args.input)
-        if args.input is not None
-        else resolve_project_path(PROJECT_ROOT, config["input"])
-    )
-    prompt_config = config["prompt"]
-    prompt_path = resolve_project_path(PROJECT_ROOT, prompt_config["template"])
-    records = validate_records(load_json(input_path))
-    template = load_prompt_template(prompt_path)
-
-    if args.validate_only:
-        print(f"validated {len(records)} records from {input_path}")
-        return
-    if args.limit is not None:
-        if args.limit < 0:
-            raise ValueError("--limit must be non-negative")
-        records = records[: args.limit]
-
-    if args.output is None:
-        raise ValueError("--output is required unless --validate-only is used")
-    output_path = resolve_project_path(PROJECT_ROOT, args.output)
-    prompts = generate_prompts(records, template)
-    if output_path.exists():
-        raise FileExistsError(f"Prompt output already exists: {output_path}")
-    atomic_write_json(output_path, prompts)
-    print(
-        f"generated {len(prompts)} prompts from {prompt_path} -> {output_path}"
-    )
-
-
-if __name__ == "__main__":
-    main()

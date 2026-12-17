@@ -12,7 +12,7 @@ from common.run_contract import (
     RUN_SCHEMA, STAGES, baseline_prompts, published_result, read_baseline, require_run,
 )
 from common.io_utils import indexed, require, utc_now
-from common.skill_spans import PARSER_VERSION
+from common.skill_spans import PARSER_VERSION, canonical_prediction
 from demo_retrieval.ranking import RANKING_RULES, RANKING_VERSION
 from trf_interaction.core import span_keys
 
@@ -57,8 +57,8 @@ def demo_common(demo: dict[str, Any]) -> dict[str, Any]:
     return {k: demo[k] for k in DEMO_FIELDS}
 
 
-def validate_demos(rows: Any, parameters: dict[str, Any]) -> None:
-    """Check retrieval metadata; use upstream pseudo-labels without revalidating spans."""
+def validate_demos(rows: Any, parameters: dict[str, Any], *, pseudo: bool = False) -> None:
+    """Check retrieval metadata and pseudo-label span offsets."""
     indexed(rows, "retrieval examples")
     for row in rows:
         require(all(k in row for k in DEMO_FIELDS), "Missing example metadata")
@@ -73,6 +73,10 @@ def validate_demos(rows: Any, parameters: dict[str, Any]) -> None:
                 and isinstance(consistency.get("formula"), str)
                 and type(consistency.get("score")) in (int, float)
                 and consistency["score"] >= 0, "Invalid consistency metadata")
+        if pseudo:
+            annotation = canonical_prediction(row["sentence"], row.get("pseudo_annotation"))
+            require(annotation["has_skill"] == (row["decision_status"] == "accepted"),
+                    "Example pseudo-label disagrees with decision_status")
 
 
 def _validate_retrieval(value: Any, query: dict[str, Any], params: dict[str, Any], *, pseudo: bool):
@@ -82,7 +86,7 @@ def _validate_retrieval(value: Any, query: dict[str, Any], params: dict[str, Any
         require(value["idx"] == query["idx"] and value.get("sentence") == query["sentence"],
                 "Retrieval query does not match prediction query")
     for key in ("nearest", "demonstrations"):
-        validate_demos(value[key], params)
+        validate_demos(value[key], params, pseudo=pseudo)
     nearest, demos = value["nearest"], value["demonstrations"]
     require(len(nearest) <= params["neighbors"]
             and len(demos) == min(params["examples"], len(nearest)), "Invalid retrieval counts")
@@ -96,7 +100,7 @@ def _validate_retrieval(value: Any, query: dict[str, Any], params: dict[str, Any
 
 
 def validate_state(state: dict[str, Any], query: dict[str, Any], branch: str) -> None:
-    """Use saved predictions/scores; retain raw responses as conversation and audit data."""
+    """Validate saved predictions, scores and raw conversation records."""
     label = f"{branch} idx={query['idx']}"
     status, error = state.get("status"), state.get("error")
     require(status in ("complete", "format_error", "request_error", "pending"), f"{label}: invalid status")
@@ -105,6 +109,7 @@ def validate_state(state: dict[str, Any], query: dict[str, Any], branch: str) ->
             and isinstance(parsed, dict) and set(parsed) == set(STAGES), f"{label}: missing stage records")
     if status == "complete":
         require(error is None, f"{label}: complete query has an error")
+        canonical_prediction(query["sentence"], state.get("prediction"))
         stop = 3
     elif status == "pending":
         # Baseline runners persist empty stage records until an attempt finishes.
@@ -148,7 +153,7 @@ def derive_record(record: dict[str, Any], params: dict[str, Any]) -> dict[str, A
         state = record[branch]
         if branch == "helpfulness" and state is None:
             continue
-        validate_demos(state["demonstrations"], params)
+        validate_demos(state["demonstrations"], params, pseudo=branch == "helpfulness")
         require(len(state["demonstrations"]) <= params["examples"], "Too many selected examples")
         validate_state(state, record, branch)
     trf, peer = record["trf"], record["helpfulness"]
@@ -176,7 +181,7 @@ def derive_record(record: dict[str, Any], params: dict[str, Any]) -> dict[str, A
 def _load_source(root: Path, branch: str) -> dict[str, Any]:
     # Read once; retain this configuration in the frozen source snapshot.
     manifest = read_baseline(root, branch)
-    settings = manifest.get("compatibility", {})
+    settings = manifest.get("settings", {})
     parameters = validate_parameters(settings.get("retrieval"))
     predictions = published_result(root, manifest, "predictions.jsonl")
     require(bool(predictions), f"{root}: empty source")
@@ -196,10 +201,16 @@ def _load_source(root: Path, branch: str) -> dict[str, Any]:
                 f"{root}: invalid prediction record idx={idx}")
         item = process[idx]
         _validate_retrieval(item.get("retrieval"), query, parameters, pseudo=branch == "helpfulness")
-        state = {"prediction": query["prediction"],
-                 "status": statuses[idx].get("status"), "error": statuses[idx].get("error"),
-                 "responses": item.get("responses"), "parsed": item.get("parsed"),
-                 "demonstrations": item["retrieval"]["demonstrations"]}
+        state = {
+            "prediction": canonical_prediction(query["sentence"], query["prediction"])
+            if statuses[idx].get("status") == "complete" else query["prediction"],
+            "status": statuses[idx].get("status"), "error": statuses[idx].get("error"),
+            "responses": item.get("responses"), "parsed": item.get("parsed"),
+            "demonstrations": [
+                {**demo, "pseudo_annotation": canonical_prediction(demo["sentence"], demo["pseudo_annotation"])}
+                for demo in item["retrieval"]["demonstrations"]
+            ] if branch == "helpfulness" else item["retrieval"]["demonstrations"],
+        }
         if branch == "trf":
             saved = snapshots[idx]
             require(saved.get("sentence") == query["sentence"]
@@ -229,7 +240,7 @@ def freeze_sources(trf_root: Path, helpfulness_root: Path | None = None, *, limi
             require(sentence == peer["queries"][idx]["sentence"], f"Source query sentence differs idx={idx}")
         records.append(derive_record({"idx": idx, "sentence": sentence, "trf": trf["states"][idx],
                                       "helpfulness": peer["states"][idx] if peer else None}, trf["parameters"]))
-    settings = trf["manifest"]["compatibility"]
+    settings = trf["manifest"]["settings"]
     validate_settings(settings)
     return {"schema_version": RUN_SCHEMA,
             "parser_version": PARSER_VERSION, "created_at": utc_now(), "limit": limit,
@@ -255,11 +266,11 @@ def validate_snapshot(snapshot: Any) -> None:
     for branch in snapshot["sources"]:
         source = snapshot["sources"][branch]
         require_run(source["manifest"], "inference", branch)
-        settings = source["manifest"]["compatibility"]
+        settings = source["manifest"]["settings"]
         require(isinstance(source.get("path"), str)
                 and validate_parameters(settings.get("retrieval")) == params,
                 "Invalid frozen source metadata")
-    inherited = snapshot["sources"]["trf"]["manifest"]["compatibility"]
+    inherited = snapshot["sources"]["trf"]["manifest"]["settings"]
     validate_settings(inherited)
     for row in rows:
         require((row.get("helpfulness") is not None) == ("helpfulness" in snapshot["sources"]),

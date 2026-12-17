@@ -307,7 +307,7 @@ def test_parallel_groups_keep_separate_checkpoints_and_usage(fixture, scope):
 
 def test_unused_metadata_and_helpfulness_do_not_block_all_scope(fixture):
     _, roots = fixture
-    mutate_json(roots["trf"] / "manifest.json", lambda x: x["compatibility"].pop("retrieval"))
+    mutate_json(roots["trf"] / "manifest.json", lambda x: x["settings"].pop("retrieval"))
     process = read_jsonl(roots["trf"] / "process.jsonl")
     for row in process:
         row.pop("parsed")
@@ -430,19 +430,14 @@ def test_resume_requires_new_format_and_never_reads_old_logs(fixture, monkeypatc
     old_log.write_text("Old log must not be read or converted", encoding="utf-8")
     if case == "obsolete_checkpoint":
         manifest = load_json(root / "manifest.json")
-        if variant == "self_reflection":
-            manifest["reflection_version"] = 1
-        else:
-            manifest["reflection_checkpoint_version"] = 1
+        manifest["reflection_version"] = 1
         atomic_write_json(root / "manifest.json", manifest)
         expected = "Incompatible|Invalid run mode"
     elif case == "old_format":
         manifest = load_json(root / "manifest.json")
         if variant == "self_reflection":
             manifest.pop("mode")
-            manifest.pop("reflection_version")
-        else:
-            manifest.pop("reflection_checkpoint_version")
+        manifest.pop("reflection_version")
         atomic_write_json(root / "manifest.json", manifest)
         expected = "Incompatible|Invalid run mode"
     else:

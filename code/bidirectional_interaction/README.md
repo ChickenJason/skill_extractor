@@ -22,7 +22,7 @@
 
 程序先读取双方文件，检查各文件的 `idx` 唯一性及索引集合对齐。然后按 `idx` 升序应用 `-Limit`，仅对入选样本核对原句、状态和三阶段内容，构造固定前缀与任务。未入选样本的跨度、原句或回答有误不影响本次运行。文件无法解析、缺少索引或集合不匹配仍会阻止运行。
 
-每个来源的 `manifest.json` 只读一次，从 `compatibility` 读取模型和生成参数。允许模型、参数和示例不同，两个分支须使用同一模型服务提供方。
+每个来源的 `manifest.json` 只读一次，从 `settings` 读取模型和生成参数。允许模型、参数和示例不同，两个分支须使用同一模型服务提供方。
 
 - 两边均需 `manifest.json`、`predictions.jsonl`、`statuses.jsonl` 和 `process.jsonl`。原始回答来自 `process.jsonl` 中的 `responses`。
 - TRF 使用 `prompts/records.json`。Helpfulness 使用 `prompts.jsonl`，其中包含根据 Stage 2 实际评分生成的 Stage 3 提示词。带占位符的预览模板无法还原此请求。

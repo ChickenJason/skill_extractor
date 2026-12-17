@@ -4,18 +4,18 @@ param(
     [string]$HelpfulnessRun,
     [ValidateSet("all", "evidence", "evidence_answer", "self_reflection", "multi_sample")][string]$Variant,
     [ValidateSet("both", "all", "disagree")][string]$Scope,
-    [Nullable[int]]$Limit,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Limit,
     [string]$Model,
-    [Nullable[int]]$MaxTokens,
-    [ValidateRange(0, 2147483647)][Nullable[int]]$ReflectionRounds,
-    [ValidateRange(1, 2147483647)][Nullable[int]]$Samples,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$MaxTokens,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -ge 0 })][string]$ReflectionRounds,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Samples,
     [Nullable[double]]$Temperature,
     [Nullable[double]]$IouThreshold,
     [string]$ReaggregateFrom,
     [switch]$Resume,
     [switch]$NoProgress,
     [string]$PythonExecutable = "python",
-    [ValidateRange(1, 2147483647)][Nullable[int]]$Workers
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Workers
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,7 +25,7 @@ if (-not $Resume -and -not $ReaggregateFrom) {
     if (-not $OnlyTrf -and -not $HelpfulnessRun) {
         throw "Evidence modes and disagree/both scopes require -HelpfulnessRun"
     }
-    if ($null -ne $ReflectionRounds -and $Variant -and $Variant -notin @("all", "self_reflection")) {
+    if ($PSBoundParameters.ContainsKey("ReflectionRounds") -and $Variant -and $Variant -notin @("all", "self_reflection")) {
         throw "-ReflectionRounds requires a self_reflection group"
     }
 }
@@ -38,11 +38,11 @@ $Optional = @{ "trf-run" = $TrfRun; "helpfulness-run" = $HelpfulnessRun;
 foreach ($Entry in $Optional.GetEnumerator()) {
     if ($Entry.Value) { $Cli += @("--$($Entry.Key)", $Entry.Value) }
 }
-if ($null -ne $Limit) { $Cli += @("--limit", "$Limit") }
-if ($null -ne $Workers) { $Cli += @("--workers", "$Workers") }
-if ($null -ne $MaxTokens) { $Cli += @("--max-tokens", "$MaxTokens") }
-if ($null -ne $ReflectionRounds) { $Cli += @("--reflection-rounds", "$ReflectionRounds") }
-if ($null -ne $Samples) { $Cli += @("--samples", "$Samples") }
+if ($PSBoundParameters.ContainsKey("Limit")) { $Cli += @("--limit", $Limit) }
+if ($PSBoundParameters.ContainsKey("Workers")) { $Cli += @("--workers", $Workers) }
+if ($PSBoundParameters.ContainsKey("MaxTokens")) { $Cli += @("--max-tokens", $MaxTokens) }
+if ($PSBoundParameters.ContainsKey("ReflectionRounds")) { $Cli += @("--reflection-rounds", $ReflectionRounds) }
+if ($PSBoundParameters.ContainsKey("Samples")) { $Cli += @("--samples", $Samples) }
 if ($null -ne $Temperature) {
     $Cli += @("--temperature", ([double]$Temperature).ToString([Globalization.CultureInfo]::InvariantCulture))
 }

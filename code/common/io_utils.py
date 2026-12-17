@@ -10,7 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 ENVIRONMENT_REFERENCE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
@@ -78,6 +78,65 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
                 raise TypeError(f"JSONL record at {path}:{line_number} must be an object")
             records.append(value)
     return records
+
+
+def read_recoverable_jsonl(
+    path: Path,
+    validate: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[list[dict[str, Any]], Callable[[], None]]:
+    """Read an append-only JSONL log and return a deferred tail-repair callback.
+
+    Committed (newline-terminated) records must parse and pass `validate`.
+    An unterminated final line is kept (and later given a newline) if it is a
+    valid complete JSON object passing `validate`, or truncated if torn mid-write.
+    No disk mutation occurs until the caller invokes the returned repair callback.
+    """
+    records: list[dict[str, Any]] = []
+    if not path.exists():
+        return records, lambda: None
+
+    tail_start: int | None = None
+    with path.open("rb") as stream:
+        for number, line in enumerate(stream, 1):
+            if not line.strip():
+                if not line.endswith(b"\n"):
+                    tail_start = stream.tell() - len(line)
+                    break
+                continue
+            terminated = line.endswith(b"\n")
+            try:
+                row = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                if terminated:
+                    raise ValueError(f"Invalid JSONL at {path}:{number}: {error}") from error
+                tail_start = stream.tell() - len(line)
+                break
+            if not isinstance(row, dict):
+                if terminated:
+                    raise ValueError(f"Invalid JSONL object at {path}:{number}")
+                tail_start = stream.tell() - len(line)
+                break
+            if validate is not None:
+                validate(row)
+            records.append(row)
+            if not terminated:
+                tail_start = stream.tell()
+        end = stream.tell()
+
+    def repair() -> None:
+        if tail_start is None:
+            return
+        with path.open("r+b") as stream:
+            if stream.seek(0, os.SEEK_END) != end:
+                raise ValueError(f"Log changed during recovery: {path}")
+            if tail_start == end:
+                stream.write(b"\n")
+            else:
+                stream.truncate(tail_start)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    return records, repair
 
 
 def _atomic_write(path: Path, text: str) -> None:

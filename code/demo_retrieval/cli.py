@@ -102,11 +102,21 @@ def raw_paths(project_root: Path, args: Any, *, ranking_rule: str) -> dict[str, 
 
 
 def check_inputs(parser, args, *, decisions_required=False):
+    if getattr(args, "resume", False):
+        if getattr(args, "retrieval_input", None):
+            try:
+                reject_raw_only(args)
+            except ValueError as error:
+                parser.error(str(error))
+        return
     required = {"--test-set": args.query_input}
     if not args.retrieval_input:
         required["--example-set"] = args.demo_input
         if decisions_required:
             required["--decisions"] = args.decisions
+    if decisions_required:
+        required["--trf-input"] = getattr(args, "trf_input", None)
+        required["--trf-embeddings"] = getattr(args, "trf_embeddings", None)
     missing = [flag for flag, value in required.items() if not value]
     if missing:
         parser.error(f"required input arguments are missing: {', '.join(missing)}")

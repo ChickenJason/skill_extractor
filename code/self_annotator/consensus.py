@@ -2,29 +2,19 @@
 
 from __future__ import annotations
 
-import argparse
 import math
-import sys
 from collections import defaultdict
 from itertools import combinations
 from pathlib import Path
 from typing import Any
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CODE_ROOT = PROJECT_ROOT / "code"
-if str(CODE_ROOT) not in sys.path:
-    sys.path.insert(0, str(CODE_ROOT))
-
-from self_annotator.records import check_artifact, prepare_republication  # noqa: E402
-from self_annotator.config import CONSENSUS_SCHEMA, load_annotation_run  # noqa: E402
-from common.io_utils import (  # noqa: E402
+from self_annotator.config import CONSENSUS_SCHEMA
+from common.io_utils import (
     atomic_write_json,
     atomic_write_jsonl,
-    read_jsonl,
     utc_now,
 )
-from self_annotator.hard_span_matcher import (  # noqa: E402
+from self_annotator.hard_span_matcher import (
     hard_match_family,
     positive_overlap,
 )
@@ -514,26 +504,3 @@ def write_aggregation_outputs(
     atomic_write_jsonl(output_dir / "aggregation_audit.jsonl", audit_records)
     atomic_write_jsonl(output_dir / "uncertainty_audit.jsonl", uncertainty_records)
     atomic_write_json(output_dir / "summary.json", build_summary(consensus_records))
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-id", required=True)
-    parser.add_argument(
-        "--config", type=Path, default=PROJECT_ROOT / "config" / "self_annotator_qwen.json"
-    )
-    args = parser.parse_args()
-
-    config, paths, manifest = load_annotation_run(PROJECT_ROOT, args.config, args.run_id)
-    check_artifact(paths.parsed / "samples.jsonl", manifest.get("parsed_sha256"))
-    records = read_jsonl(paths.parsed / "samples.jsonl")
-    consensus, audit, uncertainty = aggregate_records(records, config["aggregation"])
-    hashes = prepare_republication(paths, manifest, consensus_sha256=consensus, audit_sha256=uncertainty)
-    write_aggregation_outputs(paths.aggregated, consensus, audit, uncertainty)
-    manifest.update(hashes)
-    atomic_write_json(paths.manifest, manifest)
-    print(f"aggregated {len(consensus)} sentences -> {paths.aggregated}")
-
-
-if __name__ == "__main__":
-    main()

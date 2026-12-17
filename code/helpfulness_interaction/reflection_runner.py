@@ -94,7 +94,7 @@ def prepare(args, project_root, preview, saved_manifest=None):
     require(args.helpfulness_run is not None, "New runs require --helpfulness-run")
     source = resolve_project_path(project_root, args.helpfulness_run).resolve()
     source_manifest = read_baseline(source, "helpfulness")
-    inherited = source_manifest["compatibility"]
+    inherited = source_manifest["settings"]
     model, generation = inherited_request(inherited, args)
     validate_settings({"model": model, "generation": generation})
     rounds = 1 if args.reflection_rounds is None else args.reflection_rounds

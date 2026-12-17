@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import cached_property, partial
@@ -14,11 +12,8 @@ from typing import Any
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CODE_ROOT = PROJECT_ROOT / "code"
-if str(CODE_ROOT) not in sys.path:
-    sys.path.insert(0, str(CODE_ROOT))
 
-from common.run_contract import RUN_SCHEMA, require_run  # noqa: E402
+from common.run_contract import RUN_SCHEMA, check_identity, checkpoint_identity, require_run  # noqa: E402
 from common.concurrent_executor import (  # noqa: E402
     MeasuredClient, Performance, run_ready_requests, thread_clients,
 )
@@ -31,7 +26,6 @@ from common.io_utils import (  # noqa: E402
     expand_environment_references,
     load_json,
     redact_secrets,
-    resolve_project_path,
     sha256_file,
     sha256_json,
     utc_now,
@@ -48,7 +42,7 @@ from common.qwen_runtime import (  # noqa: E402
     resolve_provider,
 )
 from self_annotator import generate_prompts  # noqa: E402
-from self_annotator.records import ARTIFACTS, check_artifact, load_latest_query_records  # noqa: E402
+from self_annotator.records import ARTIFACTS, load_latest_query_records, track_raw_progress  # noqa: E402
 from self_annotator.config import load_config, validate_structure  # noqa: E402
 
 
@@ -244,10 +238,18 @@ def build_run_paths(config: dict[str, Any], run_id: str) -> SelfAnnotationRunPat
     return build_self_annotation_run_paths(PROJECT_ROOT, config["output"], run_id)
 
 
-def compatibility_payload(
+PORTABLE_LOCATION_KEYS = ("input_path", "prompt_input_path")
+
+
+def _comparable_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in settings.items() if k not in PORTABLE_LOCATION_KEYS}
+
+
+def settings_payload(
     *,
     input_path: Path,
     source_input_path: Path | None = None,
+    source_input_sha256: str | None = None,
     records: list[dict[str, Any]],
     config: dict[str, Any],
     limit: int | None,
@@ -255,15 +257,21 @@ def compatibility_payload(
 ) -> dict[str, Any]:
     response_schema = _response_schema(config)
     source_path = (source_input_path or input_path).resolve()
-    input_sha256 = sha256_file(source_path)
+    resolved_input = input_path.resolve()
+    input_sha256 = source_input_sha256 if source_input_sha256 is not None else sha256_file(source_path)
+    prompt_sha256 = (
+        input_sha256
+        if source_input_sha256 is None and source_path == resolved_input
+        else sha256_file(resolved_input)
+    )
     return {
         "template_sha256": sha256_json(template),
         "annotation_schema": config["annotation_schema"],
         "consensus_schema": config["consensus_schema"],
         "input_path": str(source_path),
         "input_sha256": input_sha256,
-        "prompt_input_path": str(input_path.resolve()),
-        "prompt_input_sha256": input_sha256 if source_path == input_path.resolve() else sha256_file(input_path),
+        "prompt_input_path": str(resolved_input),
+        "prompt_input_sha256": prompt_sha256,
         "dataset_id": f"sentence-dataset-{input_sha256[:16]}",
         "selected_count": len(records),
         "selected_indexes_sha256": sha256_json([record["idx"] for record in records]),
@@ -305,17 +313,25 @@ def validate_source_alignment(
         raise ValueError("Source sentences do not align with the prompt snapshot")
 
 
-def load_resume_manifest(paths, compatibility, config):
-    if not paths.manifest.is_file():
-        raise FileNotFoundError(f"Cannot resume without manifest: {paths.manifest}")
-    manifest = require_run(load_json(paths.manifest), "self_annotation")
+def load_resume_manifest(paths, settings, config, *, raw_manifest=None):
+    if raw_manifest is None:
+        if not paths.manifest.is_file():
+            raise FileNotFoundError(f"Cannot resume without manifest: {paths.manifest}")
+        raw_manifest = load_json(paths.manifest)
+    manifest = require_run(raw_manifest, "self_annotation")
     if manifest.get("run_id") != paths.root.name or manifest.get("run_kind") == "offline_reaggregation":
         raise ValueError("Expected the original self-annotation run. Use a new run-id.")
-    if manifest["template_sha256"] != compatibility["template_sha256"]:
+    if "config_sha256" in manifest:
+        expected_identity = checkpoint_identity(
+            manifest, settings_override=_comparable_settings(manifest["settings"])
+        )
+        if manifest["config_sha256"] != expected_identity:
+            raise ValueError("Frozen configuration changed. Use a new run-id.")
+    if manifest["template_sha256"] != settings["template_sha256"]:
         raise ValueError("Prompt template changed. Use a new run-id.")
-    if manifest["prompts_sha256"] != compatibility["prompt_input_sha256"]:
+    if manifest["prompts_sha256"] != settings["prompt_input_sha256"]:
         raise ValueError("Frozen prompts changed. Use a new run-id.")
-    if manifest.get("compatibility") != compatibility:
+    if _comparable_settings(manifest.get("settings", {})) != _comparable_settings(settings):
         raise ValueError("Resume configuration does not match the existing run manifest")
     require_resume_provider(manifest, config)
     return manifest
@@ -333,9 +349,11 @@ def _mark_resumed(paths, manifest):
 def create_manifest(
     paths: SelfAnnotationRunPaths,
     *,
-    compatibility: dict[str, Any],
+    settings: dict[str, Any],
     config: dict[str, Any],
     base_url: str | None,
+    records: list[dict[str, Any]] = (),
+    status: str = "running",
 ) -> dict[str, Any]:
     if paths.root.exists():
         unexpected = [path for path in paths.root.iterdir() if path != paths.prompts]
@@ -348,19 +366,23 @@ def create_manifest(
     manifest = {
         "schema_version": RUN_SCHEMA,
         "mode": "self_annotation",
-        "template_sha256": compatibility["template_sha256"],
-        "prompts_sha256": compatibility["prompt_input_sha256"],
+        "template_sha256": settings["template_sha256"],
+        "prompts_sha256": settings["prompt_input_sha256"],
         "run_id": paths.root.name,
-        "status": "running",
+        "status": status,
         "created_at": utc_now(),
         "provider": {
             "name": config["provider"]["name"],
             "base_url": base_url,
             "api_key": "<configured>",
         },
-        "compatibility": compatibility,
+        "settings": settings,
     }
     apply_resolved_provider(manifest, config, name=config["provider"]["name"])
+    manifest["config_sha256"] = checkpoint_identity(
+        manifest, settings_override=_comparable_settings(settings)
+    )
+    track_raw_progress(manifest, records, 0, {})
     atomic_write_json(paths.manifest, manifest)
     return manifest
 
@@ -485,11 +507,13 @@ class _SentenceClient(MeasuredClient):
         return super().chat(*args, **kwargs)
 
 
-def _sample_pending(get_client, pending, generation, response_path, latest, fail_fast, performance, run_id):
+def _sample_pending(get_client, pending, generation, response_path, latest, fail_fast, performance, run_id,
+                    committed=None):
     """Dispatch whole sentences. Only the calling thread writes or advances checkpoints."""
     remaining = iter(pending)
     failed_idx = None
     clean = True
+    appended = 0
     logger.info("Workers=%s pending=%s", performance.workers, len(pending))
 
     def prepare():
@@ -507,7 +531,7 @@ def _sample_pending(get_client, pending, generation, response_path, latest, fail
         return generate_responses_per_query_multiquery(client, query, generation), client
 
     def publish(idx, outcome, active):
-        nonlocal failed_idx, clean
+        nonlocal failed_idx, clean, appended
         if not clean:  # Never append past an interrupted write during shutdown.
             return
         record, client = outcome
@@ -515,6 +539,9 @@ def _sample_pending(get_client, pending, generation, response_path, latest, fail
         record["run_id"] = run_id
         append_jsonl(response_path, record)
         latest[idx] = record
+        appended += 1
+        if committed is not None:
+            committed[0] += 1
         clean = True
         complete = record["status"] == "complete"
         performance.record("complete" if complete else "request_error", client)
@@ -528,29 +555,43 @@ def _sample_pending(get_client, pending, generation, response_path, latest, fail
                        pool_factory=ThreadPoolExecutor, thread_name="self-annotator")
     if failed_idx is not None:
         raise RuntimeError(f"Qwen sampling failed for idx={failed_idx}")
+    return appended
 
 
-def sample_run(paths: SelfAnnotationRunPaths, config: RuntimeConfig, records, compatibility,
-               *, previous, fail_fast, workers=1):
+def sample_run(paths: SelfAnnotationRunPaths, config: RuntimeConfig, records, settings,
+               *, previous, resumed=False, fail_fast, workers=1):
     """Commit raw replies and pass the same latest-by-idx records to postprocessing."""
     response_path = paths.raw / "responses.jsonl"
-    latest = load_latest_query_records(response_path, previous, records) if previous is not None else {}
+    if previous is not None and resumed:
+        latest, raw_count = load_latest_query_records(response_path, previous, records, repair_tail=True)
+    else:
+        latest, raw_count = {}, 0
+    committed = [raw_count]
     pending = _pending_queries(records, latest)
     performance = Performance(workers)
     api_key, base_url = config.credentials if pending else ("", None)
     if previous is None:
-        manifest = create_manifest(paths, compatibility=compatibility, config=config, base_url=base_url)
-    else:
+        manifest = create_manifest(
+            paths, settings=settings, config=config, base_url=base_url, records=records
+        )
+    elif resumed:
         manifest = _mark_resumed(paths, previous) if pending else previous
+    else:
+        manifest = previous
+        if pending and (manifest.get("status") != "running" or manifest["provider"].get("base_url") != base_url):
+            manifest["status"] = "running"
+            manifest["provider"]["base_url"] = base_url
+            atomic_write_json(paths.manifest, manifest)
     try:
         if pending:
             configure_logging(paths.log)
             try:
                 with thread_clients(partial(build_client, config)) as get_client:
                     _sample_pending(get_client, pending, config["generation"], response_path,
-                                    latest, fail_fast, performance, manifest["run_id"])
+                                    latest, fail_fast, performance, manifest["run_id"], committed)
             finally:
                 manifest["performance"] = performance.snapshot()
+        track_raw_progress(manifest, records, committed[0], latest)
         summary = summarize_responses(latest, len(records))
         atomic_write_json(paths.raw / "summary.json", summary)
         manifest["status"] = "completed_with_errors" if any(
@@ -565,9 +606,11 @@ def sample_run(paths: SelfAnnotationRunPaths, config: RuntimeConfig, records, co
         return manifest, latest, {query["idx"] for query in pending}
     except KeyboardInterrupt:
         # The scheduler has drained any safely completed sentences. Resume from raw.
+        track_raw_progress(manifest, records, committed[0], latest)
         atomic_write_json(paths.manifest, manifest)
         raise
     except Exception as error:
+        track_raw_progress(manifest, records, committed[0], latest)
         manifest["status"] = "failed"
         manifest["failed_at"] = utc_now()
         manifest["error"] = {
@@ -590,83 +633,3 @@ def add_workers_argument(parser: argparse.ArgumentParser) -> None:
 
     parser.add_argument("--workers", type=positive_count, default=1, metavar="N",
                         help="Maximum concurrent sentences (default: 1).")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=PROJECT_ROOT / "config" / "self_annotator_qwen.json",
-    )
-    parser.add_argument("--input", required=True, type=Path, help="Rendered prompt records JSON")
-    parser.add_argument("--source-input", type=Path)
-    parser.add_argument("--run-id", required=True)
-    parser.add_argument("--limit", type=int)
-    parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--fail-fast", action="store_true")
-    add_workers_argument(parser)
-    args = parser.parse_args()
-
-    config_path = resolve_project_path(PROJECT_ROOT, args.config)
-    config = RuntimeConfig(load_config(config_path))
-    input_path = resolve_project_path(PROJECT_ROOT, args.input).resolve()
-    template = generate_prompts.load_prompt_template(resolve_project_path(PROJECT_ROOT, config["prompt"]["template"]))
-    records = validate_prompt_records(load_json(input_path), template, args.limit)
-    source_input_path = (
-        resolve_project_path(PROJECT_ROOT, args.source_input).resolve()
-        if args.source_input is not None
-        else input_path
-    )
-    if not args.resume and source_input_path != input_path:
-        validate_source_alignment(source_input_path, records, args.limit)
-
-    run_id = args.run_id
-    paths = build_run_paths(config, run_id)
-    compatibility = compatibility_payload(
-        input_path=input_path,
-        source_input_path=source_input_path,
-        records=records,
-        config=config,
-        template=template,
-        limit=args.limit,
-    )
-
-    if args.dry_run:
-        print(
-            json.dumps(
-                {
-                    "status": "dry-run",
-                    "run_id": run_id,
-                    "records": len(records),
-                    "model": config["model"]["name"],
-                    "samples": config["generation"]["samples"],
-                    "workers": args.workers,
-                    "input_sha256": compatibility["input_sha256"],
-                    "response_path": str(paths.raw / "responses.jsonl"),
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
-        return
-
-    if not args.resume and paths.root.exists():
-        raise FileExistsError(f"Run ID already exists: {paths.root}. Use --resume or a new run-id.")
-    if not args.resume:
-        # Keep the same portable snapshot used by the main runner, even for external input.
-        if records:
-            _ = config.credentials
-        snapshot = paths.prompts / "records.json"
-        snapshot.parent.mkdir(parents=True, exist_ok=False)
-        snapshot.write_bytes(input_path.read_bytes())
-    previous = load_resume_manifest(paths, compatibility, config) if args.resume else None
-    if previous is not None:
-        check_artifact(paths.prompts / "records.json", previous["prompts_sha256"])
-    sample_run(paths, config, records, compatibility, previous=previous,
-               fail_fast=args.fail_fast, workers=args.workers)
-
-
-if __name__ == "__main__":
-    main()

@@ -1,24 +1,29 @@
 """Check identity at the boundary between sampling, replay and publication."""
 
-from common.run_contract import require_run
-from common.io_utils import atomic_write_json, indexed, jsonl_sha256, load_json, read_jsonl, sha256_file
+from common.run_contract import require_run, track_progress
+from common.io_utils import indexed, load_json, read_jsonl, read_recoverable_jsonl, sha256_file
 
 
 def frozen_records(root, manifest):
     path = root / "prompts/records.json"
     if not path.is_file() or sha256_file(path) != manifest["prompts_sha256"]:
         raise ValueError("Missing or changed self-annotation prompts. Use a new run-id.")
-    return load_json(path)[:manifest["compatibility"]["limit"]]
+    return load_json(path)[:manifest["settings"]["limit"]]
 
 
-def load_latest_query_records(path, manifest, prompts):
+def track_raw_progress(manifest, prompts, raw_count, latest, *, restoring=False):
+    completed = (int(latest.get(r["idx"], {}).get("status") == "complete") for r in prompts)
+    track_progress(manifest, "self_annotation", [raw_count, *completed], restoring=restoring)
+
+
+def load_latest_query_records(path, manifest, prompts, *, repair_tail=False):
     """Validate every attempt before selecting the last attempt for each sentence."""
     expected = indexed(prompts, "Frozen self-annotation prompts")
-    config = manifest["compatibility"]
+    config = manifest["settings"]
     if len(expected) != config["selected_count"]:
         raise ValueError("Inconsistent frozen sentence count")
-    latest = {}
-    for row in read_jsonl(path):
+
+    def validate_row(row):
         idx = row.get("idx")
         if (type(idx) is not int or idx not in expected
                 or set(row) != {"run_id", "idx", "sentence", "prompt", "model", "status", "samples", "created_at"}
@@ -34,8 +39,21 @@ def load_latest_query_records(path, manifest, prompts):
         count = sum(s["status"] == "ok" for s in samples)
         if row["status"] != ("complete" if count == 5 else "partial_failed" if count else "failed"):
             raise ValueError(f"Inconsistent raw answer status at idx={idx}")
-        latest[idx] = row
-    return latest
+
+    if repair_tail:
+        rows, repair = read_recoverable_jsonl(path, validate_row)
+    else:
+        rows = read_jsonl(path)
+        for row in rows:
+            validate_row(row)
+        repair = None
+
+    latest = {row["idx"]: row for row in rows}
+    if repair_tail:
+        if "checkpoint_progress" in manifest:
+            track_raw_progress(manifest, prompts, len(rows), latest, restoring=True)
+        repair()
+    return latest, len(rows)
 
 
 def annotation_source(path, audit=None):
@@ -63,20 +81,8 @@ def published_hashes(paths):
     return {key: sha256_file(paths.root / name) for key, name in ARTIFACTS.items()}
 
 
-def prepare_republication(paths, manifest, **outputs):
-    """Revoke affected publications before replacing an upstream file, even on interruption."""
-    hashes = {key: jsonl_sha256(rows) for key, rows in outputs.items()}
-    if any(manifest.get(key) != digest for key, digest in hashes.items()):
-        for key in ARTIFACTS:
-            if key != "parsed_sha256" or key in hashes:
-                manifest.pop(key, None)
-        manifest.pop("postprocessing", None)
-        atomic_write_json(paths.manifest, manifest)
-    return hashes
-
-
 def checked_decisions(path, manifest, audit=None):
-    settings = manifest.get("compatibility", {})
+    settings = manifest.get("settings", {})
     if not path.is_file() or sha256_file(path) != manifest.get("decisions_sha256"):
         raise ValueError("Decisions differ from the published self-annotation run")
     if audit is not None and (not audit.is_file() or sha256_file(audit) != manifest.get("audit_sha256")):

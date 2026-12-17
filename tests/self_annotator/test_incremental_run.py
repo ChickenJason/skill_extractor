@@ -147,13 +147,13 @@ def test_only_retry_changed_sentence_and_merge_sorted_outputs(job, monkeypatch):
     assert decisions[0]["status"] == "accepted"
     assert io_utils.load_json(root / "raw/summary.json")["total_tokens"] == 45
     assert len(io_utils.read_jsonl(root / "raw/responses.jsonl")) == 4
-    rows = ask_qwen.load_latest_query_records(root / "raw/responses.jsonl",
-                                              io_utils.load_json(root / "manifest.json"),
-                                              io_utils.load_json(root / "prompts/records.json"))
+    rows, _ = ask_qwen.load_latest_query_records(root / "raw/responses.jsonl",
+                                                 io_utils.load_json(root / "manifest.json"),
+                                                 io_utils.load_json(root / "prompts/records.json"))
     latest = [rows[idx] for idx in sorted(rows)]
     parsed = parse_answers.parse_raw_records(latest)
     assert io_utils.read_jsonl(root / "parsed/samples.jsonl") == parsed
-    cfg = io_utils.load_json(root / "manifest.json")["compatibility"]["aggregation"]
+    cfg = io_utils.load_json(root / "manifest.json")["settings"]["aggregation"]
     for name, rows in zip(("consensus", "aggregation_audit", "uncertainty_audit"),
                           consensus.aggregate_records(parsed, cfg)):
         assert io_utils.read_jsonl(root / f"aggregated/{name}.jsonl") == rows
@@ -278,9 +278,9 @@ def test_sentence_workers_overlap_and_publish_serial_equivalent_results(job, mon
     serial_manifest = io_utils.load_json(reference / "manifest.json")
     assert serial_manifest["performance"]["workers"] == 1
     for folder, metadata in ((reference, serial_manifest), (root, manifest)):
-        snapshot = metadata["compatibility"].pop("prompt_input_path")
+        snapshot = metadata["settings"].pop("prompt_input_path")
         assert Path(snapshot) == folder / "prompts/records.json"
-    assert serial_manifest["compatibility"] == manifest["compatibility"]
+    assert serial_manifest["settings"] == manifest["settings"]
     for name in ("parsed/samples.jsonl", "aggregated/consensus.jsonl",
                  "aggregated/aggregation_audit.jsonl", "aggregated/uncertainty_audit.jsonl",
                  "selected/annotations.json", "selected/decisions.jsonl"):
@@ -465,24 +465,23 @@ def test_mixed_raw_is_rejected_by_all_readers(job, tmp_path, monkeypatch, field)
         run("--resume")
     with pytest.raises(ValueError):
         reaggregate_run(source_root=root, run_id="regroup", config=io_utils.load_json(config))
-    monkeypatch.setattr(sys, "argv", ["parse", "--run-id", root.name, "--config", str(config)])
-    with pytest.raises(ValueError):
-        parse_answers.main()
     assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     assert not (root.parent / "regroup").exists()
     assert len(client.calls) == 15
 
 
-def test_independent_parse_rejects_another_run(job, tmp_path, monkeypatch):
+def test_raw_reader_rejects_another_run(job):
     run, root, _ = job
     run()
     run(run_id="other")
     target = root / "parsed/samples.jsonl"
     before = target.stat().st_mtime_ns
-    monkeypatch.setattr(sys, "argv", ["parse", "--run-id", root.name, "--config", str(tmp_path / "config.json"),
-                                      "--input", str(root.parent / "other/raw/responses.jsonl")])
     with pytest.raises(ValueError):
-        parse_answers.main()
+        ask_qwen.load_latest_query_records(
+            root.parent / "other/raw/responses.jsonl",
+            io_utils.load_json(root / "manifest.json"),
+            io_utils.load_json(root / "prompts/records.json"),
+        )
     assert target.stat().st_mtime_ns == before
 
 
@@ -500,17 +499,19 @@ def test_same_size_raw_swap_does_not_bypass_resume_cache(job):
     assert len(client.calls) == 15
 
 
-def test_standalone_parse_does_not_publish_truncated_results(job, tmp_path, monkeypatch):
+def test_reaggregate_does_not_publish_truncated_results(job, tmp_path):
+    from self_annotator.reaggregate import reaggregate_run
     run, root, _ = job
     run()
     raw = root / "raw/responses.jsonl"
     io_utils.atomic_write_jsonl(raw, io_utils.read_jsonl(raw)[:-1])
     parsed = root / "parsed/samples.jsonl"
     before = parsed.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["parse", "--run-id", root.name, "--config", str(tmp_path / "config.json")])
     with pytest.raises(ValueError, match="Missing raw answers"):
-        parse_answers.main()
+        reaggregate_run(source_root=root, run_id="truncated-replay",
+                        config=io_utils.load_json(tmp_path / "config.json"))
     assert parsed.read_bytes() == before
+    assert not (root.parent / "truncated-replay").exists()
 
 
 @pytest.mark.parametrize("replacement", ["null", "sentence", "same_size", "boolean"])
@@ -559,43 +560,15 @@ def test_resume_checks_every_cached_publication(job, tmp_path, key, damage):
     assert validate(tmp_path / "config.json", "trial") == expected
 
 
-def test_standalone_stages_cannot_republish_stale_decisions(job, tmp_path, monkeypatch):
-    run, root, client = job
-    client.fail = set(range(1, 6))
-    run()
-    raw = root / "raw/responses.jsonl"
-    failed = raw.read_bytes()
-    client.fail.clear()
-    assert run("--resume")["formal"] == 3
-    cfg = tmp_path / "config.json"
-    monkeypatch.setattr(sys, "argv", ["stage", "--config", str(cfg), "--run-id", "trial"])
-    path = root / "selected/decisions.jsonl"
-    audit = root / "aggregated/uncertainty_audit.jsonl"
-    old = path.read_bytes()
-    raw.write_bytes(failed)
-    for stage in (parse_answers, consensus):
-        stage.main()
-        assert "postprocessing" not in io_utils.load_json(root / "manifest.json")
-        assert path.read_bytes() == old
-        with pytest.raises(ValueError):
-            validate(cfg, "trial")
-        with pytest.raises(ValueError):
-            annotation_source(path, audit)
-        with pytest.raises(ValueError):
-            annotation_source(path)
-    selection.main()
-    assert validate(cfg, "trial")["formal"] == 2
-    assert annotation_source(path, audit)[1][-1]["status"] == "abstained"
-    assert len(client.calls) == 20
+def test_internal_submodules_expose_no_standalone_cli():
+    for module in (generate_prompts, ask_qwen, parse_answers, consensus, selection):
+        assert not hasattr(module, "main")
 
 
-def test_unchanged_replay_preserves_selection_and_changed_consensus_is_detected(job, tmp_path, monkeypatch):
+def test_changed_consensus_is_detected_by_validator(job, tmp_path):
     run, root, _ = job
     expected = run()
     cfg = tmp_path / "config.json"
-    monkeypatch.setattr(sys, "argv", ["stage", "--config", str(cfg), "--run-id", "trial"])
-    parse_answers.main()
-    consensus.main()
     assert validate(cfg, "trial") == expected
     path = root / "aggregated/consensus.jsonl"
     rows = io_utils.read_jsonl(path)
@@ -606,3 +579,83 @@ def test_unchanged_replay_preserves_selection_and_changed_consensus_is_detected(
     io_utils.atomic_write_json(root / "manifest.json", manifest)
     with pytest.raises(ValueError, match="consensus"):
         validate(cfg, "trial")
+
+
+@pytest.mark.parametrize("tail_kind", ["torn_json", "torn_utf8", "no_newline"])
+def test_torn_tail_raw_log_recovers_and_committed_corruption_fails(job, monkeypatch, tail_kind):
+    run, root, client = job
+    raw = root / "raw/responses.jsonl"
+    append = ask_qwen.append_jsonl
+
+    def crash(path, row):
+        if row["idx"] == 1:
+            if tail_kind == "no_newline":
+                with path.open("ab") as stream:
+                    stream.write(json.dumps(row).encode("utf-8"))
+            elif tail_kind == "torn_json":
+                with path.open("ab") as stream:
+                    stream.write(b'{"idx":1,"status":')
+            else:
+                with path.open("ab") as stream:
+                    stream.write(b'{"sentence":"\xe4\xb8')
+            raise OSError("power loss")
+        append(path, row)
+
+    with monkeypatch.context() as patch_ctx:
+        patch_ctx.setattr(ask_qwen, "append_jsonl", crash)
+        with pytest.raises(OSError, match="power loss"):
+            run()
+    assert run("--resume")["formal"] == 3
+    assert raw.read_bytes().endswith(b"\n")
+    assert sorted(r["idx"] for r in io_utils.read_jsonl(raw)) == [1, 2, 3]
+
+    with raw.open("ab") as stream:
+        stream.write(b'{"idx":\n')
+    with pytest.raises(ValueError):
+        run("--resume")
+
+
+def test_portable_resume_without_input_or_limit_and_after_moving_run_root(job, tmp_path):
+    run, root, client = job
+    custom_input = tmp_path / "external_input.json"
+    io_utils.atomic_write_json(custom_input, [
+        {"idx": 10, "sentence": "Use SQL."},
+        {"idx": 11, "sentence": "Write SQL."},
+        {"idx": 12, "sentence": "Ignore beyond limit."},
+    ])
+    client.fail = {6, 7, 8}
+    assert run("--input", str(custom_input), "--limit", "2", run_id="portable")["formal"] == 1
+    old_root = root.parent / "portable"
+    moved_runs = tmp_path / "migrated_runs"
+    shutil.move(str(root.parent), str(moved_runs))
+    custom_input.unlink()
+    (tmp_path / "source.json").unlink()
+
+    cfg_path = tmp_path / "config.json"
+    cfg = io_utils.load_json(cfg_path)
+    cfg["output"]["runs_root"] = str(moved_runs)
+    io_utils.atomic_write_json(cfg_path, cfg)
+
+    client.fail.clear()
+    resumed = runner.run(runner.parse_args(["--config", str(cfg_path), "--run-id", "portable", "--resume"]))
+    assert resumed["records"] == 2 and resumed["formal"] == 2
+    assert not old_root.exists()
+
+
+@pytest.mark.parametrize("target_mod,target_file", [
+    (runner, "records.json"),
+    (ask_qwen, "manifest.json"),
+])
+def test_failed_initial_snapshot_write_leaves_no_deadlocked_directory(job, monkeypatch, target_mod, target_file):
+    run, root, _ = job
+    original = target_mod.atomic_write_json
+
+    def fail_write(path, payload):
+        if path.name == target_file:
+            raise OSError("initial snapshot write failed")
+        original(path, payload)
+
+    monkeypatch.setattr(target_mod, "atomic_write_json", fail_write)
+    with pytest.raises(OSError, match="initial snapshot write failed"):
+        run(run_id="atomic-init")
+    assert not (root.parent / "atomic-init").exists()

@@ -1,45 +1,48 @@
 param(
     [Parameter(Mandatory = $true)][string]$RunId,
     [string]$ExampleSet,
-    [Parameter(Mandatory = $true)][string]$TestSet,
+    [string]$TestSet,
     [string]$Decisions,
-    [Parameter(Mandatory = $true)][string]$TrfInput,
-    [Parameter(Mandatory = $true)][string]$TrfEmbeddings,
+    [string]$TrfInput,
+    [string]$TrfEmbeddings,
     [string]$DemoEmbeddings,
     [string]$QueryEmbeddings,
-    [Nullable[int]]$Neighbors,
-    [Nullable[int]]$Examples,
-    [int]$TrfTopK = 5,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Neighbors,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Examples,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$TrfTopK,
     [ValidateSet("exact_votes", "span_f1", "span_jaccard")][string]$RankingRule,
     [string]$RetrievalInput,
     [string]$UncertaintyAudit,
-    [Nullable[int]]$Limit,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Limit,
     [string]$Model,
     [string]$Config,
     [switch]$Resume,
     [switch]$NoProgress,
     [string]$PythonExecutable = "python",
-    [ValidateRange(1, 2147483647)][Nullable[int]]$Workers
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Workers
 )
 
 $ErrorActionPreference = "Stop"
-if (-not $RetrievalInput -and (-not $ExampleSet -or -not $Decisions)) {
-    throw "Raw retrieval requires -ExampleSet and -Decisions"
+if (-not $Resume) {
+    if (-not $TestSet -or -not $TrfInput -or -not $TrfEmbeddings) {
+        throw "New runs require -TestSet, -TrfInput, and -TrfEmbeddings"
+    }
+    if (-not $RetrievalInput -and (-not $ExampleSet -or -not $Decisions)) {
+        throw "Raw retrieval requires -ExampleSet and -Decisions"
+    }
 }
 $ProjectRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
 $Runner = Join-Path $ProjectRoot "code\trf_inference\runner.py"
 $env:PYTHONDONTWRITEBYTECODE = "1"
-$Cli = @(
-    "--run-id", $RunId,
-    "--test-set", $TestSet,
-    "--trf-input", $TrfInput,
-    "--trf-embeddings", $TrfEmbeddings,
-    "--trf-top-k", "$TrfTopK"
-)
+$Cli = @("--run-id", $RunId)
+if ($TestSet) { $Cli += @("--test-set", $TestSet) }
+if ($TrfInput) { $Cli += @("--trf-input", $TrfInput) }
+if ($TrfEmbeddings) { $Cli += @("--trf-embeddings", $TrfEmbeddings) }
+if ($PSBoundParameters.ContainsKey("TrfTopK")) { $Cli += @("--trf-top-k", $TrfTopK) }
 if ($ExampleSet) { $Cli += @("--example-set", $ExampleSet) }
 if ($Decisions) { $Cli += @("--decisions", $Decisions) }
-if ($null -ne $Neighbors) { $Cli += @("--neighbors", "$Neighbors") }
-if ($null -ne $Examples) { $Cli += @("--examples", "$Examples") }
+if ($PSBoundParameters.ContainsKey("Neighbors")) { $Cli += @("--neighbors", $Neighbors) }
+if ($PSBoundParameters.ContainsKey("Examples")) { $Cli += @("--examples", $Examples) }
 if ($RankingRule) { $Cli += @("--ranking-rule", $RankingRule) }
 if ($RetrievalInput) { $Cli += @("--retrieval-input", $RetrievalInput) }
 $OptionalPaths = @{
@@ -52,8 +55,8 @@ $OptionalPaths = @{
 foreach ($Entry in $OptionalPaths.GetEnumerator()) {
     if ($Entry.Value) { $Cli += @("--$($Entry.Key)", $Entry.Value) }
 }
-if ($null -ne $Limit) { $Cli += @("--limit", "$Limit") }
-if ($null -ne $Workers) { $Cli += @("--workers", "$Workers") }
+if ($PSBoundParameters.ContainsKey("Limit")) { $Cli += @("--limit", $Limit) }
+if ($PSBoundParameters.ContainsKey("Workers")) { $Cli += @("--workers", $Workers) }
 if ($Resume) { $Cli += "--resume" }
 if ($NoProgress) { $Cli += "--no-progress" }
 

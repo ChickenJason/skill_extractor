@@ -300,7 +300,7 @@ def test_rejects_retired_metadata_inside_settings(baseline):
     run()
     path = root / "manifest.json"
     manifest = load_json(path)
-    manifest["compatibility"]["prompt_version"] = "retired"
+    manifest["settings"]["prompt_version"] = "retired"
     io_utils.atomic_write_json(path, manifest)
     with pytest.raises(ValueError, match="Incompatible"):
         run("--resume")
@@ -394,3 +394,36 @@ def test_lost_permanent_attempts_block_tail_repair_and_requests(baseline, missin
         run("--resume")
     assert len(calls) == 12
     assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_resume_without_input_flags_skips_vectors_and_completed_resume_is_readonly(baseline, tmp_path):
+    module, root, run, calls = baseline
+    run(fail=(2, 2))
+    for pkl in (tmp_path / "output/context_embeddings").glob("*.pkl"):
+        pkl.unlink()
+    calls.clear()
+    resumed = module.run(
+        module.parse_args(["--run-id", "base", "--resume"]),
+        client_factory=lambda **_: type("C", (), {
+            "chat": lambda self, messages, **kw: {
+                "content": json.dumps(
+                    {"has_skill": True, "skills": ["SQL"]} if len(messages) == 1
+                    else ({"trfs": ["sql"]} if module is trf else {"helpfulness": [
+                        {"example_id": n, "score": n, "reason": "Use SQL 2"} for n in (1, 2)]})
+                    if len(messages) == 3
+                    else {"annotated_sentence": "Use <skill>SQL</skill> 2"}
+                ),
+                "usage": {"total_tokens": 7},
+            }
+        })(),
+    )
+    assert resumed["statuses"] == {"complete": 4}
+    assert calls == []
+
+    snapshot = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in root.rglob("*") if p.is_file()}
+    again = module.run(
+        module.parse_args(["--run-id", "base", "--resume"]),
+        client_factory=lambda **_: pytest.fail("completed run must not invoke client"),
+    )
+    assert again["statuses"] == {"complete": 4}
+    assert snapshot == {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in root.rglob("*") if p.is_file()}

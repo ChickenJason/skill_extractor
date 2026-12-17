@@ -2,8 +2,8 @@ param(
     [Parameter(Mandatory = $true)][string]$RunId,
     [string]$TrfRun,
     [string]$HelpfulnessRun,
-    [ValidateRange(1, 2147483647)][Nullable[int]]$InteractionRounds,
-    [ValidateRange(1, 2147483647)][Nullable[int]]$Limit,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$InteractionRounds,
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Limit,
     [switch]$Resume,
     [switch]$Preview,
     [switch]$NoProgress,
@@ -21,8 +21,8 @@ $env:PYTHONDONTWRITEBYTECODE = "1"
 $Cli = @("--run-id", $RunId)
 if ($TrfRun) { $Cli += @("--trf-run", $TrfRun) }
 if ($HelpfulnessRun) { $Cli += @("--helpfulness-run", $HelpfulnessRun) }
-if ($null -ne $InteractionRounds) { $Cli += @("--interaction-rounds", "$InteractionRounds") }
-if ($null -ne $Limit) { $Cli += @("--limit", "$Limit") }
+if ($PSBoundParameters.ContainsKey("InteractionRounds")) { $Cli += @("--interaction-rounds", $InteractionRounds) }
+if ($PSBoundParameters.ContainsKey("Limit")) { $Cli += @("--limit", $Limit) }
 if ($PSBoundParameters.ContainsKey("Workers")) { $Cli += @("--workers", $Workers) }
 if ($Resume) { $Cli += "--resume" }
 if ($NoProgress) { $Cli += "--no-progress" }

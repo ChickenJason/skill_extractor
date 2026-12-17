@@ -45,7 +45,7 @@ def _check_manifest(branch, manifest):
     require(isinstance(mode, str) and (shared or mode in GROUPS),
             f"{branch}: unsupported mode {mode!r}")
     require_run(manifest, mode, None if shared else branch)
-    settings = manifest["compatibility" if mode == "inference" else "settings"]
+    settings = manifest["settings"]
     if mode != "inference":
         check_identity(manifest)
         parents = manifest.get("sources")

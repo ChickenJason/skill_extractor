@@ -24,8 +24,7 @@ def sources(project, count=6, skip=()):
         path = project / branch
         atomic_write_json(path / "manifest.json", {
             **header(branch=branch),
-            "compatibility": {
-                "parser_version": PARSER_VERSION,
+            "settings": {
                 "model": {"name": branch, "enable_thinking": False, "structured_output": True},
                 "generation": {"temperature": .5, "max_tokens": 100, "timeout_seconds": 5,
                                "max_retries": 3},
@@ -204,7 +203,7 @@ def test_retry_only_failures_and_rebuild_usage(root, monkeypatch, before, after)
 
 def test_measurement_never_changes_format_handling(root):
     def respond(idx):
-        usage = {1: {"total_tokens": "12"}, 2: {"total_tokens": "bad"}, 3: ["bad"]}[idx]
+        usage = {1: {"total_tokens": 12}, 2: {"total_tokens": "bad"}, 3: ["bad"]}[idx]
         return {**reply(idx), "usage": usage, "attempts": "unknown", "latency_ms": "bad"}
 
     result = run("--workers", "2", "--limit", "3", respond=respond)
@@ -445,7 +444,7 @@ def test_cannot_switch_provider_or_source_model(root, tmp_path, damage):
     if damage == "settings":
         path = tmp_path / "trf/manifest.json"
         manifest = load_json(path)
-        manifest["compatibility"]["model"]["name"] = "different"
+        manifest["settings"]["model"]["name"] = "different"
         args = ["--preview"]
     else:
         run("--limit", "1")

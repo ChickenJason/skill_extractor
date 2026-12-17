@@ -106,7 +106,7 @@ def test_out_of_order_inference_and_resume_with_different_workers(tmp_path, monk
     manifest = load_json(root / "manifest.json")
     assert manifest["performance"]["workers"] == 1
     assert manifest["performance"]["total_tokens"] == 15
-    assert "workers" not in manifest["compatibility"]
+    assert "workers" not in manifest["settings"]
 
 
 def test_sampling_stable_order_independent_histories_and_offline_revoting(source, monkeypatch):
