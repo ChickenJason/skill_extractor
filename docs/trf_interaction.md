@@ -35,7 +35,7 @@
 
 新建运行时指定 `-Variant self_reflection -Workers 4`（Python 为 `--variant self_reflection --workers 4`）。`Workers` 必须为正整数，省略时按 1 串行执行。`-Scope all`、`disagree` 和 `both` 均可使用。`both` 的两个组共用同一进程的并发上限，同一 `idx` 在两个组内有各自的工作区和断点。证据模式与 `-Variant all` 混合实验不接受 `-Workers`。
 
-[公共调度器](code/common/reflection_executor.py) 按 `(group, idx)` 分派任务。每个任务最多有一个在途请求，只有主线程保存当前阶段的结果后才会发出下一阶段请求。不同任务无需等待彼此完成同一轮。每个工作线程复用独立客户端，组内预测和断点按 `idx` 排列，成功阶段的用量按提交顺序追加。离线预览、零轮和没有待执行阶段的恢复都不启动线程池，也不读取凭据。
+[公共调度器](../code/common/reflection_executor.py) 按 `(group, idx)` 分派任务。每个任务最多有一个在途请求，只有主线程保存当前阶段的结果后才会发出下一阶段请求。不同任务无需等待彼此完成同一轮。每个工作线程复用独立客户端，组内预测和断点按 `idx` 排列，成功阶段的用量按提交顺序追加。离线预览、零轮和没有待执行阶段的恢复都不启动线程池，也不读取凭据。
 
 ## 2. 来源与冻结输入
 
@@ -131,7 +131,7 @@ TRF 和 Helpfulness 独立反思都在 `manifest.json` 的 `performance` 中记�
 
 完整断点和增量日志的 `checkpoint_sha256` 绑定运行、模式、组、冻结记录、提示词与配置。混合模式在内存中检查所有反思组和证据组的 `attempts.jsonl`，包括证据消息、回复、预测和用量字段。任一组异常时，其他组的文件、结果和日志均保持原样。校验全部通过后才合并、修复并继续执行。
 
-`-Resume` 先按顺序重放完整行，忽略文件末尾未换行的残片。已换行的无效 JSON 会报错。反思将 Stage 2 回复和冻结的 Stage 3 任务一起保存。采样按原 `(idx, sample_id)` 恢复，每个位置最多贡献一票。详见[断点测试](tests/common/test_interaction_checkpoints.py)。
+`-Resume` 先按顺序重放完整行，忽略文件末尾未换行的残片。已换行的无效 JSON 会报错。反思将 Stage 2 回复和冻结的 Stage 3 任务一起保存。采样按原 `(idx, sample_id)` 恢复，每个位置最多贡献一票。详见[断点测试](../tests/common/test_interaction_checkpoints.py)。
 
 并发反思按 Ctrl+C 后停止分派，取消尚未开始的任务，等待在途请求返回或超时并保存已返回的阶段。如果正在写断点，默认命令行会先完成本阶段的保存和用量更新。恢复时可以省略 `-Variant`，用 `-Resume -Workers 2` 降低并发。`Workers` 不参与恢复时的参数校验，每次省略均按 1 执行。
 
@@ -220,7 +220,7 @@ python -B -m pytest -p no:cacheprovider tests -q
 
 测试使用临时来源与模拟客户端，覆盖稳定前缀、按阶段覆盖工作区、异常输出、逐阶段恢复、断点中断、拒绝归档实验、混合模式、零轮、预览及 PowerShell 参数传递。
 
-[并发反思测试](tests/common/test_reflection_executor.py) 强制不同句子乱序返回，对比两个分支串行与并发的三份输出文件，并检查并发上限、主线程写入、失败隔离、中断时的用量和变更并发数后的恢复。
+[并发反思测试](../tests/common/test_reflection_executor.py) 强制不同句子乱序返回，对比两个分支串行与并发的三份输出文件，并检查并发上限、主线程写入、失败隔离、中断时的用量和变更并发数后的恢复。
 
 ## 9. 多次独立采样与答案投票
 
@@ -264,7 +264,7 @@ python -B -m pytest -p no:cacheprovider tests -q
 | `multi_sample_all/predictions.jsonl` | 每句 idx、sentence、最终 prediction |
 | `multi_sample_all/statuses.jsonl` | 每句 idx、status、has_errors |
 
-采样断点只保存当前结果，错误仅保留阶段、类型和脱敏后的消息。运行速度、各阶段延迟、重试次数和 token 用量汇总在 `manifest.json` 的 `performance`，字段见[并发推理](TRF.md#并发推理)。每个 sample 计为一个任务。原始回复和逐条用量不写入断点。
+采样断点只保存当前结果，错误仅保留阶段、类型和脱敏后的消息。运行速度、各阶段延迟、重试次数和 token 用量汇总在 `manifest.json` 的 `performance`，字段见[并发推理](trf_inference.md#并发推理)。每个 sample 计为一个任务。原始回复和逐条用量不写入断点。
 
 并发数不参与恢复设置的匹配。使用 `-Resume` 时可以省略 `-Variant` 并调整 `-Workers`，未指定并发数时按 1 执行。重试时该句的预测暂置为 `null`，主线程按原编号提交断点，等该句本次所有任务返回后再投票。完成顺序不影响平票处理。按 Ctrl+C 后停止分派新任务，等待在途请求结束并保存已完成的采样。
 

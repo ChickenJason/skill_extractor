@@ -284,7 +284,7 @@ flowchart LR
 
 创建新运行时冻结来源、配置、提示词与样本计划。正式输出位于 `output/trf_interaction/<run-id>/`，新 run-id 不允许覆盖已有目录。独立反思和混合反思均使用当前格式的基线。恢复前先核对模板与冻结输入，再读取断点，仅为待执行的题目重建一次 W。若保存了上游清单，还会核对模型服务提供方。
 
-两种模式共用[运行与结果校验](code/common/run_contract.py)。启动时校验上游实际使用的结果文件。恢复时，完整断点和每条增量日志的 `checkpoint_sha256` 都必须与当前运行、分组和记录内容匹配。混合运行还要通过所有证据组的日志校验，之后才会改写断点、发布结果和清理日志。
+两种模式共用[运行与结果校验](../code/common/run_contract.py)。启动时校验上游实际使用的结果文件。恢复时，完整断点和每条增量日志的 `checkpoint_sha256` 都必须与当前运行、分组和记录内容匹配。混合运行还要通过所有证据组的日志校验，之后才会改写断点、发布结果和清理日志。
 
 | 内容 | 自我反思 | 多次独立采样 |
 | --- | --- | --- |
@@ -318,22 +318,22 @@ flowchart LR
 
 | 内容 | 源码位置 |
 | --- | --- |
-| 参数入口、模式分发与反思调度 | [runner.py](E:/research/extractor/extractor-1030/code/trf_interaction/runner.py) |
-| 证据来源校验及公共输入检查 | [sources.py](E:/research/extractor/extractor-1030/code/trf_interaction/sources.py) |
-| 独立反思来源加载与调度 | [reflection_runner.py](E:/research/extractor/extractor-1030/code/trf_interaction/reflection_runner.py) |
-| 共用 Stage 3 边界说明 | [skill_prompts.py](E:/research/extractor/extractor-1030/code/common/skill_prompts.py) |
-| 反思前缀与阶段任务 | [core.py](code/trf_interaction/core.py) |
-| 证据交互请求与解析 | [AskQwen_interaction.py](code/trf_interaction/AskQwen_interaction.py) |
-| 增量日志与反思阶段恢复 | [checkpoint_log.py](code/common/checkpoint_log.py)、[reflection_checkpoints.py](code/common/reflection_checkpoints.py) |
-| 工作区增量更新、阶段推进与断点恢复 | [reflection_state.py](code/common/reflection_state.py) |
-| TRF 校验、组初始化与预测保存 | [reflection.py](code/trf_interaction/reflection.py) |
-| TRF 和 Helpfulness 独立反思的逐阶段调度 | [reflection_executor.py](code/common/reflection_executor.py) 的 `execute_reflections()` |
-| 混合运行中反思组的串行执行 | [reflection_runner.py](code/trf_interaction/reflection_runner.py) 的 `run_mixed_reflections()` |
-| TRF 采样输入 | [sampling_runner.py](code/trf_interaction/sampling_runner.py) |
-| 两个分支共用的采样准备、断点恢复与重聚合 | [sampling.py](code/trf_interaction/sampling.py) |
-| 采样输入、调度与结果保存 | [sampling_lifecycle.py](code/common/sampling_lifecycle.py) |
-| 单个独立三阶段对话 | [AskQwen_trf.py](E:/research/extractor/extractor-1030/code/trf_inference/AskQwen_trf.py)，`run_conversation()` |
-| 当前上游原始 Stage 1 模板 | [skill_prompts.py](E:/research/extractor/extractor-1030/code/common/skill_prompts.py) |
-| 当前上游原始 Stage 2、3 模板 | [TRF core.py](E:/research/extractor/extractor-1030/code/trf_inference/core.py)，`build_prompts()` |
-| 公共 Stage 3 解析 | [skill_spans.py](E:/research/extractor/extractor-1030/code/common/skill_spans.py) |
-| 共识、完整答案平票与基线兜底 | [voting.py](E:/research/extractor/extractor-1030/code/trf_interaction/voting.py)，复用 [consensus.py](E:/research/extractor/extractor-1030/code/self_annotator/consensus.py) 和 [hard_span_matcher.py](E:/research/extractor/extractor-1030/code/self_annotator/hard_span_matcher.py) |
+| 参数入口、模式分发与反思调度 | [runner.py](../code/trf_interaction/runner.py) |
+| 证据来源校验及公共输入检查 | [sources.py](../code/trf_interaction/sources.py) |
+| 独立反思来源加载与调度 | [reflection_runner.py](../code/trf_interaction/reflection_runner.py) |
+| 共用 Stage 3 边界说明 | [skill_prompts.py](../code/common/skill_prompts.py) |
+| 反思前缀与阶段任务 | [core.py](../code/trf_interaction/core.py) |
+| 证据交互请求与解析 | [AskQwen_interaction.py](../code/trf_interaction/AskQwen_interaction.py) |
+| 增量日志与反思阶段恢复 | [checkpoint_log.py](../code/common/checkpoint_log.py)、[reflection_checkpoints.py](../code/common/reflection_checkpoints.py) |
+| 工作区增量更新、阶段推进与断点恢复 | [reflection_state.py](../code/common/reflection_state.py) |
+| TRF 校验、组初始化与预测保存 | [reflection.py](../code/trf_interaction/reflection.py) |
+| TRF 和 Helpfulness 独立反思的逐阶段调度 | [reflection_executor.py](../code/common/reflection_executor.py) 的 `execute_reflections()` |
+| 混合运行中反思组的串行执行 | [reflection_runner.py](../code/trf_interaction/reflection_runner.py) 的 `run_mixed_reflections()` |
+| TRF 采样输入 | [sampling_runner.py](../code/trf_interaction/sampling_runner.py) |
+| 两个分支共用的采样准备、断点恢复与重聚合 | [sampling.py](../code/trf_interaction/sampling.py) |
+| 采样输入、调度与结果保存 | [sampling_lifecycle.py](../code/common/sampling_lifecycle.py) |
+| 单个独立三阶段对话 | [AskQwen_trf.py](../code/trf_inference/AskQwen_trf.py)，`run_conversation()` |
+| 当前上游原始 Stage 1 模板 | [skill_prompts.py](../code/common/skill_prompts.py) |
+| 当前上游原始 Stage 2、3 模板 | [TRF core.py](../code/trf_inference/core.py)，`build_prompts()` |
+| 公共 Stage 3 解析 | [skill_spans.py](../code/common/skill_spans.py) |
+| 共识、完整答案平票与基线兜底 | [voting.py](../code/trf_interaction/voting.py)，复用 [consensus.py](../code/self_annotator/consensus.py) 和 [hard_span_matcher.py](../code/self_annotator/hard_span_matcher.py) |

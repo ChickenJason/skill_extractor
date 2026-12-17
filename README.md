@@ -8,7 +8,18 @@
                                       └─ Helpfulness：示例伪标注与帮助度 → 三轮 Skill 抽取
 ```
 
-公共检索可先离线保存一次快照，再由两个分支读取同一批示例。详见 [公共检索](demo_retrieval.md)、[TRF 流程](TRF.md) 和 [Helpfulness 流程](helpfulness.md)。
+公共检索可先离线保存一次快照，再由两个分支读取同一批示例。详见 [公共检索](docs/demo_retrieval.md)、[TRF 流程](docs/trf_inference.md) 和 [Helpfulness 流程](docs/helpfulness_inference.md)。
+
+## 文档导航
+
+| 模块 | 说明文档 |
+| --- | --- |
+| 自我标注 | [自我标注器流程、投票规则与运行示例](docs/self_annotator.md) |
+| 公共示例检索 | [示例排序、伪标注与检索快照](docs/demo_retrieval.md) |
+| TRF | [基线推理](docs/trf_inference.md) · [证据交互、反思与采样](docs/trf_interaction.md) · [反思与采样的阶段输入输出及提示词](docs/trf_reflection_sampling_flow.md) |
+| Helpfulness | [基线推理](docs/helpfulness_inference.md) · [独立采样与多轮反思](docs/helpfulness_interaction.md) |
+| 交互流程图 | [自我反思、双向交互与多次采样](docs/interaction_flowcharts.md) |
+| Fusion Agent | [双专家预测与最终技能边界](docs/fusion_agent.md) |
 
 ## 新建与恢复实验
 
@@ -33,25 +44,25 @@
 
 TRF 和 Helpfulness 的基线推理、多次采样、独立自我反思、双向交互以及 Fusion 汇聚均支持 `-Workers 4`（Python 为 `--workers 4`）。此时每个进程最多同时发出 4 个模型请求，默认串行，恢复时可以调整并发数。运行速度和请求耗时见 `manifest.json` 的 `performance`。
 
-交互脚本用 `-Variant self_reflection -Workers 4` 开启[TRF 并发反思](trf_interaction.md#独立反思并发)或 [Helpfulness 并发反思](helpfulness_interaction.md#独立反思并发)。不同句子可以并行，每个任务按轮次、阶段依次执行，每阶段保存断点。多次采样用 `-Variant multi_sample`，同一句的不同采样也可以并行。TRF 证据模式和 `-Variant all` 混合实验保持串行。
+交互脚本用 `-Variant self_reflection -Workers 4` 开启[TRF 并发反思](docs/trf_interaction.md#独立反思并发)或 [Helpfulness 并发反思](docs/helpfulness_interaction.md#独立反思并发)。不同句子可以并行，每个任务按轮次、阶段依次执行，每阶段保存断点。多次采样用 `-Variant multi_sample`，同一句的不同采样也可以并行。TRF 证据模式和 `-Variant all` 混合实验保持串行。
 
-**中途迁移或备份实验时，请保留整个运行目录。** 自我反思每个阶段、独立采样每个 sample 返回后，都会把结果追加到运行根目录的 `checkpoint_updates.jsonl` 并同步到磁盘。使用原 `-RunId` 加 `-Resume` 先合并日志，再补未成功的任务。执行中可看终端或增量日志，完整结果在结束、可安全保存的中断或恢复时刷新。详见[断点恢复](trf_reflection_sampling_flow.md#5-保存与恢复)。
+**中途迁移或备份实验时，请保留整个运行目录。** 自我反思每个阶段、独立采样每个 sample 返回后，都会把结果追加到运行根目录的 `checkpoint_updates.jsonl` 并同步到磁盘。使用原 `-RunId` 加 `-Resume` 先合并日志，再补未成功的任务。执行中可看终端或增量日志，完整结果在结束、可安全保存的中断或恢复时刷新。详见[断点恢复](docs/trf_reflection_sampling_flow.md#5-保存与恢复)。
 
-[TRF 证据交互与多轮自我反思](trf_interaction.md) 提供三个模式。`evidence` 接收 Helpfulness 示例证据，`evidence_answer` 额外接收候选答案，`self_reflection` 逐轮复核技能、目标 TRF 与跨度。独立全量反思只需 TRF 来源，证据模式和分歧筛选需要 Helpfulness。在线入口为 `scripts/trf_interaction/run.ps1`，离线入口为 `code/trf_interaction/preview.py`。
+[TRF 证据交互与多轮自我反思](docs/trf_interaction.md) 提供三个模式。`evidence` 接收 Helpfulness 示例证据，`evidence_answer` 额外接收候选答案，`self_reflection` 逐轮复核技能、目标 TRF 与跨度。独立全量反思只需 TRF 来源，证据模式和分歧筛选需要 Helpfulness。在线入口为 `scripts/trf_interaction/run.ps1`，离线入口为 `code/trf_interaction/preview.py`。
 
 两个分支的自我反思都按每题固定前缀、各阶段最新有效结果、当前任务发送三条消息。`--reflection-rounds` 默认追加 1 轮，设为 0 时沿用基线。每轮执行三个阶段，最终取最后一轮标注。初判格式无效时保留此前有效初判，Stage 2 或 3 格式错误时保存断点，`--resume` 从失败阶段继续。
 
-同一入口提供 `-Variant multi_sample -Samples N`：每条句子独立执行 N 次完整 TRF 三阶段流程。N 为任意正整数，默认 5；温度默认 0.7，可用 `-Temperature` 调整。最终采用跨度共识，相关支持门槛统一为 `M=ceil(N/2)`；家族边界改用对称字符区间 IoU，固定门槛由 `-IouThreshold` / `--iou-threshold` 配置，默认 0.5。候选按精确票数、最小 IoU、平均 IoU 降序，最早支持样本和起止位置升序选择，不再按长度偏向短跨度。共识不足或跨度冲突时使用最高票完整答案，平票按平均跨度集合 Jaccard、最早 sample_id 决胜。全部采样失败时使用合法 TRF 基线。运行保存冻结输入、配置、每个 sample 的当前断点、最终预测与状态，并在 manifest 中汇总本次在线执行的耗时和用量。恢复跳过成功 sample，失败或未执行 sample 从 Stage 1 重跑。采样逐字复用来源的三阶段提示词。用 `-ReaggregateFrom <采样运行目录> -RunId <新ID>` 可离线重新聚合。完整说明见 [多次独立采样与答案投票](trf_interaction.md#9-多次独立采样与答案投票)。
+同一入口提供 `-Variant multi_sample -Samples N`：每条句子独立执行 N 次完整 TRF 三阶段流程。N 为任意正整数，默认 5；温度默认 0.7，可用 `-Temperature` 调整。最终采用跨度共识，相关支持门槛统一为 `M=ceil(N/2)`；家族边界改用对称字符区间 IoU，固定门槛由 `-IouThreshold` / `--iou-threshold` 配置，默认 0.5。候选按精确票数、最小 IoU、平均 IoU 降序，最早支持样本和起止位置升序选择，不再按长度偏向短跨度。共识不足或跨度冲突时使用最高票完整答案，平票按平均跨度集合 Jaccard、最早 sample_id 决胜。全部采样失败时使用合法 TRF 基线。运行保存冻结输入、配置、每个 sample 的当前断点、最终预测与状态，并在 manifest 中汇总本次在线执行的耗时和用量。恢复跳过成功 sample，失败或未执行 sample 从 Stage 1 重跑。采样逐字复用来源的三阶段提示词。用 `-ReaggregateFrom <采样运行目录> -RunId <新ID>` 可离线重新聚合。完整说明见 [多次独立采样与答案投票](docs/trf_interaction.md#9-多次独立采样与答案投票)。
 
-[Helpfulness 交互](helpfulness_interaction.md) 的 `scripts/helpfulness_interaction/run.ps1 -RunId <新ID> -HelpfulnessRun <来源目录>` 默认执行 5 次独立三阶段对话，温度 0.7，复用 TRF 投票，采样来源须为当前格式的 Helpfulness 基线。加上 `-Variant self_reflection -ReflectionRounds R` 可启动反思。每轮重新评估全部固定示例，分数与理由写入工作区。TRF 在相同位置推断目标句的 TRF 线索，并在 Stage 3 保留专用跨度边界说明。
+[Helpfulness 交互](docs/helpfulness_interaction.md) 的 `scripts/helpfulness_interaction/run.ps1 -RunId <新ID> -HelpfulnessRun <来源目录>` 默认执行 5 次独立三阶段对话，温度 0.7，复用 TRF 投票，采样来源须为当前格式的 Helpfulness 基线。加上 `-Variant self_reflection -ReflectionRounds R` 可启动反思。每轮重新评估全部固定示例，分数与理由写入工作区。TRF 在相同位置推断目标句的 TRF 线索，并在 Stage 3 保留专用跨度边界说明。
 
-[TRF 与 Helpfulness 双向交互](code/bidirectional_interaction/README.md) 使用独立入口 `scripts/bidirectional_interaction/run.ps1`。指定 `-TrfRun` 和 `-HelpfulnessRun` 两个基线目录，`-InteractionRounds K` 设置交互轮数，默认 1。每轮每侧只做一次标注，输入固定为本方原始六条消息、上一轮双方最终答案及轮次、五项复核任务，共 8 条消息。双方在调用前同时冻结工作区，完成 K 轮后分别输出最终预测。`-Preview` 可离线检查，`usage.jsonl` 和 `manifest.json` 记录按样本、分支和轮次统计的用量与缓存命中情况。参见[流程图和两轮示例](自我反思_双向交互_多次采样流程图.md#双向交互示例)。
+[TRF 与 Helpfulness 双向交互](code/bidirectional_interaction/README.md) 使用独立入口 `scripts/bidirectional_interaction/run.ps1`。指定 `-TrfRun` 和 `-HelpfulnessRun` 两个基线目录，`-InteractionRounds K` 设置交互轮数，默认 1。每轮每侧只做一次标注，输入固定为本方原始六条消息、上一轮双方最终答案及轮次、五项复核任务，共 8 条消息。双方在调用前同时冻结工作区，完成 K 轮后分别输出最终预测。`-Preview` 可离线检查，`usage.jsonl` 和 `manifest.json` 记录按样本、分支和轮次统计的用量与缓存命中情况。参见[流程图和两轮示例](docs/interaction_flowcharts.md#双向交互示例)。
 
 双向交互加上 [`-Workers 4`](code/bidirectional_interaction/README.md#并发请求) 后，所有句子的 TRF 和 Helpfulness 共用 4 个请求名额。同轮双方可以并发，每句只需等自己的两份结果都成功保存即可进入下一轮。每侧返回后追加一条[增量断点](code/bidirectional_interaction/README.md#文件与恢复)，结束时合并为完整快照。中途复制运行目录时请保留 `checkpoint_updates.jsonl`。可用 `-Resume -Workers 2` 降低并发数继续运行。
 
 ### 单阶段汇聚
 
-[Fusion Agent](Fusion_Agent.md) 从 TRF 和 Helpfulness 各读取一份最终预测。每位专家可独立选择基础推理、多次采样、自我反思或双向交互。模型只看到原句和按专家列出的最终技能跨度，具体策略记录在运行清单中。每句有一位专家给出有效结果就复核一次，双方都判断无技能时也会复核。
+[Fusion Agent](docs/fusion_agent.md) 从 TRF 和 Helpfulness 各读取一份最终预测。每位专家可独立选择基础推理、多次采样、自我反思或双向交互。模型只看到原句和按专家列出的最终技能跨度，具体策略记录在运行清单中。每句有一位专家给出有效结果就复核一次，双方都判断无技能时也会复核。
 
 [来源清单](config/fusion_sources.example.json) 只填 `trf` 和 `helpfulness` 两个运行目录。可在项目根目录执行 `.\scripts\fusion_agent\run.ps1 -RunId fusion-preview-01 -SourcesConfig config/fusion_sources.example.json -Limit 5 -Preview` 离线检查三条消息。[运行与恢复说明](code/fusion_agent/README.md) 包含混合策略和共用双向交互目录的示例。
 
@@ -73,7 +84,7 @@ TRF 和 Helpfulness 的基线推理、多次采样、独立自我反思、双向
 - `data/raw/synthetic_jd_sentences_100_subtle.json`：另一个独立的 100 条英文岗位句子测试集，表达更含蓄，仅含 `idx` 和 `sentence`，没有人工标签。
 - `output/` 保存各阶段运行目录，历史结果只供查阅。
 
-按“总体流程—全局参数—各阶段输入、处理、输出”整理的说明见 [自我标注流程梳理](自我标注.md)；更细的算法说明见 [自我标注器流程](自我标注器流程.md) 和 [模块说明](code/self_annotator/README.md)。
+从原句到正式标注的完整示例见[自我标注器说明](docs/self_annotator.md)。需要核对技能边界时，可直接查看[投票规则](docs/self_annotator.md#16-存在性投票与跨度共识)和[硬匹配示例](docs/self_annotator.md#17-跨度家族硬匹配)。
 
 ## 环境与运行
 
@@ -143,7 +154,7 @@ python .\code\extract_trf.py --run-id skill-annotations
 
 以下命令均在项目根目录执行。检索和预览完全离线；`--retrieval-input` 模式只需另给测试集，TRF 还需词表与 TRF 向量。快照对完整测试集的 idx 和句子逐条校验；显式传入冲突的检索参数会报错。
 
-Helpfulness 原始输入现在只需示例集和测试集两个文件路径。向量按 JSON 文件名在 `output/context_embeddings/` 下查找；决策自动取与示例集全部 idx、句子匹配的最新完成自标注运行，跨度审计取该运行的 `aggregated/uncertainty_audit.jsonl`。可显式覆盖这些路径。PowerShell 示例及选择规则见 [Helpfulness 流程](helpfulness.md)。TRF 原始输入参数保持原约定。
+Helpfulness 原始输入现在只需示例集和测试集两个文件路径。向量按 JSON 文件名在 `output/context_embeddings/` 下查找；决策自动取与示例集全部 idx、句子匹配的最新完成自标注运行，跨度审计取该运行的 `aggregated/uncertainty_audit.jsonl`。可显式覆盖这些路径。PowerShell 示例及选择规则见 [Helpfulness 流程](docs/helpfulness_inference.md)。TRF 原始输入参数保持原约定。
 
 Helpfulness 新运行的 Stage 1 与 TRF 共用技能词初判提示词，回答如 `{"has_skill":true,"skills":["SQL"]}`；Stage 2 仍逐条评估示例帮助度，TRF 的 Stage 2 仍推断目标 TRF。Helpfulness 的 Stage 2 在示例之后给出固定字段模板与编号自检，Stage 3 在示例之后重列目标原句和字符核对要求。Helpfulness 与 TRF 的 Stage 3 都只返回 `{"annotated_sentence":"Use <skill>SQL</skill> ."}`，共用单字段跨度解析。Stage 1 只作参考，最终预测只来自 Stage 3。
 
@@ -174,11 +185,11 @@ python .\code\trf_inference\preview.py --run-id trf-preview @shared `
 - 强制退出后，恢复时会截去日志末尾未写完的 JSON，完整但缺少末尾换行的记录会保留。已换行的记录若解析或校验失败，程序会报错。若全部成功记录已落盘，即使最后导出中断，也可用 `-Resume` 重建结果，无需再次请求模型。
 - `summary.json` 的 `usage_all_attempts` 累计所有已记录尝试的用量，包括失败和重试。`manifest.json` 的 `performance.checkpoint_writes` 与 `checkpoint_seconds` 统计本次在线执行的日志追加次数和耗时，不含最终导出。
 
-恢复命令示例见 [TRF 并发推理](TRF.md#并发推理)和 [Helpfulness 并发推理](helpfulness.md#并发推理)。
+恢复命令示例见 [TRF 并发推理](docs/trf_inference.md#并发推理)和 [Helpfulness 并发推理](docs/helpfulness_inference.md#并发推理)。
 
 ## TRF 辅助技能跨度抽取
 
-各阶段的输入、处理与输出及计算例子见 [TRF 处理流程](TRF.md)。
+各阶段的输入、处理与输出及计算例子见 [TRF 处理流程](docs/trf_inference.md)。
 
 `code/trf_inference/runner.py` 将相近的 TRF 推理机制适配到 **Skill** 跨度抽取；这不是对原论文 WikiGold 指标的复现。`runner.py` 负责输入、检索、进度与落盘，`code/trf_inference/AskQwen_trf.py` 负责三轮模型对话；后者是供运行器导入的模块，不单独作为 CLI 使用。原始输入模式**不预设数据路径**：必须提供示例集 `--example-set`、测试集 `--test-set`、自我标注决策 `--decisions`、TRF 词表 `--trf-input` 和 TRF 向量 `--trf-embeddings`；快照模式改为 `--retrieval-input`、`--test-set` 和两项 TRF 文件。示例集只使用 `accepted` 与 `negative` 决策；查询文件中的人工标签即使存在也会在加载时丢弃。
 

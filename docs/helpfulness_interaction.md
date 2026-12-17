@@ -67,7 +67,7 @@ PowerShell 额外支持 `-PythonExecutable` 指定解释器。模型的其他设
     statuses.jsonl
 ```
 
-**复制中途停止的运行时，请保留整个目录。** 独立采样和自我反思共用[增量日志](code/common/checkpoint_log.py)机制，分别在每个 sample、每个反思阶段返回后追加一行，随即执行 `flush` 和 `fsync`。实时进度可看终端和 `checkpoint_updates.jsonl`。完整结果文件和清单统计在执行中可能滞后。结束、可安全保存的 Ctrl+C 或恢复时，程序合并日志并刷新结果。
+**复制中途停止的运行时，请保留整个目录。** 独立采样和自我反思共用[增量日志](../code/common/checkpoint_log.py)机制，分别在每个 sample、每个反思阶段返回后追加一行，随即执行 `flush` 和 `fsync`。实时进度可看终端和 `checkpoint_updates.jsonl`。完整结果文件和清单统计在执行中可能滞后。结束、可安全保存的 Ctrl+C 或恢复时，程序合并日志并刷新结果。
 
 采样和反思都按运行、分支、冻结输入、提示词和相关配置核对正式断点及增量日志。即使句子和编号相同，也不能借用另一运行的断点。成功预测须有合法跨度，完整反思的预测还须与最后的 Stage 3 回复一致。
 
@@ -77,7 +77,7 @@ PowerShell 额外支持 `-PythonExecutable` 指定解释器。模型的其他设
 
 并发时按 `(idx, sample_id)` 分派任务。同一句的不同采样也可以并行，各自独立执行三个阶段。主线程按原编号写回，全部待执行位置返回后再按 sample_id 投票。完成顺序不改变平票处理。按 Ctrl+C 时停止分派新任务，等待在途请求结束，已完成的整条对话会提交断点。遇到限流时可以调低 `-Workers` 恢复，省略时仍为 1。离线预览不会启动线程池，离线重新聚合不接受该参数。反思按阶段恢复，见[独立反思并发](#独立反思并发)。
 
-运行速度、阶段延迟、已知重试次数及 token 用量汇总保存在 `manifest.json` 的 `performance` 中，字段见[并发推理](helpfulness.md#并发推理)。每个 sample 计为一个任务。恢复时仅统计本次执行的任务，全部完成后再次恢复会保留上一次统计。
+运行速度、阶段延迟、已知重试次数及 token 用量汇总保存在 `manifest.json` 的 `performance` 中，字段见[并发推理](helpfulness_inference.md#并发推理)。每个 sample 计为一个任务。恢复时仅统计本次执行的任务，全部完成后再次恢复会保留上一次统计。
 
 每个 sample 对应一条增量记录。句子的全部 N 个位置至少尝试一次后才聚合，整批刷新输出时发布预测。最终状态文件包含 `idx`、`status` 和 `has_errors`；即使凭有效票或基线得到了答案，只要存在失败 sample，整次运行仍为 `completed_with_errors`，CLI 返回非零退出码。
 
@@ -138,7 +138,7 @@ python -B -m pytest -p no:cacheprovider tests/test_helpfulness_sampling.py tests
 
 新建反思只接受当前格式的 Helpfulness 基线。反思运行要求 `branch=helpfulness`、`mode=self_reflection` 和 `scope=all`。恢复前按冻结示例重建前缀与阶段任务，并核对工作区模板和消息结构。
 
-两个反思分支共用[工作区和断点逻辑](code/common/reflection_state.py)。恢复时检查服务提供方、冻结输入和当前断点。已提交的 Stage 3 任务须与冻结文本一致。错误断点的 `error` 必须包含 `stage`、`type`、`message`，其他状态须为 `null`。用量检查只要求 `usage_requests` 是列表，且 `usage_all_attempts` 的四个计数完整、有效。新用量直接追加，历史明细原样保留，不逐条复核或补齐。
+两个反思分支共用[工作区和断点逻辑](../code/common/reflection_state.py)。恢复时检查服务提供方、冻结输入和当前断点。已提交的 Stage 3 任务须与冻结文本一致。错误断点的 `error` 必须包含 `stage`、`type`、`message`，其他状态须为 `null`。用量检查只要求 `usage_requests` 是列表，且 `usage_all_attempts` 的四个计数完整、有效。新用量直接追加，历史明细原样保留，不逐条复核或补齐。
 
 当前实现为**稳定前缀 P + 程序提取的工作区 W + 当前阶段任务 T**，每次请求固定为 3 条消息。工作区最多保存三个阶段各一份最新可解析结果，不累积全部对话；目前没有模型蒸馏调用，也没有独立的工作区 token 上限。追加 R 轮完整反思需要 `3R` 次逻辑调用。
 

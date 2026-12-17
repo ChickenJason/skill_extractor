@@ -10,7 +10,7 @@
 
 R 为额外反思轮数，K 为双向交互轮数，N 为独立采样次数。调用量按全部成功完成计算，不含请求重试和已有基线调用。
 
-三种流程在执行前都核对上游结果摘要。恢复时按[公共运行校验](code/common/run_contract.py)检查冻结输入、提示词、设置、断点和增量日志。更换影响本次实验的模板需要新的 Run ID。`-Workers` 可以在恢复时调整。
+三种流程在执行前都核对上游结果摘要。恢复时按[公共运行校验](../code/common/run_contract.py)检查冻结输入、提示词、设置、断点和增量日志。更换影响本次实验的模板需要新的 Run ID。`-Workers` 可以在恢复时调整。
 
 ## 1. 自我反思
 
@@ -49,11 +49,11 @@ flowchart TD
 
 TRF 独立反思使用 `--variant self_reflection`，结果位于 `output/trf_interaction/<run-id>/self_reflection_<scope>/`。范围可选 `all` 或 `disagree`，选择 `both` 时分别保存两组。断点文件 `checkpoints.jsonl` 保存成功回复与已提交的 Stage 3 任务。`predictions.jsonl` 只发布最后一轮结果，未完成时为 `null`，零轮和跳过项沿用基线。`statuses.jsonl` 记录当前状态与错误。
 
-[完整请求示例与逐阶段工作区](trf_reflection_sampling_flow.md#2-自我反思流程)列出了各条消息的实际内容。实现见 [提示词构建](code/trf_interaction/core.py)、[工作区和断点](code/common/reflection_state.py)及[执行流程](code/trf_interaction/reflection_runner.py)。
+[完整请求示例与逐阶段工作区](trf_reflection_sampling_flow.md#2-自我反思流程)列出了各条消息的实际内容。实现见 [提示词构建](../code/trf_interaction/core.py)、[工作区和断点](../code/common/reflection_state.py)及[执行流程](../code/trf_interaction/reflection_runner.py)。
 
 ## 2. 双向交互
 
-[双向交互运行说明](code/bidirectional_interaction/README.md)和[运行入口](code/bidirectional_interaction/runner.py)使用 `--interaction-rounds K` 指定交互轮数。第 0 轮为已有 inference 的 Stage 3 结果。K 默认为 1，必须为正整数。
+[双向交互运行说明](../code/bidirectional_interaction/README.md)和[运行入口](../code/bidirectional_interaction/runner.py)使用 `--interaction-rounds K` 指定交互轮数。第 0 轮为已有 inference 的 Stage 3 结果。K 默认为 1，必须为正整数。
 
 ```mermaid
 flowchart TD
@@ -79,13 +79,13 @@ flowchart TD
     R -->|整批结束| D["合并增量日志，统一写出状态、预测、轮次和用量"]
 ```
 
-[QueryState.prepare_round()](code/bidirectional_interaction/state.py) 同时冻结两个工作区。默认按 TRF、Helpfulness 的顺序串行执行。使用 [`-Workers 4`](code/bidirectional_interaction/README.md#并发请求) 时，同一句的两个分支和不同句子的请求共享 4 个名额。上图的等待只针对单句，其他句子可以先进入下一轮。本轮的新答案最早只能在下一轮传给对方。即使双方已达成一致，仍会完成设定的 K 轮。
+[QueryState.prepare_round()](../code/bidirectional_interaction/state.py) 同时冻结两个工作区。默认按 TRF、Helpfulness 的顺序串行执行。使用 [`-Workers 4`](../code/bidirectional_interaction/README.md#并发请求) 时，同一句的两个分支和不同句子的请求共享 4 个名额。上图的等待只针对单句，其他句子可以先进入下一轮。本轮的新答案最早只能在下一轮传给对方。即使双方已达成一致，仍会完成设定的 K 轮。
 
 每轮只还原两份带标签原句，双方工作区共用。分支每次返回都立即追加增量断点。本句完成或暂停时只更新清单统计。整批结束、安全中断或恢复时合并日志并刷新结果文件。恢复时从已提交的尝试重建一次用量汇总，只重试尚未成功的分支，复用其已冻结的 W。
 
 ### 2.1 请求结构与输出
 
-[提示词模块](code/bidirectional_interaction/prompts.py)用 `render_messages(prefix, workspace, task)` 组装下列 8 条消息。
+[提示词模块](../code/bidirectional_interaction/prompts.py)用 `render_messages(prefix, workspace, task)` 组装下列 8 条消息。
 
 | 位置 | 内容 | 更新规则 |
 | --- | --- | --- |
@@ -203,9 +203,9 @@ Helpfulness 使用自己的六条原始消息，工作区先展示 Helpfulness �
 
 ## 3. 多次采样：N 条独立三阶段链，最后统一汇总
 
-- **对应代码模块：**[trf_interaction](/E:/research/extractor/extractor-1030/code/trf_interaction)，使用 `multi_sample` 模式。
-- **运行入口：**[runner.py](/E:/research/extractor/extractor-1030/code/trf_interaction/runner.py)，参数为 `--variant multi_sample`，通过 `--samples` 指定采样次数。
-- **核心代码块：**[sampling_runner.py](/E:/research/extractor/extractor-1030/code/trf_interaction/sampling_runner.py) 的 `run()` 进入采样流程；[sampling_lifecycle.py](/E:/research/extractor/extractor-1030/code/common/sampling_lifecycle.py) 的 `execute_sampling()` 调度独立采样；[AskQwen_trf.py](/E:/research/extractor/extractor-1030/code/trf_inference/AskQwen_trf.py) 的 `run_conversation()` 执行单次 Stage 1–3；[voting.py](/E:/research/extractor/extractor-1030/code/trf_interaction/voting.py) 的 `vote_samples()` 汇总预测。
+- **对应代码模块：**[trf_interaction](../code/trf_interaction)，使用 `multi_sample` 模式。
+- **运行入口：**[runner.py](../code/trf_interaction/runner.py)，参数为 `--variant multi_sample`，通过 `--samples` 指定采样次数。
+- **核心代码块：**[sampling_runner.py](../code/trf_interaction/sampling_runner.py) 的 `run()` 进入采样流程；[sampling_lifecycle.py](../code/common/sampling_lifecycle.py) 的 `execute_sampling()` 调度独立采样；[AskQwen_trf.py](../code/trf_inference/AskQwen_trf.py) 的 `run_conversation()` 执行单次 Stage 1–3；[voting.py](../code/trf_interaction/voting.py) 的 `vote_samples()` 汇总预测。
 
 **输出目录：**`E:/research/extractor/extractor-1030/output/trf_interaction/<run-id>/multi_sample_all/`
 
