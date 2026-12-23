@@ -11,13 +11,7 @@ if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
 from self_annotator.config import load_config  # noqa: E402
-from self_annotator.hard_span_matcher import (  # noqa: E402
-    anchor_coverage,
-    dynamic_threshold,
-    hard_match_family,
-    normalize_text,
-    word_units,
-)
+from self_annotator.hard_span_matcher import character_iou, hard_match_family
 
 
 CONFIG = load_config(PROJECT_ROOT / "config" / "self_annotator_qwen.json")["aggregation"]["hard_match"]
@@ -34,137 +28,112 @@ def member(label: str, text: str, start: int, end: int, indexes: list[int]) -> d
     }
 
 
-def match(
-    members: list[dict],
-    sample_indexes: list[int],
-    *,
-    valid_sample_count: int = 5,
-) -> dict:
+def match(members, *, valid=5, threshold=None, audit=True):
+    indexes = sorted({i for m in members for i in m["sample_indexes"]})
+    gate = 3 * valid / 5
     return hard_match_family(
-        members,
-        sample_indexes=sample_indexes,
-        valid_sample_count=valid_sample_count,
-        exact_accept_votes=3,
-        min_family_support=3,
-        config=CONFIG,
+        members, sample_indexes=indexes, valid_sample_count=valid,
+        exact_accept_votes=gate, min_family_support=gate,
+        config=CONFIG if threshold is None else {**CONFIG, "iou_threshold": threshold},
+        include_audit=audit, validated=not audit,
     )
 
 
 class HardSpanMatcherTests(unittest.TestCase):
-    def test_normalization_length_units_and_thresholds(self) -> None:
-        self.assertEqual(normalize_text("  C＋＋  NODE.JS "), "c++ node.js")
-        self.assertEqual(word_units("C++ Node.js patient-centred"), 3)
-        self.assertEqual(word_units("机器学习"), 2)
-        self.assertEqual(dynamic_threshold(1, CONFIG), 0.45)
-        self.assertEqual(dynamic_threshold(3, CONFIG), 0.55)
-        self.assertEqual(dynamic_threshold(20, CONFIG), 0.85)
+    def test_iou_is_symmetric_and_threshold_inclusive(self):
+        wide = member("wide", "abcde", 0, 5, [0, 1])
+        short = member("short", "ab", 0, 2, [2])
+        self.assertEqual(character_iou(wide, short), (2, 5, 0.4))
+        self.assertEqual(character_iou(short, wide), (2, 5, 0.4))
+        result = match([wide, short])
+        self.assertEqual(result["winner_label_id"], "wide")
+        self.assertEqual(result["iou_threshold"], 0.4)
+        self.assertEqual(result["required_overlap_votes"], 3)
+        self.assertEqual(result["candidate_rankings"][0], {
+            "label_id": "wide", "overlap_votes": 3, "average_iou": 0.8, "exact_votes": 2, "eligible": True,
+        })
+        self.assertTrue(result["comparisons"][0]["passed"])
+        failed = match([wide, short], threshold=0.41)
+        self.assertEqual(failed["reason"], "family_insufficient_overlap_votes")
+        self.assertIsNone(failed["winner_label_id"])
+        self.assertFalse(any(row["eligible"] for row in failed["candidate_rankings"]))
 
-    def test_anchor_coverage_is_asymmetric(self) -> None:
-        narrow = member("narrow", "planning", 12, 20, [0, 1])
-        broad = member("broad", "project planning", 4, 20, [2])
-        overlap, anchor_length, coverage = anchor_coverage(narrow, broad)
-        self.assertEqual((overlap, anchor_length, coverage), (8, 8, 1.0))
-        self.assertEqual(anchor_coverage(broad, narrow), (8, 16, 0.5))
-
-    def test_most_frequent_span_is_anchor_and_full_coverage_passes(self) -> None:
+    def test_overlap_votes_precede_mean_and_exact_votes(self):
         members = [
-            member("anchor", "planning", 12, 20, [0, 1]),
-            member("broad", "project planning", 4, 20, [2]),
+            member("most-frequent", "a", 0, 1, [0, 1]),
+            member("middle", "ab", 0, 2, [2]),
+            member("long", "abc", 0, 3, [3]),
         ]
-        result = match(members, [0, 1, 2], valid_sample_count=3)
-        self.assertTrue(result["accepted"])
-        self.assertEqual(result["winner_label_id"], "anchor")
-        self.assertEqual(result["anchor_label_id"], "anchor")
-        self.assertEqual(result["anchor_exact_votes"], 2)
-        self.assertEqual(result["minimum_anchor_coverage"], 1.0)
-        self.assertEqual(result["required_threshold"], 0.45)
-        self.assertEqual(result["comparisons"][0]["overlap_characters"], 8)
+        result = match(members)
+        self.assertEqual(result["winner_label_id"], "middle")
+        best, second, last = result["candidate_rankings"]
+        self.assertEqual([best["overlap_votes"], second["overlap_votes"], last["overlap_votes"]], [4, 3, 2])
+        self.assertLess(best["average_iou"], second["average_iou"])
+        self.assertLess(best["exact_votes"], second["exact_votes"])
+        self.assertAlmostEqual(second["average_iou"], (2 + 1/2 + 1/3) / 4, places=6)
 
-    def test_long_anchor_uses_higher_threshold_and_rejects_partial_coverage(self) -> None:
+    def test_mean_uses_samples_not_distinct_boundaries(self):
         members = [
-            member(
-                "anchor",
-                "atomic-scale model for SCR catalysis",
-                12,
-                48,
-                [0, 1],
-            ),
-            member("partial", "SCR catalysis", 35, 48, [2]),
+            member("wide", "x" * 52, 0, 52, [1, 2]),
+            member("short", "x" * 22, 14, 36, [0, 3]),
+            member("middle", "x" * 38, 14, 52, [4]),
         ]
-        result = match(members, [0, 1, 2])
-        self.assertFalse(result["accepted"])
-        self.assertEqual(result["reason"], "family_anchor_overlap_failed")
-        self.assertEqual(result["anchor_word_units"], 5)
-        self.assertEqual(result["required_threshold"], 0.65)
-        self.assertAlmostEqual(result["comparisons"][0]["anchor_coverage"], 13 / 36, 6)
+        result = match(members)
+        self.assertEqual(result["winner_label_id"], "middle")
+        self.assertEqual([r["overlap_votes"] for r in result["candidate_rankings"]], [5, 5, 5])
+        self.assertAlmostEqual(result["candidate_rankings"][0]["average_iou"],
+                               (1 + 2 * (38/52) + 2 * (22/38)) / 5, places=6)
+        self.assertEqual(len(result["comparisons"]), 3)
+        self.assertEqual(match(members[::-1], audit=False), {
+            "accepted": True, "winner_label_id": "middle", "reason": "family_hard_match",
+        })
 
-    def test_equal_votes_use_maximin_then_compactness(self) -> None:
+    def test_exact_votes_break_equal_support_and_mean(self):
+        result = match([
+            member("a", "a", 0, 1, [0, 1]),
+            member("ab", "ab", 0, 2, [2]),
+            member("bcd", "bcd", 1, 4, [3, 4]),
+        ])
+        self.assertEqual(result["winner_label_id"], "a")
+        first, second, _ = result["candidate_rankings"]
+        for row in (first, second):
+            self.assertEqual((row["overlap_votes"], row["average_iou"]), (3, 0.5))
+        self.assertEqual((first["exact_votes"], second["exact_votes"]), (2, 1))
+
+    def test_complete_tie_never_uses_length_position_or_sample_order(self):
+        for start in (0, 1):
+            members = [
+                member("wide", "xxxy", 0, 4, [1, 2]),
+                member("short", "xx", start, start + 2, [0, 3]),
+            ]
+            for order in (members, members[::-1]):
+                result = match(order, valid=4)
+                self.assertEqual(result["reason"], "family_boundary_tie")
+                self.assertEqual(result["tied_label_ids"], ["short", "wide"])
+                self.assertIsNone(result["winner_label_id"])
+                self.assertEqual(match(order, valid=4, audit=False)["reason"], "family_boundary_tie")
+
+    def test_split_merge_conflict_precedes_scoring(self):
         members = [
-            member("broad", "project planning", 4, 20, [0, 1]),
-            member("compact", "planning", 12, 20, [2, 3]),
+            member("left", "alpha", 0, 5, [0, 1]),
+            member("right", "beta", 6, 10, [0, 1]),
+            member("both", "alpha beta", 0, 10, [2]),
         ]
-        result = match(members, [0, 1, 2, 3])
-        self.assertTrue(result["accepted"])
-        self.assertTrue(result["top_exact_vote_tie"])
-        self.assertEqual(result["winner_label_id"], "compact")
-        self.assertEqual(
-            result["winner_selection_rule"][1:3],
-            ["minimum_anchor_coverage_desc", "average_anchor_coverage_desc"],
-        )
+        result = match(members)
+        self.assertEqual(result["reason"], "family_split_merge_conflict")
+        self.assertEqual(result["conflicting_sample_indexes"], [0, 1])
+        self.assertEqual(result["candidate_rankings"], [])
+        self.assertEqual(match(members, audit=False)["reason"], "family_split_merge_conflict")
 
-    def test_full_metric_tie_uses_start_then_end(self) -> None:
-        members = [
-            member("first", "aaa", 0, 3, [0, 1]),
-            member("second", "aaa", 1, 4, [2, 3]),
-        ]
-        result = match(members, [0, 1, 2, 3])
-        self.assertTrue(result["accepted"])
-        self.assertEqual(result["winner_label_id"], "first")
-
-    def test_overlap_chain_fails_through_zero_anchor_coverage(self) -> None:
-        chain = [
-            member("anchor", "alpha beta", 0, 10, [0, 1]),
-            member("bridge", "beta gamma", 6, 16, [2]),
-            member("tail", "gamma delta", 11, 22, [3]),
-        ]
-        result = match(chain, [0, 1, 2, 3], valid_sample_count=4)
-        self.assertFalse(result["accepted"])
-        self.assertEqual(result["reason"], "family_anchor_overlap_failed")
-        tail = next(
-            comparison
-            for comparison in result["comparisons"]
-            if comparison["other_label_id"] == "tail"
-        )
-        self.assertEqual(tail["anchor_coverage"], 0.0)
-
-    def test_even_sample_half_support_is_validated_consistently(self) -> None:
-        members = [
-            member("anchor", "planning", 12, 20, [0]),
-            member("broad", "project planning", 4, 20, [1]),
-        ]
-        arguments = dict(sample_indexes=[0, 1], valid_sample_count=2,
-                         exact_accept_votes=2, min_family_support=2, config=CONFIG, total_samples=4)
-        audited = hard_match_family(members, **arguments)
-        lean = hard_match_family(members, **arguments, include_audit=False, validated=True)
-        self.assertTrue(audited["accepted"])
-        self.assertEqual(audited["winner_label_id"], "anchor")
-        self.assertEqual(lean, {key: audited[key] for key in ("accepted", "reason", "winner_label_id")})
-        rejected = hard_match_family(members, **{**arguments, "valid_sample_count": 1})
-        self.assertFalse(rejected["accepted"])
-        self.assertIn("at least 2", rejected["validation_error"])
-        old_threshold = hard_match_family(members, **{**arguments, "min_family_support": 3})
-        self.assertFalse(old_threshold["accepted"])
-        self.assertIn("must be exactly 2", old_threshold["validation_error"])
-
-    def test_invalid_inputs_fail_closed(self) -> None:
-        members = [
-            member("anchor", "planning", 12, 20, [0, 1]),
-            member("broad", "project planning", 4, 20, [2]),
-        ]
-        result = match(members, [0, 1, 2], valid_sample_count=2)
-        self.assertFalse(result["accepted"])
-        self.assertEqual(result["reason"], "hard_match_validation_failed")
-        self.assertIn("at least 3", result["validation_error"])
+    def test_invalid_inputs_fail_closed(self):
+        pair = [member("a", "x", 0, 1, [0]), member("b", "xx", 0, 2, [1])]
+        self.assertEqual(match(pair, valid=2)["reason"], "hard_match_validation_failed")
+        members = [member("a", "x", 0, 1, [0, 1]), member("b", "xx", 0, 2, [2])]
+        for threshold in (True, 0, -1, 1.01, float("nan"), float("inf"), "0.4"):
+            self.assertEqual(match(members, threshold=threshold)["reason"], "hard_match_validation_failed")
+        self.assertEqual(match(members, valid=3)["reason"], "hard_match_validation_failed")
+        members[0]["exact_votes"] = 1
+        self.assertEqual(match(members)["reason"], "hard_match_validation_failed")
 
 
 if __name__ == "__main__":

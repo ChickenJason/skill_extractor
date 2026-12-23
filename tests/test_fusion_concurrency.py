@@ -290,6 +290,7 @@ def test_replay_before_and_after_snapshot_replacement(root, monkeypatch, replace
     with log.open("ab") as stream:
         stream.write(b'{"result":"\xe4\xb8')
     retried = []
+    monkeypatch.setattr(runner, "render_messages", lambda *_: pytest.fail("Unexpected re-render"))
     run("--resume", respond=lambda i: retried.append(i) or reply(i))
     assert retried == [2] and not log.exists()
     assert [(r["idx"], r["attempt"], r["status"]) for r in read_jsonl(root / "usage.jsonl")] == [
@@ -320,9 +321,9 @@ def test_last_durable_append_repairs_without_credentials_or_pool(root, monkeypat
 
 
 @pytest.mark.parametrize("damage", [
-    "json", "idx", "attempt", "duplicate", "prediction", "usage", "config", "conflict", "template", "content", "audit", "fields",
+    "json", "idx", "attempt", "duplicate", "prediction", "usage", "config", "conflict", "content", "audit", "fields",
 ])
-def test_corrupt_log_or_template_stops_before_any_write_or_request(root, monkeypatch, damage):
+def test_corrupt_log_stops_before_any_write_or_request(root, monkeypatch, damage):
     def crash(path, rows):
         if damage == "conflict":
             atomic_write_jsonl(path, rows)
@@ -338,8 +339,6 @@ def test_corrupt_log_or_template_stops_before_any_write_or_request(root, monkeyp
     if damage == "json":
         with path.open("ab") as stream:
             stream.write(b'{"broken":\n')
-    elif damage == "template":
-        monkeypatch.setattr(runner, "_template_material", lambda: ["changed"])
     else:
         if damage in ("idx", "attempt"):
             event[damage] = 99
@@ -362,10 +361,10 @@ def test_corrupt_log_or_template_stops_before_any_write_or_request(root, monkeyp
         atomic_write_jsonl(path, events)
     monkeypatch.setattr(runner, "require_credentials", lambda _: pytest.fail("credentials"))
     before = {p: p.read_bytes() for p in root.iterdir()}
-    with pytest.raises(ValueError, match="checkpoint_updates|template"):
+    with pytest.raises(ValueError, match="checkpoint_updates"):
         run("--resume", "--workers", "3")
     assert before == {p: p.read_bytes() for p in root.iterdir()}
-    if damage not in ("json", "template", "config", "duplicate"):
+    if damage not in ("json", "config", "duplicate"):
         # Exercise semantic validation independently of checksum rejection.
         event.pop("checkpoint_sha256")
         events[-1] = run_contract.bind_checkpoint(event, load_json(root / "manifest.json")["config_sha256"])
@@ -440,28 +439,23 @@ def test_invalid_results_header_preserves_snapshot_and_log(root, monkeypatch, in
 
 
 @pytest.mark.parametrize("damage", ["provider", "model", "settings"])
-def test_cannot_switch_provider_or_source_model(root, tmp_path, damage):
+def test_resume_rejects_changed_fusion_provider_or_model(root, damage):
+    run("--limit", "1")
+    path = root / "manifest.json"
+    manifest = load_json(path)
     if damage == "settings":
-        path = tmp_path / "trf/manifest.json"
-        manifest = load_json(path)
         manifest["settings"]["model"]["name"] = "different"
-        args = ["--preview"]
+    elif damage == "provider":
+        manifest["provider"]["prompt_version"] = "obsolete"
     else:
-        run("--limit", "1")
-        path = root / "manifest.json"
-        manifest = load_json(path)
-        if damage == "provider":
-            manifest["provider"]["prompt_version"] = "obsolete"
-        else:
-            manifest["model"] = {"provider": "openai"}
-        args = ["--resume"]
+        manifest["model"] = {"provider": "openai"}
     atomic_write_json(path, manifest)
     with pytest.raises(ValueError, match="provider|configuration"):
-        run(*args)
+        run("--resume")
     assert load_json(path) == manifest
 
 
-def test_fusion_rejects_changed_bidirectional_settings(tmp_path, monkeypatch):
+def test_fusion_inherits_current_bidirectional_settings(tmp_path, monkeypatch):
     from tests import test_bidirectional_interaction as bi
     roots, _, factory, _ = bi.setup.__wrapped__(tmp_path, monkeypatch)
     source = bi.root_of(bi.runner.run(bi.args(roots), client_factory=factory))
@@ -471,8 +465,8 @@ def test_fusion_rejects_changed_bidirectional_settings(tmp_path, monkeypatch):
     atomic_write_json(path, manifest)
     monkeypatch.setattr(runner, "PROJECT_ROOT", tmp_path)
     atomic_write_json(tmp_path / "sources.json", {b: str(source) for b in roots})
-    with pytest.raises(ValueError, match="configuration"):
-        run("--preview")
+    preview = Path(run("--preview")["preview_root"])
+    assert load_json(preview / "manifest.json")["settings"]["model"]["name"] == "different"
 
 
 def test_fusion_accepts_a_replayed_snapshot_only_if_it_catches_up(root):

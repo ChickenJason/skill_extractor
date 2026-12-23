@@ -15,6 +15,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT / "code") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
+from trf_interaction.voting import DEFAULT_IOU_THRESHOLD  # noqa: E402
 from common.io_utils import (  # noqa: E402
     append_jsonl, atomic_write_json, atomic_write_jsonl, load_json, read_recoverable_jsonl, require,
     resolve_project_path, utc_now, validate_run_id,
@@ -28,8 +29,8 @@ from common.reflection_checkpoints import publish_groups  # noqa: E402
 from common.reflection_render import empty_usage  # noqa: E402
 from common.reflection_state import validate_reflection_metadata  # noqa: E402
 from common.run_contract import (  # noqa: E402
-    REFLECTION_CHECKPOINT, RUN_SCHEMA, bind_checkpoint, check_identity, check_prompts,
-    checked_checkpoint, checkpoint_identity, prompt_hashes, publish_result, require_run, track_attempts,
+    REFLECTION_CHECKPOINT, RUN_SCHEMA, bind_checkpoint, check_identity, check_interaction_inputs,
+    checked_checkpoint, checkpoint_identity, interaction_input_digest, publish_result, require_run, track_attempts,
 )
 from trf_interaction.AskQwen_interaction import check_stage4_response, run_stage4  # noqa: E402
 from trf_interaction.reflection_runner import run_mixed_reflections  # noqa: E402
@@ -38,10 +39,9 @@ from trf_interaction.core import (  # noqa: E402
     schedule, source_errors,
 )
 from trf_interaction.reflection import (  # noqa: E402
-    template_material,
     freeze_prompts, prepare_group_states, has_errors,
 )
-from trf_interaction.sources import freeze_sources, validate_snapshot  # noqa: E402
+from trf_interaction.sources import freeze_sources, validate_history, validate_snapshot  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -60,7 +60,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--workers", type=int,
                         help="Maximum simultaneous conversations (multi_sample or self_reflection, default: 1)")
     parser.add_argument("--temperature", type=float, help="Sampling temperature (multi_sample only; default: 0.7)")
-    parser.add_argument("--iou-threshold", type=float, help="Minimum family character IoU in (0, 1] (multi_sample only; default: 0.5)")
+    parser.add_argument("--iou-threshold", type=float,
+                        help=f"Family character IoU in (0, 1] (multi_sample only, default {DEFAULT_IOU_THRESHOLD})")
     parser.add_argument("--reaggregate-from", help="Offline re-vote an existing multi_sample directory into a new run-id")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
@@ -146,12 +147,21 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
         evidence_groups = [g for g in selected_groups if not g.startswith("self_reflection_")]
         expected_cohort = cohort(snapshot["records"], evidence_groups, 0)
         require(load_json(root / "cohort.json") == expected_cohort, "Frozen cohort differs")
-        prepared = {g: [prompt_record(r, g) for r in snapshot["records"]] for g in evidence_groups}
-        check_prompts(manifest, [prepared, template_material(snapshot["records"], settings["reflection_rounds"])],
-                      snapshot["records"])
-        for group, expected in prepared.items():
-            require(load_json(root / group / "prompts" / "records.json") == expected,
-                    f"Frozen prompts differ for {group}")
+        check_interaction_inputs(manifest, snapshot["records"])
+        prepared = {}
+        for group in evidence_groups:
+            rows = load_json(root / group / "prompts" / "records.json")
+            require(isinstance(rows, list) and len(rows) == len(snapshot["records"]),
+                    f"Missing query records for {group}")
+            for row, record in zip(rows, snapshot["records"]):
+                status = schedule(record, group)
+                require(row["idx"] == record["idx"] and row["sentence"] == record["sentence"]
+                        and row["scheduled_status"] == status, f"Query or schedule differs for {group}")
+                if status == "pending":
+                    validate_history(row["messages"], record["trf_history"], stage4=True)
+                else:
+                    require(row["messages"] == [], f"Unexpected messages for skipped query in {group}")
+            prepared[group] = rows
             require((root / group / "attempts.jsonl").is_file(), f"Missing attempt log for {group}")
         require_resume_provider(
             manifest, settings["model"], snapshot["sources"]["trf"].get("manifest"),
@@ -193,9 +203,7 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
     # Exclusive creation prevents accidental overwrite of another experiment.
     prepared_prompts = {g: [prompt_record(r, g) for r in snapshot["records"]]
                         for g in evidence_groups}
-    manifest.update(prompt_hashes(
-        [prepared_prompts, template_material(snapshot["records"], rounds)], snapshot["records"],
-    ))
+    manifest["input_sha256"] = interaction_input_digest(snapshot["records"])
     manifest["config_sha256"] = checkpoint_identity(manifest)
     for group in evidence_groups:
         track_attempts(manifest, group, snapshot["records"], [], {})
@@ -218,7 +226,7 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
     return root, snapshot, manifest, reflection_states, prepared_prompts
 
 
-def _attempts(root: Path, records: list[dict[str, Any]], group: str, prompts, identity):
+def _attempts(root: Path, records: list[dict[str, Any]], group: str, identity):
     by_id = {r["idx"]: r for r in records}
     latest = {}
 
@@ -232,8 +240,7 @@ def _attempts(root: Path, records: list[dict[str, Any]], group: str, prompts, id
                         for k in ("responses", "parsed")), f"{group}: invalid attempt fields idx={idx}")
         require(type(idx) is int and idx in by_id, f"{group}: unknown attempt idx")
         require(schedule(by_id[idx], group) == "pending", f"{group}: attempt for skipped query")
-        require(attempt.get("messages") == prompts[idx]["messages"],
-                f"{group}: attempt history differs from frozen conversation")
+        validate_history(attempt["messages"], by_id[idx]["trf_history"], stage4=True)
         status = attempt.get("status")
         require(status in ("complete", "format_error", "request_error"), f"{group}: invalid attempt status")
         raw = attempt["responses"]["stage4"]
@@ -283,7 +290,8 @@ def _write_group(root: Path, records: list[dict[str, Any]], group: str,
         changed_count += int(status == "complete" and changed is True)
         counts[status] += 1
         predictions.append({"idx": idx, "sentence": record["sentence"], "prediction": prediction})
-        prompts.append({"idx": idx, "prompts": prepared["prompts"]})
+        messages = attempt["messages"] if attempt else prepared["messages"]
+        prompts.append({"idx": idx, "prompts": {"stage4": messages[-1]["content"] if messages else None}})
         statuses.append({"idx": idx, "status": status, "error": attempt["error"] if attempt else None})
         process.append({"idx": idx, "parser_version": PARSER_VERSION,
                         "group": group, "baseline_prediction": baseline, "prediction_origin": origin,
@@ -394,7 +402,7 @@ def run(args: argparse.Namespace, *, client_factory: Callable[..., Any] | None =
     repairs = []
     for g in frozen:
         if args.resume:
-            attempts, latest, repair = _attempts(root, records, g, frozen[g], identity)
+            attempts, latest, repair = _attempts(root, records, g, identity)
             states[g] = (attempts, latest)
             repairs.append(repair)
         else:

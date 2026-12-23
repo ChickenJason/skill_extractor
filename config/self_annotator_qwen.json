@@ -9,7 +9,7 @@
     "base_url": "${DASHSCOPE_BASE_URL}"
   },
   "model": {
-    "name": "qwen3.7-plus-2026-05-26",
+    "name": "qwen3.7-plus",
     "strict_schema": false
   }
 }

@@ -86,8 +86,7 @@ def replay_stages(root, manifest, saved):
         prediction = event["prediction"] if final else None
         if position < len(responses):
             # A group snapshot was already replaced. Still recover any missing usage.
-            require(responses[position] == content and (not final or row["prediction"] == prediction)
-                    and (stage != "stage2" or row["stage3_prompts"][number - 1] == event["stage3_prompt"]),
+            require(responses[position] == content and (not final or row["prediction"] == prediction),
                     "Conflicting reflection checkpoint")
         else:
             require(row["status"] in ("pending", "request_error", "format_error"),

@@ -1,4 +1,4 @@
-"""Half-support consensus, current checkpoints and offline aggregation."""
+"""Shared self-annotation consensus, current checkpoints and offline aggregation."""
 
 from hashlib import sha256
 import json
@@ -43,16 +43,37 @@ def test_consensus_can_combine_spans_without_any_exact_answer_vote():
 @pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6, 7, 20])
 def test_thresholds_support_any_positive_sample_count(n):
     config = voting_configuration(n)
-    for key in ("min_valid_samples", "min_has_skill_votes", "min_exact_candidate_votes",
-                "min_exact_accept_votes", "min_family_candidate_votes", "hard_match_family_votes"):
-        assert config["aggregation"][key] == (n + 1) // 2
-    assert config["aggregation"]["min_no_skill_votes"] == (4 * n + 4) // 5
+    defaults = load_config(Path(__file__).resolve().parents[1] / "config/self_annotator_qwen.json")
+    assert config["aggregation"] == defaults["aggregation"]
+    assert config["aggregation"]["min_valid_samples"] == 3
     assert config["aggregation"]["hard_match"] == {
-        "overlap_metric": "character_iou", "iou_threshold": 0.5, "comparison_epsilon": 1e-12}
-    assert load_config(Path(__file__).resolve().parents[1] / "config/self_annotator_qwen.json")[
-        "aggregation"]["hard_match"]["overlap_metric"] == "anchor_character_coverage"
+        "overlap_metric": "character_iou", "selection_rule": "overlap_votes", "iou_threshold": 0.4,
+    }
+    assert voting_configuration(n, 0.9)["aggregation"]["hard_match"]["iou_threshold"] == 0.9
+    assert config == voting_configuration(n)
     answer = prediction("SQL", "SQL")
     assert vote_samples(samples(*([answer] * n)), n, sentence="SQL", configuration=config) == answer
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6, 7, 20])
+def test_thresholds_depend_only_on_valid_answers_and_do_not_mutate_run_settings(n):
+    config = voting_configuration(n)
+    for valid in range(n + 1):
+        records = [
+            {"sample_index": i, "parse_status": "failed"} if i < n - valid else
+            {"sample_index": i, "parse_status": "ok", "annotation": {"has_skill": 0, "spans": []}}
+            for i in range(n)
+        ]
+        decision, audit, _ = aggregate_sentence(1, "Use SQL .", records, config["aggregation"], total_samples=n)
+        assert decision["status"] == ("negative" if valid >= 3 else "abstained")
+        assert decision["existence_consensus"]["valid_votes"] == valid
+        required = 3 * valid / 5
+        assert audit["vote_thresholds"] == {
+            "min_has_skill_votes": required, "min_no_skill_votes": 4 * valid / 5,
+            "min_exact_candidate_votes": required, "min_exact_accept_votes": required,
+            "min_family_candidate_votes": required, "hard_match_family_votes": required,
+        }
+    assert config == voting_configuration(n)
 
 
 def consensus_for(sentence, values):
@@ -61,49 +82,49 @@ def consensus_for(sentence, values):
 
 
 @pytest.mark.parametrize("n", [2, 4, 6])
-def test_half_of_samples_can_accept_disjoint_spans(n):
+def test_half_of_samples_cannot_accept_disjoint_spans(n):
     sentence = "SQL Python"
     a, b = prediction(sentence, "SQL"), prediction(sentence, "Python")
     values = [a] * (n // 2) + [b] * (n // 2)
-    assert consensus_for(sentence, values)["status"] == "accepted"
-    assert vote_samples(samples(*values), n, sentence=sentence) == prediction(sentence, "SQL", "Python")
+    assert consensus_for(sentence, values)["status"] == ("abstained" if n < 3 else "unsolved")
+    assert vote_samples(samples(*values), n, sentence=sentence) == a
 
 
-@pytest.mark.parametrize("n", [2, 4, 6])
-def test_half_valid_samples_can_form_consensus_without_shrinking_n(n):
-    values = [POSITIVE] * (n // 2) + [None] * (n // 2)
-    assert consensus_for("Use SQL .", values)["status"] == "accepted"
-    assert vote_samples(samples(*values), n, sentence="Use SQL .") == POSITIVE
-    below = [POSITIVE] * (n // 2 - 1) + [None] * (n // 2 + 1)
-    assert consensus_for("Use SQL .", below)["status"] == "abstained"
+@pytest.mark.parametrize("n", [2, 5, 10])
+def test_two_valid_answers_use_whole_answer_fallback(n):
+    sentence = "SQL Python"
+    values = [None] * (n - 2) + [prediction(sentence, "SQL"), prediction(sentence, "Python")]
+    assert consensus_for(sentence, values)["status"] == "abstained"
+    assert vote_samples(samples(*values), n, sentence=sentence, baseline=EMPTY) == values[-2]
 
 
 @pytest.mark.parametrize("n", [4, 6, 8])
-def test_half_supported_family_can_resolve_without_an_exact_half_span(n):
+def test_sixty_percent_family_can_resolve_without_an_exact_winner(n):
     sentence = "project planning"
     narrow, wide = prediction(sentence, "planning"), prediction(sentence, sentence)
-    values = [narrow] * (n // 2 - 1) + [wide] + [None] * (n // 2)
+    required = (3 * n + 4) // 5
+    values = [narrow] * (required - 1) + [wide] + [EMPTY] * (n - required) + [None]
     assert consensus_for(sentence, values)["status"] == "accepted"
-    assert vote_samples(samples(*values), n, sentence=sentence) == narrow
+    assert vote_samples(samples(*values), n + 1, sentence=sentence) == narrow
 
 
-@pytest.mark.parametrize("n", [2, 4, 6, 8])
-def test_half_supported_overlapping_spans_keep_conflict_fallback(n):
+@pytest.mark.parametrize("n", [4, 6, 8])
+def test_tied_overlap_votes_use_complete_answer_fallback(n):
     sentence = "project planning"
     wide, narrow = prediction(sentence, sentence), prediction(sentence, "planning")
     for first, second in ((wide, narrow), (narrow, wide)):
         values = [first] * (n // 2) + [second] * (n // 2)
         assert consensus_for(sentence, values)["status"] == "unsolved"
-        # Both exact boundaries pass, then conflict; whole-answer Jaccard also ties.
         assert vote_samples(samples(*values), n, sentence=sentence) == first
 
 
 @pytest.mark.parametrize("n", [3, 5, 7])
-def test_odd_sample_boundary_ties_use_symmetric_iou_then_earliest_sample(n):
+def test_odd_sample_boundary_ties_use_whole_answer_vote(n):
     sentence = "project planning"
     wide, narrow = prediction(sentence, sentence), prediction(sentence, "planning")
     for first, second in ((wide, narrow), (narrow, wide)):
         values = [first] * (n // 2) + [second] * (n // 2) + [EMPTY]
+        assert consensus_for(sentence, values)["status"] == "unsolved"
         assert vote_samples(samples(*values), n, sentence=sentence) == first
 
 
@@ -120,12 +141,12 @@ def test_unresolved_family_falls_back_to_a_complete_observed_answer():
                                 prediction(sentence, "gamma delta"), EMPTY), 5, sentence=sentence) == modal
 
 
-def test_six_samples_accept_python_directly_at_three_votes(monkeypatch):
+def test_six_samples_accept_python_directly_at_four_votes(monkeypatch):
     from trf_interaction import voting
     sentence = "SQL Python Excel"
     a, b, c = prediction(sentence, "SQL"), prediction(sentence, "Python"), prediction(sentence, "Python", "Excel")
     monkeypatch.setattr(voting, "_winner", lambda *a: pytest.fail("Consensus should succeed"))
-    assert vote_samples(samples(a, a, b, b, c, EMPTY), 6, sentence=sentence) == b
+    assert vote_samples(samples(a, b, b, b, c, EMPTY), 6, sentence=sentence) == b
 
 
 def test_complete_answer_tie_still_uses_sample_jaccard_before_sample_order():
@@ -136,14 +157,17 @@ def test_complete_answer_tie_still_uses_sample_jaccard_before_sample_order():
     assert vote_samples(samples(*values), 7, sentence=sentence) == b
 
 
-def test_half_positive_votes_pass_while_negative_threshold_stays_at_eighty_percent():
-    assert vote_samples(samples(EMPTY, POSITIVE, POSITIVE, EMPTY), 4, sentence="Use SQL .") == POSITIVE
-    assert vote_samples(samples(EMPTY, EMPTY, EMPTY, EMPTY, POSITIVE), 5, sentence="Use SQL .") == EMPTY
+def test_two_of_four_positive_votes_are_insufficient_and_negatives_require_eighty_percent():
+    values = [EMPTY, POSITIVE, POSITIVE, EMPTY]
+    assert consensus_for("Use SQL .", values)["status"] == "unsolved"
+    assert vote_samples(samples(*values), 4, sentence="Use SQL .") == EMPTY
+    assert consensus_for("Use SQL .", [EMPTY] * 4 + [POSITIVE])["status"] == "negative"
 
 
-def test_insufficient_valid_samples_still_uses_an_observed_answer():
-    assert vote_samples(samples(None, None, POSITIVE, None, None), 5,
-                        sentence="Use SQL .", baseline=EMPTY) == POSITIVE
+def test_one_valid_sample_wins_by_fallback_only():
+    values = [None, None, POSITIVE, None, None]
+    assert consensus_for("Use SQL .", values)["status"] == "abstained"
+    assert vote_samples(samples(*values), 5, sentence="Use SQL .", baseline=EMPTY) == POSITIVE
 
 
 @pytest.mark.parametrize("rows", [samples(POSITIVE), samples(POSITIVE) + [{"status": "pending"}]])
@@ -203,7 +227,8 @@ def file_hashes(root):
 
 @pytest.mark.parametrize("entry", ["resume", "reaggregate"])
 @pytest.mark.parametrize("old", ["schema1", "sampling-v1", "skill-trf-answer-plurality-v1", "skill-trf-span-consensus-fallback-v2",
-                                  "skill-trf-half-consensus-fallback-v3"])
+                                  "skill-trf-half-consensus-fallback-v3", "skill-trf-half-consensus-fallback-v4-iou",
+                                  "skill-trf-valid-half-consensus-fallback-v5-iou"])
 def test_old_runs_are_rejected_without_modifying_files(sampling_fixture, monkeypatch, entry, old):
     workspace, roots = sampling_fixture
     result = runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: SamplingClient())
@@ -245,6 +270,23 @@ def test_missing_checkpoints_never_falls_back_to_attempt_log(sampling_fixture, m
         runner.run(command)
     assert file_hashes(root) == before
     assert not (workspace / "output/trf_interaction/revoted").exists()
+
+
+def test_partial_sampling_revotes_after_offline_replay_and_retry(sampling_fixture):
+    _, roots = sampling_fixture
+    negative = '{"annotated_sentence":"Use SQL ."}'
+    client = SamplingClient({3: negative, 6: negative, 15: "not JSON"})
+    result = runner.run(args(roots), client_factory=lambda **_: client)
+    assert result["has_errors"]
+    # With four valid answers the 2:2 split goes to the earliest complete answer.
+    assert read_jsonl(output(result) / "predictions.jsonl")[0]["prediction"] == EMPTY
+    offline = runner.run(runner.parse_args(["--run-id", "revoted", "--reaggregate-from", result["run_root"]]))
+    assert read_jsonl(output(offline) / "predictions.jsonl")[0]["prediction"] == EMPTY
+    retry = SamplingClient()
+    resumed = runner.run(resume_args(), client_factory=lambda **_: retry)
+    assert len(retry.messages) == 3 and not resumed["has_errors"]
+    # The fifth answer takes SQL to three exact votes, replacing the fallback.
+    assert read_jsonl(output(resumed) / "predictions.jsonl")[0]["prediction"] == POSITIVE
 
 
 def test_offline_reaggregation_of_current_run_preserves_source(sampling_fixture, monkeypatch):

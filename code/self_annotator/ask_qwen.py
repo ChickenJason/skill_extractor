@@ -13,7 +13,7 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-from common.run_contract import RUN_SCHEMA, check_identity, checkpoint_identity, require_run  # noqa: E402
+from common.run_contract import RUN_SCHEMA, checkpoint_identity, require_run  # noqa: E402
 from common.concurrent_executor import (  # noqa: E402
     MeasuredClient, Performance, run_ready_requests, thread_clients,
 )
@@ -41,9 +41,10 @@ from common.qwen_runtime import (  # noqa: E402
     require_resume_provider,
     resolve_provider,
 )
-from self_annotator import generate_prompts  # noqa: E402
-from self_annotator.records import ARTIFACTS, load_latest_query_records, track_raw_progress  # noqa: E402
-from self_annotator.config import load_config, validate_structure  # noqa: E402
+from self_annotator.records import (  # noqa: E402
+    ARTIFACTS, load_latest_query_records, request_group_status, track_raw_progress,
+)
+from self_annotator.config import load_config, validate_aggregation, validate_structure  # noqa: E402
 
 
 logger = logging.getLogger("skill_sentence.ask_qwen")
@@ -73,17 +74,12 @@ def annotation_response_schema(config: dict[str, Any]) -> dict[str, Any] | None:
     return deepcopy(ANNOTATION_RESPONSE_SCHEMA)
 
 
-def validate_prompt_records(
-    value: Any, template: str, limit: int | None = None,
-) -> list[dict[str, Any]]:
-    """Check the selected snapshot against the same renderer used for a fresh run."""
-    if limit is not None and limit < 0:
-        raise ValueError("--limit must be non-negative")
+def validate_prompt_records(value: Any) -> list[dict[str, Any]]:
+    """Validate the saved records' structure without rendering the template again."""
     if not isinstance(value, list):
         raise TypeError("Prompt file root must be a JSON list")
 
     indexes: set[int] = set()
-    records: list[dict[str, Any]] = []
     required = {"idx", "sentence", "prompt"}
     for position, item in enumerate(value):
         if not isinstance(item, dict):
@@ -102,12 +98,7 @@ def validate_prompt_records(
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError(f"prompt[{position}].prompt must be non-empty")
         indexes.add(idx)
-        records.append(item)
-    selected = records[:limit] if limit is not None else records
-    for item in selected:
-        if item["prompt"] != generate_prompts.render_prompt(template, item["sentence"]):
-            raise ValueError(f"Prompt differs from the current template for idx={item['idx']}. Use a new run-id.")
-    return selected
+    return value
 
 
 def validate_config(config: dict[str, Any]) -> dict[str, Any] | None:
@@ -136,52 +127,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(generation.get("timeout_seconds"), (int, float)) or generation["timeout_seconds"] <= 0:
         raise ValueError("generation.timeout_seconds must be positive")
 
-    aggregation = config["aggregation"]
-    vote_fields = {
-        "min_valid_samples": 3,
-        "min_has_skill_votes": 3,
-        "min_no_skill_votes": 4,
-        "min_exact_candidate_votes": 3,
-        "min_exact_accept_votes": 3,
-        "min_family_candidate_votes": 3,
-        "hard_match_family_votes": 3,
-    }
-    for field, expected in vote_fields.items():
-        if type(aggregation.get(field)) is not int or aggregation[field] != expected:
-            raise ValueError(f"aggregation.{field} must be exactly {expected}")
-
-    hard_match = aggregation.get("hard_match")
-    if not isinstance(hard_match, dict):
-        raise TypeError("aggregation.hard_match must be an object")
-    expected_hard_match_fields = {
-        "overlap_metric",
-        "length_unit",
-        "threshold_base",
-        "threshold_step",
-        "threshold_cap",
-        "comparison_epsilon",
-    }
-    if set(hard_match) != expected_hard_match_fields:
-        raise ValueError(
-            "aggregation.hard_match fields must be exactly "
-            f"{sorted(expected_hard_match_fields)}"
-        )
-    if hard_match.get("overlap_metric") != "anchor_character_coverage":
-        raise ValueError(
-            "aggregation.hard_match.overlap_metric must be "
-            "'anchor_character_coverage'"
-        )
-    if hard_match.get("length_unit") != "word_units":
-        raise ValueError("aggregation.hard_match.length_unit must be 'word_units'")
-    for field in ("threshold_base", "threshold_step", "threshold_cap"):
-        value = hard_match.get(field)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
-            raise ValueError(f"aggregation.hard_match.{field} must be in [0, 1]")
-    if hard_match["threshold_base"] > hard_match["threshold_cap"]:
-        raise ValueError("hard-match threshold_base cannot exceed threshold_cap")
-    epsilon = hard_match.get("comparison_epsilon")
-    if isinstance(epsilon, bool) or not isinstance(epsilon, (int, float)) or epsilon <= 0:
-        raise ValueError("aggregation.hard_match.comparison_epsilon must be positive")
+    validate_aggregation(config["aggregation"])
 
     output = config["output"]
     if not isinstance(output.get("runs_root"), str) or not output["runs_root"].strip():
@@ -247,31 +193,22 @@ def _comparable_settings(settings: dict[str, Any]) -> dict[str, Any]:
 
 def settings_payload(
     *,
-    input_path: Path,
-    source_input_path: Path | None = None,
+    prompt_input_path: Path,
+    source_input_path: Path,
     source_input_sha256: str | None = None,
     records: list[dict[str, Any]],
     config: dict[str, Any],
     limit: int | None,
-    template: str,
 ) -> dict[str, Any]:
     response_schema = _response_schema(config)
-    source_path = (source_input_path or input_path).resolve()
-    resolved_input = input_path.resolve()
+    source_path = source_input_path.resolve()
     input_sha256 = source_input_sha256 if source_input_sha256 is not None else sha256_file(source_path)
-    prompt_sha256 = (
-        input_sha256
-        if source_input_sha256 is None and source_path == resolved_input
-        else sha256_file(resolved_input)
-    )
     return {
-        "template_sha256": sha256_json(template),
         "annotation_schema": config["annotation_schema"],
         "consensus_schema": config["consensus_schema"],
         "input_path": str(source_path),
         "input_sha256": input_sha256,
-        "prompt_input_path": str(resolved_input),
-        "prompt_input_sha256": prompt_sha256,
+        "prompt_input_path": str(prompt_input_path.resolve()),
         "dataset_id": f"sentence-dataset-{input_sha256[:16]}",
         "selected_count": len(records),
         "selected_indexes_sha256": sha256_json([record["idx"] for record in records]),
@@ -327,11 +264,18 @@ def load_resume_manifest(paths, settings, config, *, raw_manifest=None):
         )
         if manifest["config_sha256"] != expected_identity:
             raise ValueError("Frozen configuration changed. Use a new run-id.")
-    if manifest["template_sha256"] != settings["template_sha256"]:
-        raise ValueError("Prompt template changed. Use a new run-id.")
-    if manifest["prompts_sha256"] != settings["prompt_input_sha256"]:
-        raise ValueError("Frozen prompts changed. Use a new run-id.")
-    if _comparable_settings(manifest.get("settings", {})) != _comparable_settings(settings):
+    # Older runs included prompt metadata in their configuration identity. Retire
+    # those fields on the next write, leaving completed read-only resumes untouched.
+    saved = manifest["settings"]
+    if "template_sha256" in manifest or "prompt_input_sha256" in saved:
+        manifest.pop("template_sha256", None)
+        manifest.pop("prompts_sha256", None)
+        saved.pop("template_sha256", None)
+        saved.pop("prompt_input_sha256", None)
+        manifest["config_sha256"] = checkpoint_identity(
+            manifest, settings_override=_comparable_settings(saved)
+        )
+    if _comparable_settings(saved) != _comparable_settings(settings):
         raise ValueError("Resume configuration does not match the existing run manifest")
     require_resume_provider(manifest, config)
     return manifest
@@ -366,8 +310,6 @@ def create_manifest(
     manifest = {
         "schema_version": RUN_SCHEMA,
         "mode": "self_annotation",
-        "template_sha256": settings["template_sha256"],
-        "prompts_sha256": settings["prompt_input_sha256"],
         "run_id": paths.root.name,
         "status": status,
         "created_at": utc_now(),
@@ -453,19 +395,12 @@ def generate_responses_per_query_multiquery(
         generate_response_per_query(client, query, generation, sample_index=sample_index)
         for sample_index in range(int(generation["samples"]))
     ]
-    success_count = sum(sample["status"] == "ok" for sample in samples)
-    if success_count == len(samples):
-        status = "complete"
-    elif success_count == 0:
-        status = "failed"
-    else:
-        status = "partial_failed"
     return {
         "idx": query["idx"],
         "sentence": query["sentence"],
         "prompt": query["prompt"],
         "model": client.settings.chat_model,
-        "status": status,
+        "status": request_group_status(samples),
         "created_at": utc_now(),
         "samples": samples,
     }
@@ -593,7 +528,6 @@ def sample_run(paths: SelfAnnotationRunPaths, config: RuntimeConfig, records, se
                 manifest["performance"] = performance.snapshot()
         track_raw_progress(manifest, records, committed[0], latest)
         summary = summarize_responses(latest, len(records))
-        atomic_write_json(paths.raw / "summary.json", summary)
         manifest["status"] = "completed_with_errors" if any(
             status != "complete" for status in summary["statuses"]
         ) else "completed"

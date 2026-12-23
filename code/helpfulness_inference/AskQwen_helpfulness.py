@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from common.failed_responses import format_failure, request_failure
 from common.io_utils import redact_secrets, utc_now
 from common.run_contract import STAGES
 from common.skill_spans import parse_response_with_reconstruction
-from helpfulness_inference import core
-from helpfulness_inference.core import parse_stage1, parse_stage2
+from helpfulness_inference.core import parse_stage1, parse_stage2, saved_stage3_prompt
 
 
 def run_conversation(
@@ -20,7 +20,6 @@ def run_conversation(
     messages: list[dict[str, str]] = []
     responses = dict.fromkeys(STAGES) if include_audit else None
     parsed = dict.fromkeys(STAGES) if include_audit else None
-    stage2_result = None
     result: dict[str, Any] = {
         "status": "complete", "prediction": None, "error": None,
     }
@@ -31,10 +30,7 @@ def run_conversation(
         if on_stage is not None:
             on_stage(stage)
         if stage == "stage3":
-            prompt = core.build_stage3_prompt(
-                {"sentence": prompt_record["sentence"]},
-                prompt_record["retrieval"], stage2_result,
-            )
+            prompt = saved_stage3_prompt(prompt_record)
             if include_audit:
                 result["stage3_prompt"] = prompt
         else:
@@ -46,13 +42,14 @@ def run_conversation(
                 max_tokens=int(generation["max_tokens"]),
             )
         except Exception as error:
+            if not include_audit:
+                return {**request_failure(stage, error, secrets), "prediction": None}
             result["status"] = "request_error"
             result["error"] = {
                 "stage": stage, "type": type(error).__name__,
                 "message": redact_secrets(str(error), secrets or []),
             }
-            if include_audit:
-                result["error"]["attempts"] = getattr(error, "attempts", None)
+            result["error"]["attempts"] = getattr(error, "attempts", None)
             return result
         if include_audit:
             responses[stage] = raw
@@ -64,7 +61,10 @@ def run_conversation(
             if stage == "stage1":
                 parsed[stage] = {**parse_stage1(content), "validation_status": "valid"}
             elif stage == "stage2":
-                stage2_result = parse_stage2(content, prompt_record["example_id_map"])
+                stage2_result = parse_stage2(
+                    content, prompt_record["example_id_map"],
+                    max_reason_words=prompt_record.get("max_reason_words"),
+                )
                 if include_audit:
                     parsed[stage] = stage2_result
             else:
@@ -82,6 +82,8 @@ def run_conversation(
                 }
                 messages.append({"role": "assistant", "content": content if isinstance(content, str) else ""})
                 continue
+            if not include_audit:
+                return {**format_failure(stage, error, content, secrets), "prediction": None}
             result["status"] = "format_error"
             result["error"] = {
                 "stage": stage, "type": type(error).__name__,

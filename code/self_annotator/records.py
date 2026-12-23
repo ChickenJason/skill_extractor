@@ -1,13 +1,11 @@
 """Check identity at the boundary between sampling, replay and publication."""
 
-from common.run_contract import require_run, track_progress
+from common.run_contract import track_progress
 from common.io_utils import indexed, load_json, read_jsonl, read_recoverable_jsonl, sha256_file
 
 
 def frozen_records(root, manifest):
     path = root / "prompts/records.json"
-    if not path.is_file() or sha256_file(path) != manifest["prompts_sha256"]:
-        raise ValueError("Missing or changed self-annotation prompts. Use a new run-id.")
     return load_json(path)[:manifest["settings"]["limit"]]
 
 
@@ -16,28 +14,36 @@ def track_raw_progress(manifest, prompts, raw_count, latest, *, restoring=False)
     track_progress(manifest, "self_annotation", [raw_count, *completed], restoring=restoring)
 
 
+def request_group_status(samples):
+    """Classify a sampling attempt for retry, independently of parsing and voting."""
+    statuses = {sample["status"] for sample in samples}
+    if statuses == {"ok"}:
+        return "complete"
+    return "partial_failed" if "ok" in statuses else "failed"
+
+
 def load_latest_query_records(path, manifest, prompts, *, repair_tail=False):
     """Validate every attempt before selecting the last attempt for each sentence."""
     expected = indexed(prompts, "Frozen self-annotation prompts")
-    config = manifest["settings"]
-    if len(expected) != config["selected_count"]:
+    if len(expected) != manifest["settings"]["selected_count"]:
         raise ValueError("Inconsistent frozen sentence count")
 
     def validate_row(row):
         idx = row.get("idx")
-        if (type(idx) is not int or idx not in expected
-                or set(row) != {"run_id", "idx", "sentence", "prompt", "model", "status", "samples", "created_at"}
-                or row["run_id"] != manifest["run_id"] or row["model"] != config["model"]["name"]
-                or row["sentence"] != expected[idx]["sentence"] or row["prompt"] != expected[idx]["prompt"]):
-            raise ValueError(f"Raw answer does not match this run and prompt at idx={idx}")
-        samples = row["samples"]
+        if row.get("run_id") != manifest["run_id"]:
+            raise ValueError(f"Raw answer belongs to a different run at idx={idx}")
+        if type(idx) is not int or idx not in expected:
+            raise ValueError(f"Raw answer has an unselected idx={idx}")
+        if row.get("sentence") != expected[idx]["sentence"]:
+            raise ValueError(f"Raw answer sentence differs at idx={idx}")
+
+        samples = row.get("samples")
         if (not isinstance(samples, list) or len(samples) != 5
                 or any(not isinstance(s, dict) or type(s.get("sample_index")) is not int
                        or s.get("status") not in ("ok", "failed") for s in samples)
                 or {s["sample_index"] for s in samples} != set(range(5))):
             raise ValueError(f"Invalid five-sample answer at idx={idx}")
-        count = sum(s["status"] == "ok" for s in samples)
-        if row["status"] != ("complete" if count == 5 else "partial_failed" if count else "failed"):
+        if row.get("status") != request_group_status(samples):
             raise ValueError(f"Inconsistent raw answer status at idx={idx}")
 
     if repair_tail:
@@ -56,11 +62,16 @@ def load_latest_query_records(path, manifest, prompts, *, repair_tail=False):
     return latest, len(rows)
 
 
-def annotation_source(path, audit=None):
-    manifest = require_run(load_json(path.parent.parent / "manifest.json"), "self_annotation")
-    if manifest.get("status") not in ("completed", "completed_with_errors"):
+def annotation_source(path):
+    """Read completed decisions for retrieval. Publication checks belong to the validator."""
+    manifest = load_json(path.parent.parent / "manifest.json")
+    if not isinstance(manifest, dict) or manifest.get("status") not in (
+        "completed", "completed_with_errors"
+    ):
         raise ValueError("Expected completed self-annotation decisions")
-    return manifest, checked_decisions(path, manifest, audit)
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing self-annotation decisions: {path}")
+    return manifest, read_jsonl(path)
 
 
 def check_artifact(path, digest):

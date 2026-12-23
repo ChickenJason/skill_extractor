@@ -2,8 +2,9 @@
 
 import json
 
+from common.failed_responses import format_failure
 from common.reflection_checkpoints import load_groups
-from common.reflection_state import ThreeStageReflection, reflection_material
+from common.reflection_state import ThreeStageReflection
 from trf_interaction.AskQwen_interaction import run_reflection_step as request_step
 from trf_interaction.core import build_reflection_prefix, build_reflection_prompts, schedule
 
@@ -29,24 +30,14 @@ def freeze_prompts(records, rounds, selected_groups):
         ] if active else []
 
 
-def template_material(records, rounds):
-    return reflection_material([
-        (build_reflection_prefix(record),
-         [build_reflection_prompts(record, n) for n in range(1, rounds + 1)])
-        for record in records if record.get("reflection_prompts")
-    ], {"trfs": ['"SQL"\n<term>']})
-
-
 def run_reflection_step(client, prompt, generation, *, secrets=None):
     """Apply the TRF-specific Stage 2 gate after the shared request and Stage 3 parser."""
     result = request_step(client, prompt, generation, secrets=secrets)
     if result["status"] == "complete" and prompt["stage"] == "stage2":
         payload = _stage2_payload(result["content"])
         if payload is None:
-            return {"status": "format_error", "error": {
-                "stage": "stage2", "type": "ValueError",
-                "message": "Expected exactly a trfs array of nonblank strings (or an empty array)",
-            }}
+            error = ValueError("Expected exactly a trfs array of nonblank strings (or an empty array)")
+            return format_failure("stage2", error, result["content"], secrets)
         # Cues live in W. Commit the frozen Stage 3 task with this response.
         result["workspace_payload"] = payload
         result["stage3_prompt"] = prompt["stage3_template"]

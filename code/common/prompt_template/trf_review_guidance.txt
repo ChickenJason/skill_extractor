@@ -1,0 +1,1 @@
+For each TRF present in the target, examine the word itself and nearby phrases for missed Skills. Do not tag a word solely because it is a TRF. Check the full sentence for Skills even if no TRF was identified.

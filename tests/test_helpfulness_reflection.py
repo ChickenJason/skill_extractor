@@ -18,7 +18,6 @@ from tests.test_helpfulness_sampling import (
 from tests.test_trf_interaction import (
     rendered_reflection_stage, workspace_stage3_reply, remember_workspace_stage3, track_reflection_calls,
 )
-from common.run_contract import published_prompt_hashes
 from common import checkpoint_log
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from helpfulness_inference.core import build_stage3_prompt
@@ -44,7 +43,6 @@ def add_conversations(source):
             ])},
         })
     atomic_write_jsonl(source / "prompts.jsonl", prompts)
-    change_json(source / "manifest.json", lambda m: m.update(published_prompt_hashes=published_prompt_hashes(prompts)))
     atomic_write_jsonl(source / "process.jsonl", processes)
     publish_results(source)
 
@@ -213,6 +211,59 @@ def test_checkpoint_commit_and_interrupted_projection(setup, monkeypatch, positi
     assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == POSITIVE
 
 
+def test_reflection_word_limit_stops_stage2_and_retries_same_round(setup):
+    _, source = setup
+    ratings = {"helpfulness": [
+        {"example_id": 1, "score": 4, "reason": "word " * 16},
+        {"example_id": 2, "score": 2, "reason": "word " * 17},
+    ]}
+    client = ReflectionClient({2: json.dumps(ratings)})
+    result = runner.run(args(source), client_factory=lambda **_: client)
+    output = group(result)
+    assert len(client.messages) == 2
+    assert "at most 16 words" in client.messages[1][-1]["content"]
+    row = read_jsonl(output / "checkpoints.jsonl")[0]
+    assert row["status"] == "format_error" and row["error"]["stage"] == "stage2"
+    assert "example_id=2" in row["error"]["message"]
+    assert len(row["responses"]) == 1 and not row["stage3_prompts"]
+    failure = read_jsonl(output.parent / "failed_responses.jsonl")[0]
+    assert json.loads(failure["raw_response"]) == ratings
+    ratings["helpfulness"][1]["reason"] = "word " * 16
+    retry = ReflectionClient({1: json.dumps(ratings)})
+    assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
+    assert len(retry.messages) == 2 and retry.messages[0] == client.messages[1]
+
+
+def test_legacy_reflection_keeps_long_baseline_and_checkpoint_reasons(setup):
+    _, source = setup
+    result = runner.run(args(source), preview=True)
+    record = load_json(group(result).parent / "input_snapshot.json")["records"][0]
+    assert record["max_reason_words"] == 16
+    long_reason = " ".join(["legacy"] * 20)
+    rating = json.dumps({"helpfulness": [
+        {"example_id": i, "score": 3, "reason": long_reason} for i in (1, 2)
+    ]})
+    record["history"][3]["content"] = rating
+    assert long_reason in reflection.ReflectionState(record, 1).workspace()
+    checkpoint = {
+        "idx": record["idx"], "responses": ["First assessment.", rating],
+        "stage3_prompts": [record["reflection_prompts"][0]["stage3"]],
+        "status": "pending", "error": None, "prediction": None,
+    }
+    with pytest.raises(ValueError, match="Invalid saved Stage 2"):
+        reflection.ReflectionState(record, 1, checkpoint)
+    record.pop("max_reason_words")
+    old = reflection.ReflectionState(record, 1, checkpoint)
+    assert old.next_prompt()["stage"] == "stage3"
+    assert long_reason in old.workspace()
+    old_stage2 = {**checkpoint, "responses": ["First assessment."], "stage3_prompts": []}
+    prompt = reflection.ReflectionState(record, 1, old_stage2).next_prompt()
+    result = reflection.run_reflection_step(
+        ReflectionClient({1: rating}), prompt, {"temperature": 0, "max_tokens": 4096},
+    )
+    assert result["status"] == "complete" and result["workspace_payload"] == json.loads(rating)
+
+
 def test_stage3_retry_reads_saved_ratings_once_and_reuses_frozen_task(setup, monkeypatch):
     _, source = setup
     client = ReflectionClient({3: RuntimeError("retry Stage 3")})
@@ -225,7 +276,7 @@ def test_stage3_retry_reads_saved_ratings_once_and_reuses_frozen_task(setup, mon
     retry = ReflectionClient()
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
     assert retry.messages == [client.messages[-1]]
-    assert counts["stage2"] == 1 and counts["messages"] == 2
+    assert counts["stage2"] == 1 and counts["messages"] == 1
 
 
 def test_resume_preserves_historical_usage_and_updates_totals(setup):
@@ -274,7 +325,7 @@ def test_resume_rejects_obsolete_or_partial_reflection_files(setup, monkeypatch,
         if damage == "missing_cached_tokens":
             manifest["usage_all_attempts"].pop("cached_tokens")
         else:
-            manifest.pop({"missing_digest": "template_sha256", "missing_branch": "branch",
+            manifest.pop({"missing_digest": "input_sha256", "missing_branch": "branch",
                           "missing_provider": "provider", "missing_usage": "usage_requests"}[damage])
         atomic_write_json(root / "manifest.json", manifest)
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
@@ -300,12 +351,10 @@ def test_only_required_parsing_and_no_replay_parsing(setup, monkeypatch):
     monkeypatch.setattr(AskQwen_helpfulness, "parse_stage1", lambda *a: pytest.fail("Stage 1 parse"))
     counts = track_reflection_calls(monkeypatch, reflection, "parse_stage2")
     runner.run(args(source, "--reflection-rounds", "3"), client_factory=lambda **_: ReflectionClient())
-    # Nine live messages and a single offline message-layout check per invocation.
-    expected = dict(stage1=4, stage2=4, saved_stage3=1, stage3=3, messages=10)
+    expected = dict(stage1=4, stage2=4, saved_stage3=1, stage3=3, messages=9)
     assert counts == expected
     monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     assert not runner.run(resume_args())["has_errors"]
-    expected["messages"] += 1
     assert counts == expected
 
 
@@ -392,7 +441,7 @@ def test_source_metadata_and_pseudo_spans_are_not_reaudited(setup):
     assert not result["has_errors"]
 
 
-@pytest.mark.parametrize("key", ["mode", "branch", "provider", "template_sha256"])
+@pytest.mark.parametrize("key", ["mode", "branch", "provider", "parser_version"])
 def test_incomplete_source_is_rejected_by_both_modes(setup, key):
     _, source = setup
     change_json(source / "manifest.json", lambda m: m.pop(key))
@@ -482,17 +531,14 @@ def test_unusable_checkpoints_fail_before_credentials(setup, monkeypatch, damage
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_resume_checks_template_and_preserves_committed_stages(setup, monkeypatch, changed):
+def test_resume_reuses_saved_prefix_and_committed_stages(setup, monkeypatch, changed):
     _, source = setup
     client = ReflectionClient({3: RuntimeError("retry Stage 3")})
-    runner.run(args(source), client_factory=lambda **_: client)
+    result = runner.run(args(source), client_factory=lambda **_: client)
     if changed:
-        render = reflection.build_reflection_prefix
-        monkeypatch.setattr(reflection, "build_reflection_prefix", lambda r: render(r) + " updated")
-        monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("No calls"))
-        with pytest.raises(ValueError, match="new run-id"):
-            runner.run(resume_args())
-        return
+        monkeypatch.setattr(reflection, "build_reflection_prefix", lambda *_: pytest.fail("Unexpected re-render"))
+        change_json(group(result).parent / "input_snapshot.json", lambda data:
+                    data["records"][0]["reflection_prompts"][0].update(stage3="Changed snapshot task"))
     retry = ReflectionClient()
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
     assert retry.messages == [client.messages[-1]]
@@ -542,15 +588,15 @@ def test_powershell_forwards_reflection_zero_and_resume(setup, tmp_path):
             assert parsed.workers == 4
 
 
-def test_changed_published_prompt_refused_before_preview(setup):
-    project, source = setup
+def test_preview_reads_changed_published_prompt(setup):
+    _, source = setup
     path = source / "prompts.jsonl"
     rows = read_jsonl(path)
     next(r for r in rows if r["idx"] == 1)["prompts"]["stage3"] += "modified"
     atomic_write_jsonl(path, rows)
-    with pytest.raises(ValueError, match="Published prompts changed"):
-        runner.run(args(source), preview=True)
-    assert not (project / "output/helpfulness_interaction/.previews/reflection").exists()
+    result = runner.run(args(source), preview=True)
+    record = load_json(group(result).parent / "input_snapshot.json")["records"][0]
+    assert record["history"][4]["content"].endswith("modified")
 
 
 def test_reflection_workspace_rejects_extra_stage3_fields():
@@ -560,15 +606,17 @@ def test_reflection_workspace_rejects_extra_stage3_fields():
     assert _stage3_payload(json.dumps({**valid, "has_skill": True})) is None
 
 
-def test_changed_rating_key_order_blocks_pending_reflection(setup, monkeypatch):
+def test_changed_rating_key_order_allows_pending_reflection(setup, monkeypatch):
     from common import reflection_state
     _, source = setup
     api = ReflectionClient({3: RuntimeError("retry")})
     result = runner.run(args(source), client_factory=lambda **_: api)
     root = Path(result["run_root"])
-    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    before = (root / "input_snapshot.json").read_bytes()
     monkeypatch.setattr(reflection_state, "workspace_line",
                         lambda stage, payload: f"{stage}: {json.dumps(payload, ensure_ascii=False)}")
-    with pytest.raises(ValueError, match="new run-id"):
-        runner.run(resume_args(), client_factory=lambda **_: pytest.fail("unexpected call"))
-    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    retry = ReflectionClient()
+    assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
+    assert len(retry.messages) == 1
+    assert retry.messages[0][-1] == api.messages[-1][-1]
+    assert (root / "input_snapshot.json").read_bytes() == before

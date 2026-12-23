@@ -1,103 +1,365 @@
-# Helpfulness 辅助 Skill 跨度抽取流程
-
-当前格式的 Helpfulness 基线可作为 [Helpfulness 多次采样与多轮自我反思](helpfulness_interaction.md) 的来源。`scripts/helpfulness_interaction/run.ps1` 默认从空对话独立执行 5 次三阶段，温度 0.7，复用 TRF 投票。使用 `-Variant self_reflection -ReflectionRounds R` 时，每题固定示例、伪标注和目标句，从基线回复提取最新结构化结果。每轮依次复核候选技能、重评示例、重新标注，取最后一轮结果。两种模式均支持离线预览和恢复，反思按阶段恢复，采样按 sample 恢复。离线重新聚合仅用于采样。
-
-本分支已保存的 Stage 2 示例/伪标注/评分/理由和 Stage 3 最终标注可作为 [TRF 证据交互](trf_interaction.md) 的输入。证据组读取并冻结双方已完成的共同样本，不重新调用基线。该模块同时提供可配置次数的 `self_reflection`：全量反思只需 TRF，选择分歧范围时需要本分支的初始预测进行筛选，反思提示词不包含本分支的内容。
-
-本文说明 `code/helpfulness_inference/` 的三阶段提示词。任务是从目标原句抽取零基、右端不包含的 Skill 字符跨度。示例答案来自自标注决策，是模型伪标注，不是人工真值。
-
-## 阶段 0：检索示例
-
-入口为 `code/helpfulness_inference/runner.py`，检索由 `code/demo_retrieval/` 提供。原始输入模式只需显式给出示例集和测试集两个文件。程序在 `output/context_embeddings/` 中按 JSON 文件名查找同名 `.pkl`；从 `output/self_annotator/*/` 中选择状态为 `completed`、决策的全部 idx 和句子与示例集一致、完成时间最新的一次运行。完成时间相同时按运行目录名确定顺序。`span_f1`、`span_jaccard` 的审计文件从所选运行的 `aggregated/uncertainty_audit.jsonl` 读取。找不到匹配文件时明确报错；可分别用 `-Decisions`、`-DemoEmbeddings`、`-QueryEmbeddings`、`-UncertaintyAudit` 显式覆盖。也可以读取公共检索快照。只有 `accepted` 和 `negative` 决策进入示例池；`unsolved`、`abstained` 不参与检索。
-
-每个目标句先按向量余弦相似度取前 `--neighbors` 条（默认 50），再按自标注一致性分数、相似度和 idx 排序取前 `--examples` 条（默认 16）。一致性分数的规则由 `--ranking-rule` 指定，默认 `exact_votes`。这一步的分数只负责**检索排序**，不是模型在阶段 2 给出的 helpfulness 评分。Helpfulness 与 TRF 可读取同一份检索快照，但 Helpfulness 不使用 TRF 词表或向量。
-
-## 阶段 1：初步识别目标句的 Skill 词
-
-模型只看到目标句和返回格式要求。Stage 1 与 TRF 使用完全相同的技能词初判提示词，回答是 `has_skill` 和 `skills` 列表，此轮不要求复制原句或插入标签：
+# Helpfulness 辅助技能跨度抽取
+## 总体流程结构
 
 ```text
-Task: identify possible Skill terms in the target sentence. Skill is the only label. List each possible skill term, or represent None with has_skill=false and skills=[]. Return only a JSON object with boolean has_skill and string-list skills. If has_skill=true, skills must be nonempty.
-Target sentence: "<目标句>"
+示例集 + 自标注决策 + 测试集 + 句子向量       公共检索快照 + 测试集
+                  │                                   │
+                  └────────────── 二选一 ──────────────┘
+                                   │
+                                   ▼
+demo_retrieval/          默认取 50 条近邻，按自标注一致性重排，选 16 条
+        │
+        ▼
+core.py                  按入选顺序编号，提取示例中的技能词数组
+        │
+        ▼
+prompts/records.json     固定检索结果、编号映射和三段提示词
+        │
+        ├─ preview.py    离线预览到此结束
+        ▼
+AskQwen_helpfulness.py   每个目标句独立开启一段对话
+        ├─ Stage 1       初判目标句的技能词，格式有误时记录错误并继续
+        ├─ Stage 2       逐例给出 1～5 分及理由，校验失败则停止该句
+        └─ Stage 3       结合前两轮对话中的初判、示例和评分标注目标句
+        │
+        ▼
+skill_spans.py           去标签核对原句，生成零基字符跨度
+        │
+        ▼
+attempts.jsonl           每次整句尝试追加一行，保留失败和重试记录
+        │
+        ▼
+inference_outputs.py     按 idx 导出预测、实际提示词、状态、过程和汇总
 ```
 
-正例可回答 `{"has_skill":true,"skills":["SQL"]}`；无技能时回答 `{"has_skill":false,"skills":[]}`。程序检查布尔值、字符串列表及两者是否一致。若第一轮格式无效，`parsed.stage1` 保存 `validation_status=invalid` 和错误，原始回复保留，仍继续后两轮；请求失败则停止。即使本轮返回 `has_skill=false`，后两轮也继续。初判只作参考，不写最终预测。
+## 1. Helpfulness 推理主流程
 
-## 阶段 2：给检索示例评帮助度
+### 1.1 运行入口与全局参数
 
-阶段 2 与阶段 1 位于同一对话，因而能看到前一轮的目标句及技能词初判。阶段 2 的新消息**不重复目标句**，也不展示示例的原始 `demo_idx`。每条例句只给句子和技能词数组：数组按接受跨度的顺序列出技能词，重复出现的词保留；负例为 `[]`。
+**[scripts/helpfulness_inference/run.ps1](../scripts/helpfulness_inference/run.ps1)**、**[code/helpfulness_inference/runner.py](../code/helpfulness_inference/runner.py)**、**[code/common/inference_lifecycle.py](../code/common/inference_lifecycle.py)**
+
+#### Input
+
+- `config/self_annotator_qwen.json`
+- `config/annotation_defaults.json`
+- `data/raw/skill_sentences.json`
+- `output/self_annotator/skill-annotations/selected/decisions.jsonl`
+- `output/self_annotator/skill-annotations/manifest.json`
+- `output/self_annotator/skill-annotations/aggregated/uncertainty_audit.jsonl`
+- `output/context_embeddings/skill_sentences.pkl`
+- `output/demo_retrieval/skill-f1-demo/manifest.json`
+- `output/demo_retrieval/skill-f1-demo/records.json`
+- `output/demo_retrieval/skill-f1-demo/selected_vectors.json`
+
+#### Process
+
+- PowerShell 把参数转发给 `runner.py`。公共运行流程加载配置和检索结果，生成每句的提示词记录。每句执行一条三阶段对话，温度固定为 `0.0`，不执行自标注器的五次采样和投票。
+- [共享配置](../config/annotation_defaults.json)中的 `max_tokens` 为 1024。Helpfulness 需要在一次回答中列出所有示例的评分和理由，默认将上限提高到 4096。这个上限对三次请求分别生效。显式传入 `-MaxTokens 2048` 时，每个阶段的上限都变成 2048。
+- 默认配置展开后的主要参数如下。每阶段最多尝试 5 次，含首次请求。客户端仅对可重试的请求错误重试，收到回答后的格式校验由各阶段处理。
 
 ```text
-Assess how helpful each example is for extracting Skill spans from the target sentence. Use the earlier preliminary Skill-term assessment. The example answers below are model pseudo-labels and may be wrong. Score each example exactly once from 1 (least helpful) to 5 (most helpful), and give a short reason. Do not treat retrieval consistency as a helpfulness score.
+model.name=qwen3.7-plus
+model.enable_thinking=false
+model.structured_output=true
+response_format.type=json_object
+generation.temperature=0.0
+generation.max_tokens=4096
+generation.timeout_seconds=120
+generation.max_retries=5
+```
+
+- [服务商配置](../code/common/qwen_runtime.py)决定凭据来源。Qwen 使用 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。OpenAI 使用 `OPENAI_API_KEY`，`OPENAI_BASE_URL` 默认是 `https://api.openai.com/v1`。单独修改 `-Model` 不会切换服务商。离线预览无需模型凭据。
+
+#### Output
+
+- `output/helpfulness_inference/helpfulness-demo/prompts/records.json`
+- `output/helpfulness_inference/helpfulness-demo/attempts.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/predictions.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/prompts.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/statuses.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/process.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/summary.json`
+- `output/helpfulness_inference/helpfulness-demo/manifest.json`
+- `output/helpfulness_inference/.previews/helpfulness-direct-preview/prompts/records.json`
+- `output/helpfulness_inference/.previews/helpfulness-snapshot-preview/prompts/records.json`
+
+### 1.2 准备示例集、测试集与自标注决策
+
+**[code/demo_retrieval/cli.py](../code/demo_retrieval/cli.py)**、**[code/self_annotator/records.py](../code/self_annotator/records.py)**、**[code/embedding/embed_sentences.py](../code/embedding/embed_sentences.py)**
+
+#### Input
+
+- `data/raw/skill_sentences.json`
+
+#### Process
+
+**直接检索必须指定示例集、测试集和自标注决策文件。** 句子向量默认按文件名查找。缺少自标注结果或向量时，按需执行下面的在线命令。
+
+```powershell
+# 缺少完整决策时，先在线标注全部示例。不要用 -Limit 截断示例集
+.\scripts\self_annotator\run.ps1 -RunId skill-annotations -InputPath .\data\raw\skill_sentences.json
+
+# 缺少匹配的句子向量时执行。同一文件用作示例集和测试集时只需生成一次
+python .\code\embedding\embed_sentences.py --input data/raw/skill_sentences.json
+```
+
+- **自标注决策。** [自我标注器](self_annotator.md)需为示例集的每个 `idx` 生成一条决策，原句须逐字符一致。公共检索不核对自标注清单版本、模型配置、服务商、记录数、数据集标识、记录标识或文件摘要。`selected/annotations.json` 缺少完整决策与投票信息，不能替代 `selected/decisions.jsonl`。
+- **句子向量。** [向量化脚本](../code/embedding/context_embedding.py)使用 `qwen3.7-text-embedding`，每批最多 20 条，每条 1,536 维，需要 DashScope 凭据。默认按 JSON 文件名查找同名 PKL。使用独立测试集时，还需为它生成对应的句向量。
+- **内容变更。** PKL 只保存 `idx` 到向量的映射。即使句子内容改变，只要文件名和编号不变，键检查仍可能通过。此时应重新生成向量，需保留旧文件时用 `--output` 指定新路径。
+
+#### Output
+
+- `output/self_annotator/skill-annotations/selected/decisions.jsonl`
+- `output/self_annotator/skill-annotations/manifest.json`
+- `output/self_annotator/skill-annotations/aggregated/uncertainty_audit.jsonl`
+- `output/context_embeddings/skill_sentences.pkl`
+
+### 1.3 加载与对齐推理输入
+
+**[demo_retrieval/runtime.py](../code/demo_retrieval/runtime.py)**、**[core.py](../code/demo_retrieval/core.py)**、**[snapshot.py](../code/demo_retrieval/snapshot.py)**
+
+#### Input
+
+- `data/raw/skill_sentences.json`
+- `output/self_annotator/skill-annotations/selected/decisions.jsonl`
+- `output/self_annotator/skill-annotations/manifest.json`
+- `output/self_annotator/skill-annotations/aggregated/uncertainty_audit.jsonl`
+- `output/context_embeddings/skill_sentences.pkl`
+- `output/demo_retrieval/skill-f1-demo/manifest.json`
+- `output/demo_retrieval/skill-f1-demo/records.json`
+- `output/demo_retrieval/skill-f1-demo/selected_vectors.json`
+
+#### Process
+
+1. **读取目标句。** 只保留 `idx` 和 `sentence`，按 `idx` 升序排列，丢弃人工标签等其他字段。
+2. **直接检索时指定自标注结果。** 必须用 `-Decisions`（Python 用 `--decisions`）指定本次使用的 `selected/decisions.jsonl`，省略时程序报错。对应运行的 `manifest.json` 中，`status` 须为 `completed` 或 `completed_with_errors`。决策须与示例集的 `idx` 一一对应，原句逐字符一致。
+3. **直接检索时核对示例与向量。** `accepted` 和 `negative` 进入示例池。`unsolved`、`abstained` 不参与检索，但决策和向量仍须覆盖完整示例集。检查跨度的原文、字符位置及重叠情况。两份向量的键须分别与各自数据集完全一致，向量须同维、有限、非零，按 L2 范数归一化。
+4. **限定查询范围。** `--limit N` 取排序后的前 N 句。直接模式只为选中的查询计算近邻。快照模式先核对完整测试集，再取前 N 句生成提示词。
+
+#### Output
+
+- `output/helpfulness_inference/helpfulness-demo/manifest.json`
+- `output/helpfulness_inference/helpfulness-demo/prompts/records.json`
+- `output/helpfulness_inference/.previews/helpfulness-direct-preview/prompts/records.json`
+- `output/helpfulness_inference/.previews/helpfulness-snapshot-preview/prompts/records.json`
+
+### 1.4 检索近邻与重排示例
+
+**[demo_retrieval/ranking.py](../code/demo_retrieval/ranking.py)**、**[helpfulness_inference/core.py](../code/helpfulness_inference/core.py)**
+
+#### Input
+
+- `data/raw/skill_sentences.json`
+- `output/self_annotator/skill-annotations/selected/decisions.jsonl`
+- `output/self_annotator/skill-annotations/manifest.json`
+- `output/self_annotator/skill-annotations/aggregated/uncertainty_audit.jsonl`
+- `output/context_embeddings/skill_sentences.pkl`
+
+#### Process
+
+1. **筛选示例。** 只使用 `accepted` 和 `negative`。两种跨度集合规则还要求至少有 3 次有效回答。两个数据集排序后的 `idx` 和原句完全一致时，排除与目标句同 `idx` 的示例。跨数据集时，只有 `idx` 和原句都相同才排除。
+2. **按相似度找近邻。** 单位向量的点积就是余弦相似度。按相似度降序、`idx` 升序取前 `neighbors` 条，默认 50 条。
+3. **在近邻中重排。** 按一致性分数降序。`span_f1` 和 `span_jaccard` 同分时，先比较有效回答数，多者优先。仍同分时按余弦相似度降序、`idx` 升序排列。`exact_votes` 同分时直接比较相似度和 `idx`。取前 `examples` 条，默认 16 条。候选不足时按实际数量取用。
+4. **给入选示例编号。** 按最终顺序从 1 开始分配 `example_id`，用 `example_id_map` 保存它与原始 `demo_idx` 的对应关系。每个目标句独立编号。
+
+| 排序规则 | 一致性分数的计算方式 |
+| --- | --- |
+| `exact_votes`（默认） | 正例取所有保留跨度的 `exact_votes` 算术平均值，负例取 `no_skill_votes` |
+| `span_f1` | 逐次比较有效回答的跨度集合和最终集合，累加 F1 后除以 $V$ |
+| `span_jaccard` | 对相同的两组跨度计算交并比，累加后除以 $V$ |
+
+两种集合规则都按含位置的 `label_id` 匹配。设 $A$ 是一次有效回答的集合，$F$ 是最终保留集合。两者都为空时记 1，只有一方为空时记 0。通过校验的无技能回答计入 $V$，即使与最终决策不同。请求失败或未通过解析、跨度校验的回答不参与平均。
+
+$$
+f_{F1}(A,F)=\frac{2|A\cap F|}{|A|+|F|},\qquad
+f_J(A,F)=\frac{|A\cap F|}{|A\cup F|}
+$$
+
+例如，5 次自标注中有 3 次与最终集合完全一致、2 次请求失败，两项均分都是 1。若另一条示例有 4 次有效回答且均分也为 1，它会排在前面。复用旧快照会保留当时的示例顺序。要应用新规则，请直接检索或新建快照。
+
+以归档查询 `idx=1` 的第 7 条近邻 `idx=100` 为例。它的 5 次自标注全部有效，3 次 F1 为 1，2 次为 2/3，所以 `span_f1 = (3 + 2 × 2/3) / 5 ≈ 0.8667`。第 8 条近邻的相似度略低，但每次自标注都与最终集合一致，重排后进入了前 16 条。
+
+#### Output
+
+- `output/helpfulness_inference/helpfulness-demo/prompts/records.json`
+- `output/helpfulness_inference/helpfulness-demo/process.jsonl`
+- `output/helpfulness_inference/.previews/helpfulness-direct-preview/prompts/records.json`
+
+### 1.5 Stage 1 初判目标句的技能词
+
+**[skill_prompts.py](../code/common/skill_prompts.py)**、**[core.py](../code/helpfulness_inference/core.py)**、**[AskQwen_helpfulness.py](../code/helpfulness_inference/AskQwen_helpfulness.py)**
+
+#### Input
+
+- `output/helpfulness_inference/helpfulness-demo/prompts/records.json`
+
+#### Process
+
+第一轮只发送目标句和技能词初判要求，与 TRF 共用提示词。此时模型看不到示例，不需要复制原句或给出字符位置。
+
+```text
+Task: identify possible Skill terms in the target sentence. Skill is the only label. List each
+possible skill term, or represent None with has_skill=false and skills=[]. Return only a JSON
+object with boolean has_skill and string-list skills. If has_skill=true, skills must be nonempty.
+Target sentence: "Work in a way that is patient-centred and inclusive ."
+```
+
+#### Output
+
+- `output/helpfulness_inference/helpfulness-demo/attempts.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/prompts.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/process.jsonl`
+
+### 1.6 Stage 2 逐条评估示例帮助度
+
+**[core.py](../code/helpfulness_inference/core.py)**、**[AskQwen_helpfulness.py](../code/helpfulness_inference/AskQwen_helpfulness.py)**
+
+#### Input
+
+- `output/helpfulness_inference/helpfulness-demo/prompts/records.json`
+
+#### Process
+
+- **整理伪标注。** 先按原文起止位置排序，再从 `pseudo_annotation.spans` 依次取 `text`。同名技能出现多次就保留多次，例如 `SQL and SQL` 中两处都被接受时，数组为 `["SQL","SQL"]`。负例为 `[]`。
+- **逐例评分。** 依据当前目标句及第一轮初判，每例给出 1～5 的整数分，并用不超过 16 个英文单词的一句话说明理由。1 表示最少帮助，5 表示最多帮助。示例答案来自模型自标注，模型也可以在理由中指出它认为的漏标或误标。
+- **校验并对齐。** `parse_stage2()` 按 `example_id_map` 检查编号，收到乱序评分后会恢复到入选顺序。编号漏报、重复、越界或字段不合规都会触发 `format_error`，保留原始回答，停止该句，不调用 Stage 3。
+
+<details>
+<summary>查看 Stage 2 实际提示词节选（保留示例 1 和 4，用 [...] 标出省略部分）</summary>
+
+```text
+Assess how helpful each example is for extracting Skill spans from the target sentence. Use the
+earlier preliminary Skill-term assessment. The example answers below are model pseudo-labels and
+may be wrong. Score each example exactly once from 1 (least helpful) to 5 (most helpful), and
+give a short reason. Do not treat retrieval consistency as a helpfulness score.
 Example 1:
-Sentence: "SQL and SQL"
-Pseudo-label: ["SQL", "SQL"]
-Example 2:
-Sentence: "No explicit skill"
+Sentence: "You enjoy providing the best possible service demonstrating persistence patience and attentiveness ."
+Pseudo-label: ["persistence", "patience", "attentiveness"]
+[...]
+Example 4:
+Sentence: "Service-minded ."
 Pseudo-label: []
-Output check: Return only a JSON object with exactly one key, helpfulness. Rate example IDs 1 through 2 exactly once. Every item must have exactly these three keys in this order: {"example_id":1,"score":4,"reason":"One short sentence."}. score must be an integer from 1 to 5; reason must be one short sentence of at most 12 words. Put all explanation text inside reason, never in a key. Check the keys and IDs silently before sending.
+[...]
+Output check: Return only a JSON object with exactly one key, helpfulness. Rate example IDs 1
+through 16 exactly once. Every item must have exactly these three keys in this order:
+{"example_id":1,"score":4,"reason":"One short sentence."}. score must be an integer from 1 to 5;
+reason must be one short sentence of at most 16 words. Put all explanation text inside reason,
+never in a key. Check the keys and IDs silently before sending.
 ```
 
-实际运行按入选示例数生成编号范围，默认通常为 1–16；没有示例时提示词只要求 `{"helpfulness":[]}`。`parse_stage2()` 要求每个 `example_id` 恰好出现一次，`score` 是 1–5 的整数，`reason` 是非空字符串，且每条对象只有这三个字段。提示词把固定字段模板和自检放在示例之后，不列举禁止的字段名。格式错误会保留原始回复、记录 `format_error`，且不调用阶段 3。
+</details>
 
-## 阶段 3：把评分写在每条示例旁并抽取跨度
+| 检查项 | 提示词要求与解析器行为 |
+| --- | --- |
+| 外层对象 | 仅允许 `helpfulness` 一个键，值为数组 |
+| 单条评分 | 必须且只能有 `example_id`、`score`、`reason`。提示词指定键的顺序，解析器按键集合检查 |
+| `example_id` | 整数，从 1 到实际示例数，每个编号恰好出现一次 |
+| `score` | 整数 1～5。字符串 `"5"`、浮点数 `5.0` 和布尔值均不通过 |
+| `reason` | 须为非空字符串，每条理由按 `len(reason.split())` 计 1～16 词。提示词要求一句话，程序不另做断句或语言识别 |
+| 没有示例 | 返回 `{"helpfulness":[]}`，继续执行 Stage 3 |
 
-阶段 3 必须等待阶段 2 成功解析后才能生成。运行器保留原来的示例及顺序，根据 `example_id` 把解析后的分数和理由写进相应示例。理由作为 JSON 字符串写入，内部引号等字符会被转义。以下为动态生成的示意片段：
+**计词与失败处理。** 连续空格、制表符和换行均作分隔，`problem-solving` 计 1 词。恰好 16 词通过。任一条达到 17 词，整份评分记为 `format_error`，不进入 Stage 3。错误信息包含 `example_id`、上限和实际词数。`attempts.jsonl` 保留原始回答，程序不截断理由。基线续跑从该句的 Stage 1 重试。
+
+**历史兼容。** [core.py](../code/helpfulness_inference/core.py) 的 `MAX_REASON_WORDS` 同时用于提示词和校验。新基线在 `prompts/records.json` 的每条记录中保存 `max_reason_words=16`。读取或续跑旧快照时，若记录没有该字段，理由仍须为非空字符串，沿用当时不强制计词的规则。编号、分数和字段校验保持不变。
+
+#### Output
+
+- `output/helpfulness_inference/helpfulness-demo/attempts.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/prompts.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/process.jsonl`
+
+### 1.7 Stage 3 结合评分标注目标原句
+
+**[core.py](../code/helpfulness_inference/core.py)**、**[AskQwen_helpfulness.py](../code/helpfulness_inference/AskQwen_helpfulness.py)**
+
+#### Input
+
+- `output/helpfulness_inference/helpfulness-demo/prompts/records.json`
+
+#### Process
+
+1. **沿用对话历史。** 与 TRF 相同，第三次请求包含五条消息 `[U1, A1, U2, A2, U3]`。U 表示提示词，A 表示模型回答。A1 是初判，U2 列出示例和伪标注，A2 是通过校验的原始评分和理由。即使评分顺序不同，模型也可按 `example_id` 对应示例。
+2. **追加固定任务。** U3 只包含标注要求、输出格式和目标原句。检索示例及其伪标注、评分与理由只在第二轮问答中出现。所有示例都可参考，帮助度没有硬性分数门槛。模型可以修改初判。
+3. **保存实际提示词。** 新运行在 `prompts/records.json` 中保存完整的 U3，预览与执行使用同一段文字。若 Stage 2 校验失败，程序不发送 U3，导出的 `prompts.jsonl` 中 `prompts.stage3` 为 `null`。
+
+<details>
+<summary>查看 Stage 3 新增的用户消息（长行已换行）</summary>
 
 ```text
-Task: make the final Skill-span judgment for the target sentence. The Stage 1 Skill-term answer is only a preliminary reference. Reconsider it in light of the full conversation, the examples, and their helpfulness scores and reasons; make your own final judgment about which Skill spans, if any, appear in the original target sentence. The example answers are model pseudo-labels and may be wrong. Use helpfulness as guidance without a hard score cutoff. Return only a JSON object with exactly one field, annotated_sentence, and no explanation. Copy the target sentence character for character; only insert <skill> immediately before and </skill> immediately after each Skill span. Do not add, delete, repeat, normalize, or change any original word, space, letter case, or punctuation mark. The earlier Skill-term list may include an implied or expanded phrase; in slash or coordinated phrases, never repeat a shared word to complete an implied skill. Every tagged span must be exact contiguous text already present in the target sentence. Tags must be balanced and cannot be empty, nested, overlapping, or redundant. If there is no Skill, copy the entire sentence unchanged. Positive format: {"annotated_sentence":"Use <skill>SQL</skill> ."}. Negative format: {"annotated_sentence":"No skill here ."}. Slash example: target "Planning / Project Management skills" -> {"annotated_sentence":"<skill>Planning</skill> / <skill>Project Management</skill> skills"}. Do not output "Planning Management" because that text is absent. Spacing example: target "supervision of Ph.D ." -> {"annotated_sentence":"<skill>supervision of Ph.D</skill> ."}.
-Example 1 (helpfulness=5):
-Sentence: "SQL and SQL"
-Pseudo-label: ["SQL", "SQL"]
-Reason: "Shows SQL"
-Example 2 (helpfulness=2):
-Sentence: "No explicit skill"
-Pseudo-label: []
-Reason: "Less relevant"
-Target sentence: "Use SQL"
-Final check: Treat the target sentence above as immutable. Construct annotated_sentence only by inserting tags into it. Keep every original character in the same position after removing tags, including spaces before punctuation. Remove all tags and compare the result with the target sentence character for character. Return only a JSON object with exactly one field, annotated_sentence.
+Use the earlier Skill-term assessment and the Stage 2 helpfulness scores and reasons to mark
+Skill spans in the target sentence. Match each rating to its example by example_id. The
+initial assessment may be revised. Pseudo-labels may be wrong. Use helpfulness as guidance
+without a hard score cutoff.
+Copy the target sentence character for character. Only insert <skill> and </skill> around
+exact, contiguous Skill spans. In slash or coordinated phrases, never repeat a shared word to
+complete an implied skill. Tags must be balanced and cannot be empty, nested, overlapping, or
+redundant. If there is no Skill, copy the entire sentence unchanged. Verify that removing the
+tags restores the original text, including spaces before punctuation.
+Return only a JSON object with exactly one field, annotated_sentence, and no explanation.
+Positive format: {"annotated_sentence":"<skill>Planning</skill> / <skill>Project Management</skill> skills ."}
+Negative format: {"annotated_sentence":"No skill here ."}
+Target sentence: "Work in a way that is patient-centred and inclusive ."
 ```
 
-第三阶段的 1–5 分只是模型判断的参考，没有硬阈值，也不会重新筛选示例。模型可以修正 Stage 1 的判断，须返回恰好包含 `annotated_sentence` 的 JSON 对象。Helpfulness 与 TRF 共用同一单字段跨度解析器：去标签后核对原句，再由标签生成 `{"has_skill":true,"spans":[{"text":"SQL","start":4,"end":7}]}`。只有阶段 3 成功解析才产生最终 `prediction`；失败时预测为 `null`。新运行不再接受 Stage 3 的双字段回答。
+</details>
 
-## 预览、恢复与输出
+**旧快照续跑。** 若旧模板仍含评分占位符，程序对待执行的句子按当前模板生成 U3，保留旧快照和已完成记录。需要统一比较新提示词的效果时，请使用新的 Run ID。
 
-在项目根目录用 PowerShell 脚本运行 `span_f1` 时，文件参数只需示例集和测试集：
+#### Output
 
-```powershell
-Set-Location E:\research\extractor\extractor-1030
-$helpfulnessParams = @{
-    RunId = "Helpfulness-self-f1-$(Get-Date -Format yyyyMMdd-HHmmss)"
-    ExampleSet = "data/raw/skill_sentences.json"
-    TestSet = "data/raw/skill_sentences.json"
-    RankingRule = "span_f1"
-}
-.\scripts\helpfulness_inference\run.ps1 @helpfulnessParams
-```
+- `output/helpfulness_inference/helpfulness-demo/attempts.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/prompts.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/process.jsonl`
 
-### 并发推理
+### 1.8 校验技能标签与字符跨度
 
-默认一次执行一条对话。在上面的 PowerShell 命令末尾加 `-Workers 4`（Python 为 `--workers 4`）即可同时推理最多 4 条句子。参数须为正整数。每条对话仍按 Stage 1 → Stage 2 → Stage 3 执行，工作线程各自复用客户端。并发上限按单个进程计算，同时启动多个脚本时会叠加。若出现接口限流，可中断后降低并发数恢复。
+**[code/common/skill_spans.py](../code/common/skill_spans.py)**、**[code/self_annotator/parse_answers.py](../code/self_annotator/parse_answers.py)**
 
-```powershell
-# 仅需指定原有 RunId 与 -Resume（无需重传数据路径），已完成的句子会跳过
-.\scripts\helpfulness_inference\run.ps1 -RunId $helpfulnessParams.RunId -Resume -Workers 2
-```
+#### Input
 
-并发数不参与恢复时的参数校验，每次省略时均按 1 执行。离线预览不会启动线程池。主线程按完成顺序将每句尝试追加到 `attempts.jsonl` 并同步到磁盘。按 Ctrl+C 后停止分派新任务，并发中的请求可能要等到响应或超时。正常结束或安全中断时才按 idx 排序生成四份逐句结果和汇总，运行中请看终端或日志。使用 `-Resume` 跳过已保存的成功句子，其余句子从 Stage 1 重试。同一 Run ID 省略 `-Resume` 时会报错并保留原目录。详见[基线断点恢复](../README.md#trf-和-helpfulness-基线断点恢复)。
+- `output/helpfulness_inference/helpfulness-demo/prompts/records.json`
+- `output/helpfulness_inference/helpfulness-demo/attempts.jsonl`
 
-在线执行时，`manifest.json` 的 `performance` 记录最近一次有待执行任务的调用。包含并发上限 `workers`、在线耗时 `elapsed_seconds`、成功与失败任务数 `completed_tasks`、`failed_tasks`、每分钟处理的任务数 `tasks_per_minute`、分阶段平均请求毫秒数 `stage_latency_ms`、已知额外重试次数 `retry_count`、接口报告的 `total_tokens`。结束或安全中断时写入已提交任务的统计，恢复时单独计时，全部已完成时保留上次统计。跨次用量仍见 `summary.json` 的 `usage_all_attempts`。运行进度包含处理速度和预计剩余时间，使用 `-NoProgress` 可关闭。
+#### Process
 
-### 输入与恢复
+1. 解析整段 JSON，要求对象只有 `annotated_sentence` 一个字符串字段。额外字段、Markdown 代码围栏或附带的解释都会导致失败。
+2. 扫描 `<skill>` 和 `</skill>`。拒绝空白跨度、标签嵌套、重叠、未配对或未闭合的标签。
+3. 去掉标签后与原句逐字符比较。完全一致时记为 `exact`。跨度采用从 0 开始、右端不包含的 `[start, end)`，满足 `sentence[start:end] == text`。
+4. 仅当差异属于代码允许的等长乱码替换、发生在标签外，且存在至少一个技能、所有技能能按顺序唯一映射回原文时，才允许记为 `projected`。保存每处替换的位置和前后字符。
+5. 普通改写、增删字符、改动标签内的文字、映射有歧义或改写无技能句都会触发 `format_error`。例如把 `Ph.D .` 写成 `Ph.D.` 就删掉了原句中的一个空格。
 
-示例集和测试集路径相同时，检索会排除目标句自身。使用默认数据集时，程序选择当前格式中最新完成且完全匹配的自标注决策及其审计，并对两边使用 `skill_sentences.pkl`。终端进度和运行的 `manifest.json` 可核对实际使用的路径。固定复现实验时，建议显式指定决策或先生成公共检索快照，因为以后新增且完成的自标注运行可能成为自动选择结果。在线运行会调用 Qwen；离线检查提示词可用 `python .\code\helpfulness_inference\preview.py`，传入同样的 `--run-id`、`--example-set`、`--test-set` 和 `--ranking-rule span_f1`。
+#### Output
 
-更换测试集时，需先为该文件生成同名向量；更换示例集时，还需有覆盖其全部 idx、句子的已完成自标注决策。检索入口只读取已有产物，不会自动调用向量模型或自标注模型。向量 PKL 只含 idx 和向量，当前无法核对它是否来自同名 JSON 的最新句子内容；同名文件内容改变后必须重新生成向量。自标注产物若写到 `output/self_annotator/` 以外的根目录，需显式传 `-Decisions`。
+- `output/helpfulness_inference/helpfulness-demo/predictions.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/process.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/statuses.jsonl`
 
-离线 `preview.py` 和新运行目录内的 `prompts/records.json` 保存阶段 1、2 的固定提示词，以及阶段 3 含 `<score from Stage 2>`、`<reason from Stage 2>` 占位符的**模板**。这份快照用于预览和 `--resume` 一致性检查，不能当作阶段 3 实际发送的提示词。恢复时还校验使用本次评分和理由渲染的模板。正文或快照变化需要新 Run ID。恢复比较允许检索浮点分数约 `1e-12` 内的数值漂移，仍严格核对示例顺序、句子、伪标注及提示词内容。
+### 1.9 导出逐句结果与汇总
 
-恢复时，根据本次实际示例和固定评分占位符校验动态提示词的拼接方式。对于已执行到第三阶段的请求，还会从保存的第二阶段回答重建评分和理由，核对当时发送的完整提示词。仅修改本次没有使用的无示例文案，不会阻止包含示例的运行继续。
+**[inference_outputs.py](../code/common/inference_outputs.py)**、**[run_contract.py](../code/common/run_contract.py)**
 
-在线运行时，`attempts.jsonl` 每次尝试会记录 `stage3_prompt`；只有到达阶段 3 时它才有实际文本。`prompts.jsonl` 的 `prompts.stage3` 取当前尝试中实际发送的文本；尚未到达阶段 3（包括阶段 1、2 失败或尚未执行）时为 `null`。`process.jsonl` 保存三轮原始响应和解析结果，`predictions.jsonl` 保存最终跨度或 `null`，`statuses.jsonl` 保存状态与错误，`summary.json` 和 `manifest.json` 保存整次运行信息。按 `--resume` 重试失败查询时，从阶段 1 重走三轮，并以最新尝试更新这些逐句结果。
+#### Input
 
-[公共导出逻辑](../code/common/inference_outputs.py)在 `manifest.json` 的 `results_sha256` 中记录每份逐句结果的摘要。下游核对所用文件，并按 `published_prompt_hashes` 检查选中句子的实际提示词。若导出中断，请从原运行的 `attempts.jsonl` 恢复后再启动下游。
+- `output/helpfulness_inference/helpfulness-demo/prompts/records.json`
+- `output/helpfulness_inference/helpfulness-demo/attempts.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/manifest.json`
+
+#### Process
+
+正常结束或安全中断时，程序按 `idx` 升序导出四份逐句文件。每个选中的查询在每份文件中各占一行。运行期间这些文件可能尚未生成或保留着上一次的内容，应查看终端或 `attempts.jsonl`。
+
+| `statuses.jsonl` 中的状态 | 含义 | `prediction` | 续跑行为 |
+| --- | --- | --- | --- |
+| `complete` | 三次请求均成功，Stage 2 和 Stage 3 校验通过 | 含技能的预测或有效的空跨度列表 | 校验后跳过 |
+| `request_error` | 任一阶段请求失败，保留已收到的响应 | `null` | 从 Stage 1 重试 |
+| `format_error` | Stage 2 评分无效，或 Stage 3 回答无法解析或还原 | `null` | 从 Stage 1 重试 |
+| `pending` | 当前没有已提交的整句尝试 | `null` | 从 Stage 1 开始 |
+
+#### Output
+
+- `output/helpfulness_inference/helpfulness-demo/predictions.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/prompts.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/statuses.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/process.jsonl`
+- `output/helpfulness_inference/helpfulness-demo/summary.json`
+- `output/helpfulness_inference/helpfulness-demo/manifest.json`

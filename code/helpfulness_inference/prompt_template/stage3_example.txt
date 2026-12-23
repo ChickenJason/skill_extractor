@@ -1,0 +1,2 @@
+Positive format: {"annotated_sentence":"<skill>Planning</skill> / <skill>Project Management</skill> skills ."}
+Negative format: {"annotated_sentence":"No skill here ."}

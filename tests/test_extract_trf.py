@@ -49,6 +49,30 @@ class ExtractTrfTests(unittest.TestCase):
         self.assertEqual(normalize_token("co-operate"), "co-operate")
         self.assertEqual(normalize_token("..."), "")
 
+    def test_skill_and_context_words_share_the_same_candidate_pool(self) -> None:
+        sentences = {
+            1: "Experience with SQL",
+            2: "SQL experience required",
+            3: "Other duties",
+            4: "Other duties",
+            5: "Unresolved experience",
+        }
+        decisions = [
+            {"idx": 1, "status": "accepted", "spans": [(16, 19)]},
+            {"idx": 2, "status": "accepted", "spans": [(0, 3)]},
+            {"idx": 3, "status": "negative", "spans": []},
+            {"idx": 4, "status": "negative", "spans": []},
+            {"idx": 5, "status": "unsolved", "spans": []},
+        ]
+        result = extract_trfs(sentences, decisions)
+        self.assertEqual(result["corpus"]["skill_vocabulary_size"], 4)
+        self.assertEqual(result["corpus"]["eligible_candidates"], 2)
+        self.assertEqual([row["word"] for row in result["trfs"]], ["experience", "sql"])
+        context, skill = result["trfs"]
+        self.assertEqual(context["token_count_all_groups"], 2)
+        self.assertEqual(context["document_count_skill_group"], 2)
+        self.assertEqual(context["mutual_information"], skill["mutual_information"])
+
     def test_token_counts_differ_from_binary_document_counts(self) -> None:
         result = extract_trfs(self.sentences, self.decisions)
         words = {item["word"]: item for item in result["trfs"]}
@@ -140,8 +164,8 @@ class ExtractTrfTests(unittest.TestCase):
             decisions.write_text(json.dumps(base) + "\n" + json.dumps(negative) + "\n", encoding="utf-8")
             publish_decisions(decisions)
             result = run(source, decisions, output, min_positive_documents=1)
-            self.assertEqual(result["trfs"][0]["word"], "code")
-            self.assertEqual(result["trfs"][0]["token_count_skill_group"], 2)
+            self.assertEqual([row["word"] for row in result["trfs"]], ["and", "code"])
+            self.assertEqual(result["trfs"][1]["token_count_skill_group"], 2)
             self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["trfs"], result["trfs"])
 
             with self.assertRaises(FileExistsError):
@@ -149,7 +173,7 @@ class ExtractTrfTests(unittest.TestCase):
             output.write_text("previous result\n", encoding="utf-8")
             for field, bad_value in (
                 ("sentence", "wrong sentence"),
-                ("source_sha256", "wrong hash"),
+                ("idx", 3),
                 ("accepted_span_details", [{"text": "code", "start": 0, "end": 3}]),
             ):
                 with self.subTest(field=field):
@@ -159,9 +183,61 @@ class ExtractTrfTests(unittest.TestCase):
                         run(source, decisions, output, min_positive_documents=1)
                     self.assertEqual(output.read_text(encoding="utf-8"), "previous result\n")
 
-    def test_missing_decision_is_rejected(self) -> None:
+    def test_extraction_uses_only_completion_status_from_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "sentences.json"
+            decisions = root / "selected" / "decisions.jsonl"
+            decisions.parent.mkdir()
+            manifest = root / "manifest.json"
+            rows = [
+                {"idx": 1, "sentence": "SQL", "status": "accepted",
+                 "accepted_span_details": [{"text": "SQL", "start": 0, "end": 3}],
+                 "has_skill": 0, "record_id": "stale", "source_sha256": "stale"},
+                {"idx": 2, "sentence": "other", "status": "negative"},
+                {"idx": 3, "sentence": "unused", "status": "skipped"},
+            ]
+            source.write_text(json.dumps([
+                {"idx": row["idx"], "sentence": row["sentence"]} for row in rows
+            ]), encoding="utf-8")
+            decisions.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+            for header in (
+                {"status": "completed"},
+                {"status": "completed_with_errors", "schema_version": 1,
+                 "settings": {"selected_count": 99, "dataset_id": "stale"},
+                 "decisions_sha256": "stale"},
+            ):
+                with self.subTest(status=header["status"]):
+                    manifest.write_text(json.dumps(header), encoding="utf-8")
+                    output = root / f"{header['status']}.json"
+                    result = run(source, decisions, output, min_positive_documents=1)
+                    self.assertEqual([word["word"] for word in result["trfs"]], ["sql"])
+                    self.assertEqual(result["corpus"]["excluded_sentences"], 1)
+                    self.assertEqual(result["inputs"]["decisions_sha256"], sha256_file(decisions))
+                    self.assertEqual(result["inputs"]["sentences_sha256"], sha256_file(source))
+
+            for header in ({}, {"status": "running"}, {"status": "failed"}):
+                with self.subTest(header=header):
+                    manifest.write_text(json.dumps(header), encoding="utf-8")
+                    output = root / "unfinished.json"
+                    with self.assertRaisesRegex(ValueError, "completed self-annotation"):
+                        run(source, decisions, output)
+                    self.assertFalse(output.exists())
+
+    def test_missing_and_duplicate_decisions_are_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "cover every input"):
-            validate_decisions([], {1: "sentence"}, "hash")
+            validate_decisions([], {1: "sentence"})
+        row = {"idx": 1, "sentence": "sentence", "status": "negative"}
+        with self.assertRaisesRegex(ValueError, "duplicate idx"):
+            validate_decisions([row, row], {1: "sentence"})
+
+    def test_invalid_accepted_spans_are_rejected(self) -> None:
+        row = {"idx": 1, "sentence": "SQL", "status": "accepted"}
+        span = {"start": 0, "end": 3, "text": "SQL"}
+        for details in ([], [{**span, "end": 4}], [{**span, "text": "sql"}], [span, span]):
+            with self.subTest(details=details), self.assertRaisesRegex(ValueError, "span"):
+                validate_decisions([{**row, "accepted_span_details": details}], {1: "SQL"})
 
 
 if __name__ == "__main__":

@@ -1,12 +1,12 @@
-"""Load one published prediction set per expert without opening any parent runs."""
+"""Load each expert's current predictions and statuses without opening parent runs."""
 
 import json
 from pathlib import Path
 
 from common.qwen_runtime import validate_settings
 from bidirectional_interaction.prompts import BRANCHES
-from common.io_utils import load_json, require, resolve_project_path
-from common.run_contract import RUN_SCHEMA, check_identity, published_result, require_run
+from common.io_utils import load_json, require, required_jsonl, resolve_project_path
+from common.run_contract import RUN_SCHEMA, require_run_header
 from common.skill_spans import PARSER_VERSION, canonical_prediction
 from fusion_agent.aggregation import aligned_records
 
@@ -44,10 +44,9 @@ def _check_manifest(branch, manifest):
     shared = mode == "bidirectional"
     require(isinstance(mode, str) and (shared or mode in GROUPS),
             f"{branch}: unsupported mode {mode!r}")
-    require_run(manifest, mode, None if shared else branch)
+    require_run_header(manifest, mode, None if shared else branch)
     settings = manifest["settings"]
     if mode != "inference":
-        check_identity(manifest)
         parents = manifest.get("sources")
         required = BRANCHES if shared else (branch,)
         require(isinstance(parents, dict) and all(isinstance(parents.get(b), dict) for b in required),
@@ -95,10 +94,9 @@ def freeze_sources(project_root: Path, config_path: Path, limit: int | None = No
         group = root / (branch if mode == "bidirectional" else GROUPS[mode])
         status_root = root if mode == "bidirectional" else group
         if status_root not in statuses:
-            key = (status_root / "statuses.jsonl").relative_to(root).as_posix()
-            statuses[status_root] = published_result(root, manifest, key)
-        key = (group / "predictions.jsonl").relative_to(root).as_posix()
-        results[branch] = _predictions(group, published_result(root, manifest, key), statuses[status_root])
+            statuses[status_root] = required_jsonl(status_root, "statuses.jsonl")
+        rows = required_jsonl(group, "predictions.jsonl")
+        results[branch] = _predictions(group, rows, statuses[status_root])
 
         sources[branch] = {
             "mode": mode, "path": str(root), "run_id": manifest["run_id"],

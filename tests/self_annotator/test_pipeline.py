@@ -69,11 +69,13 @@ def parsed_sample(
     *,
     idx: int = 1,
     status: str = "ok",
+    request_status: str = "ok",
 ) -> dict:
     return {
         "idx": idx,
         "sentence": sentence,
         "sample_index": sample_index,
+        "request_status": request_status,
         "parse_status": status,
         "parse_error": None if status != "failed" else "failure",
         "annotation": value,
@@ -99,20 +101,30 @@ class PromptAndPathTests(unittest.TestCase):
         self.assertIn("character-for-character identical", self.template)
 
     def test_only_active_templates_and_configs(self):
-        template_root = PROJECT_ROOT / "code/self_annotator/prompt_template"
         expected = {
-            "qwen": "skill_annotation_qwen.txt",
-            "gpt6_luna": "skill_annotation_gpt.txt",
-            "gpt6_sol": "skill_annotation_gpt.txt",
-            "gpt6_sol_minimal": "skill_annotation_minimal.txt",
+            "qwen": ("qwen3.7-plus", "skill_annotation_qwen.txt", False),
+            "qwen_20260526": ("qwen3.7-plus-2026-05-26", "skill_annotation_qwen.txt", False),
+            "gpt6_luna": ("gpt-6-luna", "skill_annotation_gpt.txt", True),
+            "gpt6_sol": ("gpt-6-sol", "skill_annotation_gpt.txt", True),
         }
-        self.assertEqual({p.name for p in template_root.glob("*.txt")}, set(expected.values()))
-        for name, filename in expected.items():
-            config = load_config(PROJECT_ROOT / "config" / f"self_annotator_{name}.json")
-            self.assertNotIn("version", config)
-            self.assertEqual(config["prompt"], {"template": f"code/self_annotator/prompt_template/{filename}"})
-            prompts = generate_prompts([{"idx": 1, "sentence": "SQL"}], load_prompt_template(template_root / filename))
-            self.assertEqual(set(prompts[0]), {"idx", "sentence", "prompt"})
+        for name, (model, filename, strict) in expected.items():
+            with self.subTest(profile=name):
+                config = load_config(PROJECT_ROOT / "config" / f"self_annotator_{name}.json")
+                self.assertNotIn("version", config)
+                self.assertEqual(config["model"]["name"], model)
+                self.assertIs(config["model"]["strict_schema"], strict)
+                path = f"code/self_annotator/prompt_template/{filename}"
+                self.assertEqual(config["prompt"], {"template": path})
+                self.assertTrue((PROJECT_ROOT / path).is_file())
+
+    def test_prompt_templates_render_independently_of_profiles(self):
+        template_root = PROJECT_ROOT / "code/self_annotator/prompt_template"
+        for path in template_root.glob("*.txt"):
+            with self.subTest(template=path.name):
+                template = load_prompt_template(path)
+                prompts = generate_prompts([{"idx": 1, "sentence": "SQL"}], template)
+                self.assertEqual(set(prompts[0]), {"idx", "sentence", "prompt"})
+                self.assertIn('"SQL"', prompts[0]["prompt"])
 
     def test_profiles_expand_independently_and_allow_explicit_settings(self):
         base = PROJECT_ROOT / "config"
@@ -121,6 +133,7 @@ class PromptAndPathTests(unittest.TestCase):
             profile = load_json(path)
             self.assertEqual(set(profile), {"defaults", "model", "provider", "prompt"})
             full = load_config(path)
+            self.assertNotIn("input", full)
             self.assertEqual(full["aggregation"], defaults["aggregation"])
             self.assertEqual(full["generation"], defaults["generation"])
             self.assertEqual(full["model"], {**defaults["model"], **profile["model"]})
@@ -292,8 +305,83 @@ class ExistenceGateTests(unittest.TestCase):
         sentence = "Use Python."
         samples = [parsed_sample(index, sentence, annotation(sentence)) for index in range(4)]
         samples.append(parsed_sample(4, sentence, None, status="failed"))
-        consensus, _, _ = aggregate(samples)
+        consensus, _, uncertainty = aggregate(samples)
         self.assertEqual(consensus[0]["status"], "negative")
+        self.assertEqual(uncertainty[0]["valid_sample_indexes"], [0, 1, 2, 3])
+        self.assertEqual(uncertainty[0]["sample_label_ids"], {"0": [], "1": [], "2": [], "3": []})
+
+    def test_thresholds_scale_per_sentence_with_valid_answers(self) -> None:
+        sentence = "Use Python."
+        positive = annotation_for_text(sentence, "Python")
+        negative = annotation(sentence)
+        expected = [
+            # valid answers, positive votes, positive threshold, negative threshold, outcome
+            (0, 0, 0.0, 0.0, "abstained"),
+            (1, 1, 0.6, 0.8, "abstained"),
+            (2, 2, 1.2, 1.6, "abstained"),
+            (3, 0, 1.8, 2.4, "negative"),
+            (3, 1, 1.8, 2.4, "unsolved"),
+            (3, 2, 1.8, 2.4, "accepted"),
+            (4, 1, 2.4, 3.2, "unsolved"),
+            (4, 2, 2.4, 3.2, "unsolved"),
+            (4, 3, 2.4, 3.2, "accepted"),
+            (5, 2, 3.0, 4.0, "unsolved"),
+        ]
+        samples = []
+        for idx, (count, yes, *_) in enumerate(expected):
+            for i in range(5):
+                if i >= count:
+                    samples.append(parsed_sample(i, sentence, None, idx=idx, status="failed"))
+                else:
+                    samples.append(parsed_sample(i, sentence, positive if i < yes else negative, idx=idx))
+        decisions, audits, evidence = aggregate(samples)
+        self.assertEqual([r["idx"] for r in decisions], [r["idx"] for r in audits])
+        self.assertEqual([r["idx"] for r in decisions], [r["idx"] for r in evidence])
+        for row, audit, sample, case in zip(decisions, audits, evidence, expected, strict=True):
+            count, yes, yes_min, no_min, status = case
+            with self.subTest(count=count, yes=yes):
+                votes = row["existence_consensus"]
+                self.assertEqual(row["status"], status)
+                self.assertEqual(set(row), {"idx", "sentence", "status", "has_skill", "spans",
+                                            "existence_consensus", "accepted_span_details", "reasons"})
+                self.assertEqual(set(votes), {"valid_votes", "invalid_votes", "has_skill_votes",
+                                              "no_skill_votes", "outcome"})
+                self.assertEqual(set(audit), {"idx", "min_valid_samples", "vote_thresholds",
+                                              "invalid_samples", "exact_labels", "explained_variants",
+                                              "families", "accepted_span_conflicts"})
+                self.assertEqual(set(sample), {"idx", "valid_sample_indexes", "sample_label_ids"})
+                self.assertEqual(sample["valid_sample_indexes"], list(range(count)))
+                self.assertEqual(votes["valid_votes"], count)
+                self.assertEqual(audit["min_valid_samples"], 3)
+                self.assertEqual(votes["no_skill_votes"], count - yes)
+                self.assertEqual(audit["vote_thresholds"], {
+                    "min_has_skill_votes": yes_min, "min_no_skill_votes": no_min,
+                    "min_exact_candidate_votes": yes_min, "min_exact_accept_votes": yes_min,
+                    "min_family_candidate_votes": yes_min, "hard_match_family_votes": yes_min,
+                })
+        self.assertEqual(AGGREGATION["min_has_skill_votes"], 3)
+
+    def test_invalid_answers_have_the_same_effect_regardless_of_failure_stage(self) -> None:
+        sentence = "Use Python."
+        raw = _raw_record(1, sentence, False)
+        raw["samples"][0]["content"] = "not JSON"
+        raw["samples"][1] = {"sample_index": 1, "status": "failed", "error": {"message": "timeout"}}
+        parsed = parse_raw_records([raw])
+        self.assertEqual([s["parse_status"] for s in parsed[:2]], ["failed", "failed"])
+        self.assertEqual([s["request_status"] for s in parsed[:2]], ["ok", "failed"])
+        decisions, audits, _ = aggregate(parsed)
+        result = decisions[0]
+        votes = result["existence_consensus"]
+        self.assertEqual((votes["valid_votes"], votes["no_skill_votes"]), (3, 3))
+        self.assertEqual(audits[0]["vote_thresholds"]["min_no_skill_votes"], 2.4)
+        self.assertEqual(result["status"], "negative")
+        parsed[0] = parsed_sample(0, sentence, None, status="failed", request_status="failed")
+        self.assertEqual(aggregate(parsed)[0][0], result)
+        # Even a successful parse cannot vote if its span fails source validation.
+        invalid = annotation_for_text(sentence, "Python")
+        invalid["spans"][0]["text"] = "Java"
+        parsed[0] = parsed_sample(0, sentence, invalid)
+        self.assertEqual(aggregate(parsed)[0][0], result)
 
     def test_missing_or_extra_sample_index_is_structural_error(self) -> None:
         sentence = "Use Python."
@@ -311,14 +399,22 @@ class SpanConsensusTests(unittest.TestCase):
             parsed_sample(index, sentence, positive if index < 3 else annotation(sentence))
             for index in range(5)
         ]
-        consensus, _, uncertainty = aggregate(samples)
+        consensus, audit, uncertainty = aggregate(samples)
         self.assertEqual(consensus[0]["status"], "accepted")
         self.assertEqual(consensus[0]["spans"], ["Python"])
         self.assertEqual(consensus[0]["accepted_span_details"][0]["accepted_by"], "exact_vote")
+        self.assertNotIn("sample_indexes", consensus[0]["accepted_span_details"][0])
+        self.assertNotIn("sample_indexes", audit[0]["exact_labels"][0])
         formal, _ = select_annotations(consensus)
         self.assertEqual(formal[0]["spans"], ["Python"])
-        self.assertIn("pairwise_set_jaccard", uncertainty[0])
-        self.assertNotIn("tokens", uncertainty[0])
+        self.assertEqual(uncertainty, [{
+            "idx": 1,
+            "valid_sample_indexes": [0, 1, 2, 3, 4],
+            "sample_label_ids": {
+                "0": ["span:1:4:10"], "1": ["span:1:4:10"], "2": ["span:1:4:10"],
+                "3": [], "4": [],
+            },
+        }])
 
     def test_multi_target_explained_variant(self) -> None:
         sentence = "Python SQL"
@@ -354,9 +450,10 @@ class SpanConsensusTests(unittest.TestCase):
                 ]
                 consensus, audit, _ = aggregate(samples)
                 self.assertEqual(consensus[0]["status"], "accepted")
+                sql_id = next(label["label_id"] for label in audit[0]["exact_labels"] if label["text"] == "SQL")
                 sql_family = next(
                     family for family in audit[0]["families"]
-                    if family["members"][0]["text"] == "SQL"
+                    if family["members"] == [sql_id]
                 )
                 self.assertEqual(sql_family["support"], support)
 
@@ -378,9 +475,9 @@ class SpanConsensusTests(unittest.TestCase):
         detail = consensus[0]["accepted_span_details"][1]
         self.assertEqual(detail["accepted_by"], "family_hard_match")
         family = next(family for family in audit[0]["families"] if family["support"] == 3)
-        self.assertEqual(family["hard_match"]["anchor_label_id"], detail["label_id"])
+        self.assertEqual(family["hard_match"]["winner_label_id"], detail["label_id"])
 
-    def test_family_support_four_boundary_variants_use_hard_match(self) -> None:
+    def test_tied_family_prevents_publishing_other_exact_spans(self) -> None:
         sentence = "Python and project planning"
         python = annotation_for_text(sentence, "Python")
         broad = annotation_for_text(sentence, "Python", "project planning")
@@ -392,13 +489,12 @@ class SpanConsensusTests(unittest.TestCase):
             parsed_sample(3, sentence, narrow),
             parsed_sample(4, sentence, python),
         ]
-        consensus, _, _ = aggregate(samples)
-        self.assertEqual(consensus[0]["status"], "accepted")
-        self.assertEqual(consensus[0]["spans"], ["Python", "planning"])
-        self.assertEqual(
-            consensus[0]["accepted_span_details"][1]["accepted_by"],
-            "family_hard_match",
-        )
+        consensus, audit, _ = aggregate(samples)
+        self.assertEqual(consensus[0]["status"], "unsolved")
+        self.assertIn("family_boundary_tie", consensus[0]["reasons"])
+        self.assertEqual(consensus[0]["spans"], [])
+        self.assertTrue(audit[0]["exact_labels"][0]["is_accepted"])
+        self.assertEqual(audit[0]["families"][0]["outcome"], "unresolved")
 
     def test_support_five_boundary_family_hard_matches(self) -> None:
         sentence = "Use project planning skills."
@@ -420,7 +516,19 @@ class SpanConsensusTests(unittest.TestCase):
             "family_hard_match",
         )
 
-    def test_long_family_and_overlap_chain_are_unsolved(self) -> None:
+    def test_split_merge_conflict_prevents_single_span_selection(self) -> None:
+        sentence = "communication and collaboration"
+        split = annotation_for_text(sentence, "communication", "collaboration")
+        merged = annotation_for_text(sentence, sentence)
+        values = [split, split, merged, annotation(sentence), annotation(sentence)]
+        consensus, audits, _ = aggregate([parsed_sample(i, sentence, v) for i, v in enumerate(values)])
+        self.assertEqual(consensus[0]["status"], "unsolved")
+        self.assertIn("family_split_merge_conflict", consensus[0]["reasons"])
+        family = audits[0]["families"][0]
+        self.assertEqual(family["support"], 3)
+        self.assertEqual(family["hard_match"]["conflicting_sample_indexes"], [0, 1])
+
+    def test_middle_boundary_can_win_but_chain_without_support_fails(self) -> None:
         long_sentence = "Develop our atomic-scale model for SCR catalysis."
         broad = annotation_for_text(long_sentence, "atomic-scale model for SCR catalysis")
         middle = annotation_for_text(long_sentence, "model for SCR catalysis")
@@ -432,9 +540,12 @@ class SpanConsensusTests(unittest.TestCase):
             parsed_sample(3, long_sentence, middle),
             parsed_sample(4, long_sentence, short),
         ]
-        consensus, _, _ = aggregate(long_samples)
-        self.assertEqual(consensus[0]["status"], "unsolved")
-        self.assertIn("family_anchor_overlap_failed", consensus[0]["reasons"])
+        consensus, audits, _ = aggregate(long_samples)
+        self.assertEqual(consensus[0]["status"], "accepted")
+        self.assertEqual(consensus[0]["spans"], ["model for SCR catalysis"])
+        family = audits[0]["families"][0]
+        self.assertEqual(family["hard_match"]["candidate_rankings"][0]["overlap_votes"], 5)
+        self.assertEqual(set(family["members"]), {label["label_id"] for label in audits[0]["exact_labels"]})
 
         chain_sentence = "alpha beta gamma delta"
         ranges = ((0, 10), (6, 16), (11, 22))
@@ -442,11 +553,28 @@ class SpanConsensusTests(unittest.TestCase):
             parsed_sample(index, chain_sentence, annotation(chain_sentence, ranges[0 if index < 2 else 1 if index < 4 else 2]))
             for index in range(5)
         ]
-        consensus, _, _ = aggregate(chain_samples)
+        consensus, audits, _ = aggregate(chain_samples)
         self.assertEqual(consensus[0]["status"], "unsolved")
-        self.assertIn("family_anchor_overlap_failed", consensus[0]["reasons"])
+        self.assertIn("family_insufficient_overlap_votes", consensus[0]["reasons"])
+        self.assertEqual(audits[0]["families"][0]["reason"], "family_insufficient_overlap_votes")
 
-    def test_three_valid_samples_can_hard_match(self) -> None:
+    def test_two_overlapping_votes_among_three_valid_answers_keep_original_indexes(self) -> None:
+        sentence = "Use project planning."
+        samples = [
+            parsed_sample(0, sentence, None, status="failed", request_status="failed"),
+            parsed_sample(1, sentence, annotation(sentence)),
+            parsed_sample(2, sentence, None, status="failed"),
+            parsed_sample(3, sentence, annotation_for_text(sentence, "project planning")),
+            parsed_sample(4, sentence, annotation_for_text(sentence, "planning"), status="recovered"),
+        ]
+        consensus, audit, uncertainty = aggregate(samples)
+        self.assertEqual(consensus[0]["status"], "unsolved")
+        self.assertIn("family_boundary_tie", consensus[0]["reasons"])
+        self.assertEqual(audit[0]["families"][0]["hard_match"]["required_overlap_votes"], 2)
+        self.assertEqual(audit[0]["families"][0]["sample_indexes"], [3, 4])
+        self.assertEqual(uncertainty[0]["valid_sample_indexes"], [1, 3, 4])
+
+    def test_two_exact_votes_among_three_valid_answers_skip_hard_match(self) -> None:
         sentence = "Use project planning."
         anchor = annotation_for_text(sentence, "planning")
         broad = annotation_for_text(sentence, "project planning")
@@ -460,7 +588,8 @@ class SpanConsensusTests(unittest.TestCase):
         consensus, audit, _ = aggregate(samples)
         self.assertEqual(consensus[0]["status"], "accepted")
         self.assertEqual(consensus[0]["spans"], ["planning"])
-        self.assertEqual(audit[0]["families"][0]["support"], 3)
+        self.assertEqual(consensus[0]["accepted_span_details"][0]["accepted_by"], "exact_vote")
+        self.assertEqual(audit[0]["families"], [])
 
 
 def _raw_record(idx: int, sentence: str, positive: bool) -> dict:
@@ -499,7 +628,6 @@ class OfflineReplayTests(unittest.TestCase):
                 source / "manifest.json",
                 {
                     **header("self_annotation"), "run_id": "source-five",
-                    "prompts_sha256": sha256_file(prompts),
                     "status": "completed",
                     "settings": {
                         "annotation_schema": "skill-inline-span-v1",
@@ -516,11 +644,14 @@ class OfflineReplayTests(unittest.TestCase):
                 source_root=source, run_id="offline-test", config=config
             )
             target = root / "derived" / "offline-test"
+            self.assertEqual(list(target.rglob("summary.json")), [target / "selected/summary.json"])
             atomic_write_json(root / "config.json", config)
             self.assertEqual(validate(root / "config.json", "offline-test")["dataset_id"], "fixture")
             self.assertEqual(manifest["status"], "completed")
             self.assertFalse(manifest["network_called"])
             self.assertTrue(manifest["source_unchanged"])
+            self.assertNotIn("template_sha256", manifest)
+            self.assertNotIn("prompts_sha256", manifest)
             self.assertEqual(before, sha256_file(raw_path))
             self.assertEqual(
                 load_json(target / "raw" / "source_reference.json")["source_raw_sha256"],

@@ -19,7 +19,7 @@ from common.io_utils import append_jsonl, resolve_project_path  # noqa: E402
 from common.qwen_runtime import create_client, require_credentials  # noqa: E402
 from demo_retrieval.runtime import resolve_retrieval  # noqa: E402
 from trf_inference.AskQwen_trf import run_conversation  # noqa: E402
-from trf_inference.core import attach_trfs, build_prompts, load_trf_inputs, template_material  # noqa: E402
+from trf_inference.core import attach_trfs, build_prompts, load_trf_inputs  # noqa: E402
 
 
 def parse_args(argv=None):
@@ -36,12 +36,15 @@ def load_inputs(project_root, args):
     return inputs
 
 
-def _prompt_records(inputs, args, progress=None):
+def _prompt_records(inputs, args, progress=None, *, render=True):
     top_k = 5 if args.trf_top_k is None else args.trf_top_k
 
     def prepare(query, evidence):
         retrieval = attach_trfs(evidence, inputs, trf_top_k=top_k)
-        return {"prompts": build_prompts(query, retrieval), "retrieval": retrieval}
+        record = {"retrieval": retrieval}
+        if render:
+            record["prompts"] = build_prompts(query, retrieval)
+        return record
 
     return prompt_records(inputs, args, progress, prepare)
 
@@ -50,7 +53,7 @@ def run(args, *, client_factory=None, progress=None):
     return run_inference(
         project_root=PROJECT_ROOT, args=args, branch="trf",
         load_inputs=load_inputs, generate=_prompt_records,
-        templates=template_material, same_snapshot=eq,
+        same_inputs=eq,
         run_conversation=run_conversation, require_credentials=require_credentials,
         create_client=partial(create_client, client_factory=client_factory),
         append_attempt=append_jsonl, progress=progress,

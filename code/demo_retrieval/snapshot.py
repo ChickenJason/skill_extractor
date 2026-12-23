@@ -11,10 +11,9 @@ from common.io_utils import atomic_write_json, load_json, utc_now
 from demo_retrieval.core import (
     CLOSE_TAG, OPEN_TAG, load_sentences, retrieve, validate_pseudo_annotation,
 )
-from demo_retrieval.ranking import RANKING_RULES, RANKING_VERSION
+from demo_retrieval.ranking import RANKING_RULES, ranking_metadata
 
 
-TIE_BREAK = "score_desc, similarity_desc, idx_asc"
 FILES = ("manifest.json", "records.json", "selected_vectors.json")
 
 
@@ -44,14 +43,15 @@ def save_snapshot(
     sources: dict[str, Path],
 ) -> dict[str, Any]:
     params = effective_parameters(**parameters)
+    metadata = ranking_metadata(params["ranking_rule"])
     records = [retrieve(query, inputs, neighbors=params["neighbors"],
                         examples=params["examples"]) for query in inputs["queries"]]
     selected_ids = {item["idx"] for record in records for item in record["demonstrations"]}
     vectors = {str(idx): list(inputs["demo_vectors"][idx]) for idx in sorted(selected_ids)}
     stable_manifest = {
         "schema_version": RUN_SCHEMA, "mode": "retrieval",
-        "ranking_version": RANKING_VERSION,
-        "parameters": {**params, "tie_break": TIE_BREAK},
+        "ranking_version": metadata["ranking_version"],
+        "parameters": {**params, "tie_break": metadata["tie_break"]},
         "sources": {key: str(path.resolve()) for key, path in sorted(sources.items())},
         "query_count": len(inputs["queries"]),
         "eligible_examples": len(inputs["demos"]),
@@ -66,7 +66,7 @@ def save_snapshot(
     return manifest
 
 
-def _validate_example(item: Any, *, rule: str, query: dict[str, Any], same: bool) -> None:
+def _validate_selected(item: Any, *, query: dict[str, Any], same: bool) -> None:
     if not isinstance(item, dict):
         raise ValueError("Snapshot example must be an object")
     idx, sentence, status = item.get("idx"), item.get("sentence"), item.get("decision_status")
@@ -74,15 +74,6 @@ def _validate_example(item: Any, *, rule: str, query: dict[str, Any], same: bool
         raise ValueError("Snapshot example has invalid idx or sentence")
     if idx == query["idx"] and (same or sentence == query["sentence"]):
         raise ValueError(f"Snapshot query idx={query['idx']} includes its own example")
-    similarity = item.get("similarity")
-    consistency = item.get("consistency")
-    if (type(similarity) not in (int, float) or not math.isfinite(similarity)
-            or not -1.00000001 <= similarity <= 1.00000001
-            or not isinstance(consistency, dict)
-            or consistency.get("ranking_rule") != rule
-            or type(consistency.get("score")) not in (int, float)
-            or not math.isfinite(consistency["score"])):
-        raise ValueError(f"Snapshot example idx={idx} has invalid similarity or consistency")
     pseudo = item.get("pseudo_annotation")
     if not isinstance(pseudo, dict) or type(pseudo.get("has_skill")) is not bool:
         raise ValueError(f"Snapshot example idx={idx} has invalid pseudo annotation")
@@ -97,61 +88,42 @@ def load_snapshot(
     root: Path, test_set: Path, *, neighbors: int | None = None,
     examples: int | None = None, ranking_rule: str | None = None,
 ) -> dict[str, Any]:
-    """Validate a snapshot against the actual query records without rerunning retrieval."""
+    """Trust the saved ranking and validate the queries, selected examples and vectors."""
     if not all((root / name).is_file() for name in FILES):
         raise FileNotFoundError(f"Retrieval snapshot is missing required files: {root}")
     manifest = load_json(root / "manifest.json")
     if (not isinstance(manifest, dict) or manifest.get("schema_version") != RUN_SCHEMA
-            or manifest.get("mode") != "retrieval"
-            or manifest.get("ranking_version") != RANKING_VERSION):
-        raise ValueError("Unsupported retrieval snapshot structure or ranking version")
-    if (not isinstance(manifest.get("sources"), dict)
-            or any(not isinstance(key, str) or not isinstance(value, str)
-                   for key, value in manifest["sources"].items())
-            or type(manifest.get("eligible_examples")) is not int
-            or manifest["eligible_examples"] < 0):
-        raise ValueError("Retrieval snapshot has invalid input sources or example count")
+            or manifest.get("mode") != "retrieval"):
+        raise ValueError("Unsupported retrieval snapshot schema version or mode")
     saved = manifest.get("parameters")
-    if not isinstance(saved, dict) or saved.get("tie_break") != TIE_BREAK:
+    if not isinstance(saved, dict):
         raise ValueError("Retrieval snapshot has invalid ranking parameters")
     params = effective_parameters(neighbors=neighbors, examples=examples,
                                   ranking_rule=ranking_rule, saved=saved)
     queries = load_sentences(test_set)
-    for query in queries:
+    records = load_json(root / "records.json")
+    if not isinstance(records, list) or not queries or len(records) != len(queries):
+        raise ValueError("Retrieval snapshot query count differs from test set")
+    same = manifest.get("same_dataset") is True
+    selected_ids: set[int] = set()
+    for query, record in zip(queries, records):
         if OPEN_TAG in query["sentence"] or CLOSE_TAG in query["sentence"]:
             raise ValueError(
                 f"Query idx={query['idx']} contains a reserved Skill tag in its source sentence"
             )
-    records = load_json(root / "records.json")
-    if (not isinstance(records, list) or not queries or len(records) != len(queries)
-            or manifest.get("query_count") != len(queries)):
-        raise ValueError("Retrieval snapshot query count differs from test set")
-    same = manifest.get("same_dataset")
-    if type(same) is not bool:
-        raise ValueError("Retrieval snapshot has invalid dataset relationship")
-    selected_ids: set[int] = set()
-    for query, record in zip(queries, records):
-        if not isinstance(record, dict) or (record.get("idx"), record.get("sentence")) != (
-            query["idx"], query["sentence"]
-        ):
+        if (not isinstance(record, dict) or type(record.get("idx")) is not int
+                or record["idx"] != query["idx"] or record.get("sentence") != query["sentence"]):
             raise ValueError(f"Retrieval snapshot query idx/sentence differs at idx={query['idx']}")
-        nearest, selected = record.get("nearest"), record.get("demonstrations")
-        if (not isinstance(nearest, list) or not isinstance(selected, list)
-                or len(nearest) > params["neighbors"] or len(selected) > params["examples"]):
-            raise ValueError(f"Retrieval snapshot has invalid candidate count at idx={query['idx']}")
-        for item in nearest:
-            _validate_example(item, rule=params["ranking_rule"], query=query, same=same)
-        ids = [item["idx"] for item in nearest]
-        if len(ids) != len(set(ids)) or nearest != sorted(
-            nearest, key=lambda item: (-item["similarity"], item["idx"])
-        ):
-            raise ValueError(f"Retrieval snapshot nearest order differs at idx={query['idx']}")
-        expected = sorted(nearest, key=lambda item: (
-            -item["consistency"]["score"], -item["similarity"], item["idx"]
-        ))[:params["examples"]]
-        if selected != expected:
-            raise ValueError(f"Retrieval snapshot selected order differs at idx={query['idx']}")
-        selected_ids.update(item["idx"] for item in selected)
+        selected = record.get("demonstrations")
+        if not isinstance(record.get("nearest"), list) or not isinstance(selected, list):
+            raise ValueError(f"Retrieval snapshot requires example lists at idx={query['idx']}")
+        seen: set[int] = set()
+        for item in selected:
+            _validate_selected(item, query=query, same=same)
+            if item["idx"] in seen:
+                raise ValueError(f"Duplicate snapshot example idx={item['idx']} for query {query['idx']}")
+            seen.add(item["idx"])
+        selected_ids.update(seen)
     dimension = manifest.get("vector_dimension")
     if type(dimension) is not int or dimension < 1:
         raise ValueError("Retrieval snapshot has invalid vector dimension")

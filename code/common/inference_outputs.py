@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +9,7 @@ from common.io_utils import (
     atomic_write_json, load_json, read_jsonl, read_recoverable_jsonl, sha256_json, utc_now,
 )
 from common.skill_spans import canonical_prediction, parse_stage3_with_annotation
-from common.run_contract import STAGES, checked_checkpoint, publish_result, published_prompt_hashes, track_attempts
+from common.run_contract import STAGES, checked_checkpoint, publish_result, track_attempts
 
 
 RESULT_FILE_NAMES = (
@@ -22,21 +20,22 @@ RESUME_SETTINGS_FIELDS = (
 )
 
 
-def attempt_identity(manifest, prompt):
-    return {"run_id": manifest["run_id"], "branch": manifest["branch"],
-            "prompt_sha256": sha256_json(prompt)}
+def attempt_identity(manifest):
+    return {"run_id": manifest["run_id"], "branch": manifest["branch"]}
 
 
 def _validate_attempt(attempt, prompt, manifest):
-    """Verify the published prediction and the exact dynamic message, including failed calls."""
+    """Verify the published prediction and the saved Stage 2 ratings."""
     status = attempt.get("status")
-    fields = {"idx", "created_at", "run_id", "branch", "prompt_sha256", "status",
+    fields = {"idx", "created_at", "run_id", "branch", "status",
               "responses", "parsed", "prediction", "error"}
     branch = manifest["branch"]
     if branch == "helpfulness":
         fields.add("stage3_prompt")
     try:
         checked_checkpoint(attempt, manifest["config_sha256"])
+        # Pre-existing logs include this field in the committed record.
+        attempt.pop("prompt_sha256", None)
         if set(attempt) != fields or status not in ("complete", "format_error", "request_error"):
             raise ValueError("Unexpected attempt fields or status")
         responses, parsed = attempt["responses"], attempt["parsed"]
@@ -51,11 +50,15 @@ def _validate_attempt(attempt, prompt, manifest):
         elif attempt["prediction"] is not None or not isinstance(attempt["error"], dict):
             raise ValueError("Invalid failed attempt")
         if branch == "helpfulness" and (status == "complete" or attempt["error"].get("stage") == "stage3"):
-            from helpfulness_inference.core import build_stage3_prompt, parse_stage2
-            ratings = parse_stage2(responses["stage2"]["content"], prompt["example_id_map"])
-            actual = build_stage3_prompt(prompt, prompt["retrieval"], ratings)
-            if parsed["stage2"] != ratings or attempt["stage3_prompt"] != actual:
-                raise ValueError("Stage 3 prompt changed")
+            from helpfulness_inference.core import parse_stage2
+            ratings = parse_stage2(
+                responses["stage2"]["content"], prompt["example_id_map"],
+                max_reason_words=prompt.get("max_reason_words"),
+            )
+            if parsed["stage2"] != ratings:
+                raise ValueError("Saved ratings do not match Stage 2")
+            if not isinstance(attempt["stage3_prompt"], str) or not attempt["stage3_prompt"].strip():
+                raise ValueError("Missing Stage 3 prompt")
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError(f"Invalid attempt idx={prompt['idx']}: {error}. Use a new run-id.") from error
 
@@ -79,9 +82,9 @@ def latest_attempts(
         idx = attempt.get("idx")
         if type(idx) is not int or idx not in expected:
             raise ValueError(f"Attempt record has unexpected idx: {idx!r}")
-        identity = attempt_identity(manifest, expected[idx])
+        identity = attempt_identity(manifest)
         if any(attempt.get(k) != v for k, v in identity.items()):
-            raise ValueError(f"Attempt for another run or prompt idx={idx}. Use a new run-id.")
+            raise ValueError(f"Attempt for another run or branch idx={idx}. Use a new run-id.")
         _validate_attempt(attempt, expected[idx], manifest)
         if latest.get(idx, {}).get("status") == "complete":
             raise ValueError(f"Invalid attempt after completed query idx={idx}")
@@ -108,7 +111,9 @@ def outputs_intact(root: Path, manifest: dict[str, Any], expected_queries: int) 
     hashes = manifest.get("results_sha256")
     summary = manifest.get("summary")
     summary_path = root / "summary.json"
-    if (not isinstance(hashes, dict) or set(hashes) != set(RESULT_FILE_NAMES)
+    checked_files = set(RESULT_FILE_NAMES) - {"prompts.jsonl"}
+    if (not isinstance(hashes, dict) or set(hashes) - {"prompts.jsonl"} != checked_files
+            or not (root / "prompts.jsonl").is_file()
             or not isinstance(summary, dict) or not summary_path.is_file()):
         return False
     try:
@@ -116,7 +121,7 @@ def outputs_intact(root: Path, manifest: dict[str, Any], expected_queries: int) 
             return False
         if summary.get("statuses", {}).get("complete") != expected_queries:
             return False
-        for name in RESULT_FILE_NAMES:
+        for name in checked_files:
             path = root / name
             if not path.is_file() or sha256_json(read_jsonl(path)) != hashes[name]:
                 return False
@@ -196,8 +201,6 @@ def write_result_artifacts(root, prompts, attempts, latest, *, manifest):
             row["prompts"] = {**prompt["prompts"], "stage3": attempt["stage3_prompt"] if attempt else None}
         records.append(row)
         statuses[status] = statuses.get(status, 0) + 1
-    if helpfulness:
-        manifest["published_prompt_hashes"] = published_prompt_hashes(records)
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     successful_calls = 0
     for attempt in attempts:
@@ -219,6 +222,8 @@ def write_result_artifacts(root, prompts, attempts, latest, *, manifest):
         records, created_at_by_idx={idx: a["created_at"] for idx, a in latest.items()},
         process_extra_fields=("example_id_map", "retrieval_source", "ranking_version") if helpfulness else (),
     )
+    # Prompts are exported for inspection and downstream use, not as a checksum.
+    manifest.pop("published_prompt_hashes", None)
     for name, rows in split.items():
         publish_result(root, manifest, name, rows)
     atomic_write_json(root / "summary.json", summary)

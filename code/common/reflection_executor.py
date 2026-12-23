@@ -6,6 +6,7 @@ from time import perf_counter
 
 from common.checkpoint_log import CheckpointLog
 from common.concurrent_executor import MeasuredClient, Performance, run_ready_requests, thread_clients
+from common.failed_responses import FailedResponses
 from common.io_utils import atomic_write_json
 from common.qwen_runtime import create_client
 from common.reflection_checkpoints import commit_stage, publish_groups
@@ -90,6 +91,7 @@ def execute_reflections(root, manifest, groups, *, workers, credentials, client_
         atomic_write_json(root / "manifest.json", manifest)
         return False
     log = CheckpointLog(root)
+    failures = FailedResponses(root, manifest)
     stats = ReflectionPerformance(workers, ready)
     settings = manifest["settings"]
     model = {**settings["model"], "provider": manifest["provider"]["resolved"]}
@@ -108,6 +110,7 @@ def execute_reflections(root, manifest, groups, *, workers, credentials, client_
 
     def commit(group, state, prompt, outcome, active):
         result, client = outcome
+        failures.record(group, prompt, result, round=prompt["round"])
         commit_stage(log, manifest, group, state, prompt, result)
         stats.record_stage(state, client)
         if progress and active is not None:

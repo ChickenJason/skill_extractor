@@ -1,19 +1,13 @@
-"""Aggregate five inline-span samples with has-skill gating and hard matching."""
+"""Aggregate validated self-annotation and inference samples into span consensus."""
 
 from __future__ import annotations
 
-import math
 from collections import defaultdict
 from itertools import combinations
 from pathlib import Path
 from typing import Any
 
-from self_annotator.config import CONSENSUS_SCHEMA
-from common.io_utils import (
-    atomic_write_json,
-    atomic_write_jsonl,
-    utc_now,
-)
+from common.io_utils import atomic_write_jsonl
 from self_annotator.hard_span_matcher import (
     hard_match_family,
     positive_overlap,
@@ -21,17 +15,23 @@ from self_annotator.hard_span_matcher import (
 
 
 EXPECTED_SAMPLE_INDEXES = list(range(5))
-DECISION_STATUSES = ("accepted", "unsolved", "abstained", "negative")
+VOTE_BASIS = "valid_votes"
+AGGREGATION_OUTPUT_VERSION = 3
+VOTE_THRESHOLDS = (
+    "min_has_skill_votes", "min_no_skill_votes",
+    "min_exact_candidate_votes", "min_exact_accept_votes",
+    "min_family_candidate_votes", "hard_match_family_votes",
+)
 
 
-def _entropy(probability: float) -> float:
-    if probability <= 0.0 or probability >= 1.0:
-        return 0.0
-    return -probability * math.log2(probability) - (1.0 - probability) * math.log2(1.0 - probability)
-
-
-def _rounded(value: float) -> float:
-    return round(value, 6)
+def _valid_vote_thresholds(aggregation: dict[str, Any], valid_count: int) -> dict[str, Any]:
+    """Scale the six vote thresholds only after validating all answers."""
+    # Every branch expresses its rates as counts out of five, regardless of N.
+    planned = len(EXPECTED_SAMPLE_INDEXES)
+    return {
+        key: round(aggregation[key] * valid_count / planned, 1)
+        for key in VOTE_THRESHOLDS
+    }
 
 
 def _group_samples(records: list[dict[str, Any]]) -> list[tuple[int, str, list[dict[str, Any]]]]:
@@ -67,6 +67,8 @@ def _group_samples(records: list[dict[str, Any]]) -> list[tuple[int, str, list[d
 def _validated_annotation(
     sample: dict[str, Any], sentence: str, idx: int
 ) -> tuple[dict[str, Any] | None, str | None]:
+    if sample.get("request_status") == "failed":
+        return None, str(sample.get("parse_error") or "request_failed")
     if sample.get("parse_status") not in {"ok", "recovered"}:
         return None, str(sample.get("parse_error") or "parse_failed")
     annotation = sample.get("annotation")
@@ -166,56 +168,29 @@ def _overlap_components(labels: list[dict[str, Any]]) -> list[list[dict[str, Any
     )
 
 
-def _family_audit_member(label: dict[str, Any]) -> dict[str, Any]:
+def _span_details(label: dict[str, Any]) -> dict[str, Any]:
+    """Publish vote totals without duplicating per-sample membership."""
     return {
         "label_id": label["label_id"],
         "text": label["text"],
         "start": label["start"],
         "end": label["end"],
         "exact_votes": label["exact_votes"],
-        "sample_indexes": label["sample_indexes"],
     }
 
 
 def _uncertainty_record(
     idx: int,
-    sentence: str,
     valid_samples: list[tuple[int, dict[str, Any]]],
-    status: str,
 ) -> dict[str, Any]:
-    sample_sets = {
-        sample_index: {span["label_id"] for span in annotation["spans"]}
-        for sample_index, annotation in valid_samples
-    }
-    pairwise: list[dict[str, Any]] = []
-    for left, right in combinations(sorted(sample_sets), 2):
-        union = sample_sets[left] | sample_sets[right]
-        score = len(sample_sets[left] & sample_sets[right]) / len(union) if union else 1.0
-        pairwise.append({"left": left, "right": right, "jaccard": _rounded(score)})
-    all_labels = set().union(*sample_sets.values()) if sample_sets else set()
-    entropies = [
-        _entropy(sum(label in labels for labels in sample_sets.values()) / len(sample_sets))
-        for label in all_labels
-    ]
-    cardinalities = [len(sample_sets[index]) for index in sorted(sample_sets)]
+    """Keep the sample evidence needed to score demonstrations against consensus."""
+    ordered = sorted(valid_samples, key=lambda item: item[0])
     return {
         "idx": idx,
-        "sentence": sentence,
-        "status": status,
-        "valid_sample_indexes": sorted(sample_sets),
+        "valid_sample_indexes": [index for index, _ in ordered],
         "sample_label_ids": {
-            str(index): sorted(sample_sets[index]) for index in sorted(sample_sets)
-        },
-        "pairwise_set_jaccard": pairwise,
-        "mean_pairwise_set_jaccard": _rounded(
-            sum(item["jaccard"] for item in pairwise) / len(pairwise)
-        ) if pairwise else None,
-        "label_entropy": _rounded(sum(entropies) / len(entropies)) if entropies else 0.0,
-        "cardinality": {
-            "per_sample": cardinalities,
-            "mean": _rounded(sum(cardinalities) / len(cardinalities)) if cardinalities else None,
-            "minimum": min(cardinalities) if cardinalities else None,
-            "maximum": max(cardinalities) if cardinalities else None,
+            str(index): sorted(span["label_id"] for span in annotation["spans"])
+            for index, annotation in ordered
         },
     }
 
@@ -236,8 +211,6 @@ def _base_consensus(
         "spans": [],
         "existence_consensus": existence,
         "accepted_span_details": [],
-        "candidate_spans": [],
-        "unresolved_families": [],
         "reasons": reasons,
     }
 
@@ -278,6 +251,8 @@ def aggregate_predictions(idx, sentence, predictions, aggregation, *, total_samp
 def _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregation,
                          total_samples, include_audit):
     valid_count = len(valid_samples)
+    thresholds = _valid_vote_thresholds(aggregation, valid_count)
+    aggregation = {**aggregation, **thresholds}
     has_votes = sum(annotation["has_skill"] == 1 for _, annotation in valid_samples)
     no_votes = valid_count - has_votes
     if include_audit:
@@ -286,20 +261,17 @@ def _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregat
             "invalid_votes": len(invalid_samples),
             "has_skill_votes": has_votes,
             "no_skill_votes": no_votes,
-            "min_valid_samples": aggregation["min_valid_samples"],
-            "min_has_skill_votes": aggregation["min_has_skill_votes"],
-            "min_no_skill_votes": aggregation["min_no_skill_votes"],
             "outcome": None,
         }
         audit: dict[str, Any] = {
             "idx": idx,
-            "sentence": sentence,
-            "existence_consensus": existence,
+            "min_valid_samples": aggregation["min_valid_samples"],
+            "vote_thresholds": thresholds,
             "invalid_samples": invalid_samples,
             "exact_labels": [],
             "explained_variants": [],
             "families": [],
-            "provisional_accepted_spans": [],
+            "accepted_span_conflicts": [],
         }
 
     status, has_skill, reason = None, None, None
@@ -314,7 +286,7 @@ def _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregat
             return {"status": status, "accepted_span_details": []}, {}, {}
         existence["outcome"] = status
         consensus = _base_consensus(idx, sentence, status, has_skill, [reason], existence)
-        return consensus, audit, _uncertainty_record(idx, sentence, valid_samples, status)
+        return consensus, audit, _uncertainty_record(idx, valid_samples)
 
     if include_audit:
         existence["outcome"] = "positive"
@@ -324,13 +296,13 @@ def _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregat
         if label["exact_votes"] >= aggregation["min_exact_accept_votes"]
     ]
     accepted: list[dict[str, Any]] = [
-        {**_family_audit_member(label), "accepted_by": "exact_vote"} if include_audit else label
+        {**_span_details(label), "accepted_by": "exact_vote"} if include_audit else label
         for label in exact_accepted
     ]
     if include_audit:
         audit["exact_labels"] = [
             {
-                **_family_audit_member(label),
+                **_span_details(label),
                 "is_candidate": label["exact_votes"] >= aggregation["min_exact_candidate_votes"],
                 "is_accepted": label in exact_accepted,
             }
@@ -347,13 +319,12 @@ def _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregat
         if explained_by:
             if include_audit:
                 audit["explained_variants"].append(
-                    {**_family_audit_member(label), "explained_by_label_ids": explained_by}
+                    {"label_id": label["label_id"], "explained_by_label_ids": explained_by}
                 )
         else:
             residual.append(label)
 
-    unresolved: list[dict[str, Any]] = []
-    has_unresolved = False
+    unresolved_reasons: set[str] = set()
     for family_index, members in enumerate(_overlap_components(residual)):
         sample_indexes = sorted(
             {sample_index for member in members for sample_index in member["sample_indexes"]}
@@ -363,7 +334,7 @@ def _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregat
             family = {
                 "family_id": f"family:{idx}:{family_index}", "support": support,
                 "sample_indexes": sample_indexes,
-                "members": [_family_audit_member(member) for member in members],
+                "members": [member["label_id"] for member in members],
                 "outcome": "audit_noise", "winner_label_id": None, "hard_match": None,
             }
         reason = None
@@ -379,7 +350,7 @@ def _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregat
                 family["hard_match"] = result
             if result["accepted"]:
                 winner = next(member for member in members if member["label_id"] == result["winner_label_id"])
-                accepted.append({**_family_audit_member(winner), "accepted_by": "family_hard_match"}
+                accepted.append({**_span_details(winner), "accepted_by": "family_hard_match"}
                                 if include_audit else winner)
                 if include_audit:
                     family.update(outcome="accepted", winner_label_id=winner["label_id"])
@@ -388,20 +359,18 @@ def _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregat
         elif support >= aggregation["min_family_candidate_votes"]:
             reason = "unresolved_span_family"
         if reason is not None:
-            has_unresolved = True
+            unresolved_reasons.add(reason)
             if include_audit:
                 family.update(outcome="unresolved", reason=reason)
-                unresolved.append(family)
         if include_audit:
             audit["families"].append(family)
 
     accepted.sort(key=lambda item: (item["start"], item["end"]))
     if not include_audit:
-        complete = bool(accepted) and not has_unresolved and not any(
+        complete = bool(accepted) and not unresolved_reasons and not any(
             positive_overlap(left, right) for left, right in zip(accepted, accepted[1:]))
         return {"status": "accepted" if complete else "unsolved",
                 "accepted_span_details": accepted if complete else []}, {}, {}
-    audit["provisional_accepted_spans"] = accepted
     conflicts = [
         [left["label_id"], right["label_id"]]
         for left, right in combinations(accepted, 2)
@@ -409,47 +378,20 @@ def _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregat
     ]
     audit["accepted_span_conflicts"] = conflicts
 
-    reasons: list[str] = []
-    if unresolved:
-        reasons.extend(
-            sorted(
-                {
-                    family.get("reason", "unresolved_span_family")
-                    for family in unresolved
-                }
-            )
-        )
+    reasons = sorted(unresolved_reasons)
     if conflicts:
         reasons.append("accepted_span_conflict")
     if not accepted:
         reasons.append("positive_without_stable_span")
     if reasons:
         consensus = _base_consensus(idx, sentence, "unsolved", None, reasons, existence)
-        consensus["candidate_spans"] = [
-            _family_audit_member(label)
-            for label in labels
-            if label["exact_votes"] >= aggregation["min_exact_candidate_votes"]
-        ]
-        consensus["unresolved_families"] = [
-            {
-                "family_id": family["family_id"],
-                "support": family["support"],
-                "reason": family.get("reason", "unresolved_span_family"),
-            }
-            for family in unresolved
-        ]
     else:
         consensus = _base_consensus(
             idx, sentence, "accepted", 1, ["all_span_families_resolved"], existence
         )
         consensus["spans"] = [item["text"] for item in accepted]
         consensus["accepted_span_details"] = accepted
-        consensus["candidate_spans"] = [
-            _family_audit_member(label)
-            for label in labels
-            if label["exact_votes"] >= aggregation["min_exact_candidate_votes"]
-        ]
-    uncertainty = _uncertainty_record(idx, sentence, valid_samples, consensus["status"])
+    uncertainty = _uncertainty_record(idx, valid_samples)
     return consensus, audit, uncertainty
 
 
@@ -460,38 +402,11 @@ def aggregate_records(
     audit_records: list[dict[str, Any]] = []
     uncertainty_records: list[dict[str, Any]] = []
     for idx, sentence, samples in _group_samples(records):
-        consensus, audit, uncertainty = aggregate_sentence(
-            idx, sentence, samples, aggregation
-        )
+        consensus, audit, uncertainty = aggregate_sentence(idx, sentence, samples, aggregation)
         consensus_records.append(consensus)
         audit_records.append(audit)
         uncertainty_records.append(uncertainty)
     return consensus_records, audit_records, uncertainty_records
-
-
-def build_summary(consensus_records: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "updated_at": utc_now(),
-        "consensus_schema": CONSENSUS_SCHEMA,
-        "records": len(consensus_records),
-        "statuses": {
-            status: sum(record["status"] == status for record in consensus_records)
-            for status in DECISION_STATUSES
-        },
-        "accepted_spans": sum(
-            len(record["accepted_span_details"])
-            for record in consensus_records
-            if record["status"] == "accepted"
-        ),
-        "acceptance_sources": {
-            source: sum(
-                detail["accepted_by"] == source
-                for record in consensus_records
-                for detail in record["accepted_span_details"]
-            )
-            for source in ("exact_vote", "family_hard_match")
-        },
-    }
 
 
 def write_aggregation_outputs(
@@ -503,4 +418,3 @@ def write_aggregation_outputs(
     atomic_write_jsonl(output_dir / "consensus.jsonl", consensus_records)
     atomic_write_jsonl(output_dir / "aggregation_audit.jsonl", audit_records)
     atomic_write_jsonl(output_dir / "uncertainty_audit.jsonl", uncertainty_records)
-    atomic_write_json(output_dir / "summary.json", build_summary(consensus_records))

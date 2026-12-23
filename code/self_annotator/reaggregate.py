@@ -25,10 +25,7 @@ from common.io_utils import (  # noqa: E402
     utc_now,
 )
 from self_annotator.ask_qwen import validate_config  # noqa: E402
-from self_annotator.parse_answers import (  # noqa: E402
-    build_parse_summary,
-    parse_raw_records,
-)
+from self_annotator.parse_answers import parse_raw_records  # noqa: E402
 from self_annotator.records import frozen_records, load_latest_query_records, published_hashes  # noqa: E402
 from self_annotator.selection import (  # noqa: E402
     select_annotations,
@@ -105,8 +102,6 @@ def reaggregate_run(
         "provider": {"resolved": source_manifest["provider"]["resolved"]},
         "run_id": run_id,
         "run_kind": "offline_reaggregation",
-        "template_sha256": source_manifest["template_sha256"],
-        "prompts_sha256": source_manifest["prompts_sha256"],
         "status": "running",
         "created_at": utc_now(),
         "network_called": False,
@@ -130,7 +125,6 @@ def reaggregate_run(
     try:
         parsed = parse_raw_records(raw_records)
         atomic_write_jsonl(paths.parsed / "samples.jsonl", parsed)
-        atomic_write_json(paths.parsed / "summary.json", build_parse_summary(parsed))
 
         consensus, audit, uncertainty = aggregate_records(parsed, config["aggregation"])
         write_aggregation_outputs(paths.aggregated, consensus, audit, uncertainty)

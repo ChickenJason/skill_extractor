@@ -11,7 +11,7 @@ from common.qwen_runtime import (
     apply_resolved_provider, check_resume_request, inherited_request, require_resume_provider, validate_settings,
 )
 from common.run_contract import (
-    RUN_SCHEMA, check_snapshot, check_template, checkpoint_identity, prompt_hashes,
+    RUN_SCHEMA, check_interaction_inputs, checkpoint_identity, interaction_input_digest,
     read_baseline, require_run,
 )
 from common.skill_spans import PARSER_VERSION
@@ -24,7 +24,6 @@ from trf_interaction.voting import (
 class SamplingBranch:
     name: str
     label: str
-    template_material: Callable
     source_inputs: Callable
     validate_records: Callable
     run_conversation: Callable
@@ -45,15 +44,13 @@ def _validate_settings(settings):
     ), "Unsupported or changed voting configuration")
 
 
-def _load_run(root, branch, saved_manifest=None, *, offline=False):
+def _load_run(root, branch, saved_manifest=None):
     manifest = saved_manifest if saved_manifest is not None else load_json(root / "manifest.json")
     require_run(manifest, "multi_sample", branch.name)
     _validate_settings(manifest["settings"])
     records = load_json(root / "input_snapshot.json")["records"]
-    check_snapshot(manifest, records)
+    check_interaction_inputs(manifest, records)
     records = branch.validate_records(records)
-    if not offline:
-        check_template(manifest, branch.template_material(records))
     states = lifecycle.load_checkpoints(
         root, records, manifest, validated_prediction=validated_prediction,
     )
@@ -61,17 +58,16 @@ def _load_run(root, branch, saved_manifest=None, *, offline=False):
 
 
 def _new_manifest(branch, run_id, settings, source, records, provider, preview=False,
-                  *, original=None, reaggregation_source=None):
+                  *, reaggregation_source=None):
     manifest = {
         "schema_version": RUN_SCHEMA, "branch": branch.name, "mode": "multi_sample",
         "voting_version": VOTING_VERSION,
         "parser_version": PARSER_VERSION, "run_id": run_id, "settings": settings,
         "sources": {branch.name: {"path": str(source)}},
         "status": "preview" if preview else "prepared",
-        **(prompt_hashes(branch.template_material(records), records) if original is None else
-           {key: original[key] for key in ("template_sha256", "prompts_sha256")}),
+        "input_sha256": interaction_input_digest(records),
     }
-    if original is not None:
+    if reaggregation_source is not None:
         manifest.update(offline_reaggregation=True, reaggregation_source=str(reaggregation_source))
     apply_resolved_provider(manifest, provider)
     manifest["config_sha256"] = checkpoint_identity(manifest)
@@ -138,11 +134,11 @@ def run(branch, args, *, project_root, client_factory=None, progress=None, previ
     if args.reaggregate_from:
         require(not preview and not args.resume, "Reaggregation does not accept preview or resume")
         source = resolve_project_path(project_root, args.reaggregate_from).resolve()
-        old, records, states = _load_run(source, branch, offline=True)
+        old, records, states = _load_run(source, branch)
         require(all(row["status"] != "pending" for rows in states.values() for row in rows),
                 "Reaggregation requires all sample slots to have been attempted")
         manifest = _new_manifest(branch, args.run_id, old["settings"], old["sources"][branch.name]["path"],
-                                 records, old["provider"]["resolved"], original=old, reaggregation_source=source)
+                                 records, old["provider"]["resolved"], reaggregation_source=source)
         return lifecycle.write_reaggregated_run(branch, root, manifest, records, states, progress=progress)
 
     manifest, records, states = _prepare(branch, root, args, project_root, preview, saved_manifest)

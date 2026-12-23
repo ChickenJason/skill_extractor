@@ -8,12 +8,53 @@ from common.run_contract import require_run
 from common.qwen_runtime import resolve_provider
 
 ANNOTATION_SCHEMA = "skill-inline-span-v1"
-CONSENSUS_SCHEMA = "span-xmlc-majority-anchor-overlap-v2"
+CONSENSUS_SCHEMA = "span-xmlc-majority-iou-v3"
 MODEL_FIELDS = {"model", "generation", "provider"}
 CONFIG_FIELDS = MODEL_FIELDS | {
     "schema_version", "module", "annotation_schema", "consensus_schema",
-    "input", "prompt", "aggregation", "output",
+    "prompt", "aggregation", "output",
 }
+
+
+def validate_aggregation(aggregation: dict[str, Any]) -> None:
+    """Validate the five-answer reference rates shared by all three branches."""
+    vote_fields = {
+        "min_valid_samples": 3,
+        "min_has_skill_votes": 3,
+        "min_no_skill_votes": 4,
+        "min_exact_candidate_votes": 3,
+        "min_exact_accept_votes": 3,
+        "min_family_candidate_votes": 3,
+        "hard_match_family_votes": 3,
+    }
+    for field, expected in vote_fields.items():
+        if type(aggregation.get(field)) is not int or aggregation[field] != expected:
+            raise ValueError(f"aggregation.{field} must be exactly {expected}")
+
+    hard_match = aggregation.get("hard_match")
+    if not isinstance(hard_match, dict):
+        raise TypeError("aggregation.hard_match must be an object")
+    expected_hard_match_fields = {"overlap_metric", "selection_rule", "iou_threshold"}
+    if set(hard_match) != expected_hard_match_fields:
+        raise ValueError(
+            "aggregation.hard_match fields must be exactly "
+            f"{sorted(expected_hard_match_fields)}"
+        )
+    if hard_match["overlap_metric"] != "character_iou":
+        raise ValueError("aggregation.hard_match.overlap_metric must be 'character_iou'")
+    if hard_match["selection_rule"] != "overlap_votes":
+        raise ValueError("aggregation.hard_match.selection_rule must be 'overlap_votes'")
+    threshold = hard_match["iou_threshold"]
+    if type(threshold) not in (int, float) or not 0 < threshold <= 1:
+        raise ValueError("aggregation.hard_match.iou_threshold must be in (0, 1]")
+
+
+def default_aggregation() -> dict[str, Any]:
+    """Read only the voting policy. No model or provider settings are needed."""
+    path = Path(__file__).resolve().parents[2] / "config" / "annotation_defaults.json"
+    aggregation = load_json(path)["aggregation"]
+    validate_aggregation(aggregation)
+    return aggregation
 
 
 def validate_structure(config: dict[str, Any]) -> None:

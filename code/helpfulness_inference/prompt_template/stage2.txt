@@ -1,0 +1,3 @@
+Assess how helpful each example is for extracting Skill spans from the target sentence. Use the earlier preliminary Skill-term assessment. The example answers below are model pseudo-labels and may be wrong. Score each example exactly once from 1 (least helpful) to 5 (most helpful), and give a short reason. Do not treat retrieval consistency as a helpfulness score.
+<examples>
+Output check: Return only a JSON object with exactly one key, helpfulness. <output_check>

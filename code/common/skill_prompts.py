@@ -1,28 +1,25 @@
-"""Prompt text shared by Skill-span inference branches."""
+"""Shared Skill-span guidance and first-stage prompt builders."""
 
 from __future__ import annotations
 
 import json
 
+from common.prompt_templates import render_template
 
-TRF_STAGE3_BOUNDARY_GUIDANCE = (
-    "TRFs can also provide cues to peripheral wording, such as expressions of experience, "
-    "proficiency, and job requirements. Use these cues together with the sentence context "
-    "to distinguish peripheral wording from the skill concept itself. Retain words needed "
-    "to specify the skill's object, domain, tool, or method; exclude wording that only "
-    "describes experience, degree of proficiency, or requirements. "
-    "For example, in experience in project planning, mark project planning. "
-    "TRFs are auxiliary cues, not verified skill boundaries.\n"
-)
+
+NO_EXAMPLES = render_template(__file__, "no_examples")
+TRF_ROLES = render_template(__file__, "trf_roles")
+TRF_EXAMPLE_GUIDANCE = render_template(__file__, "trf_example_guidance", trf_roles=TRF_ROLES)
+TRF_STAGE2_SELECTION = render_template(__file__, "trf_stage2_selection")
+TRF_REVIEW_GUIDANCE = render_template(__file__, "trf_review_guidance")
+TRF_STAGE3_BOUNDARY_GUIDANCE = render_template(
+    __file__, "trf_stage3_boundary_guidance", review_guidance=TRF_REVIEW_GUIDANCE,
+) + "\n"
 
 
 def build_skill_terms_stage1_prompt(sentence: str) -> str:
-    """Return the original TRF preliminary Skill-term prompt unchanged."""
-    target = json.dumps(sentence, ensure_ascii=False)
-    return (
-        "Task: identify possible Skill terms in the target sentence. Skill is the only label. "
-        "List each possible skill term, or represent None with has_skill=false and skills=[]. "
-        "Return only a JSON object with boolean has_skill and string-list skills. "
-        "If has_skill=true, skills must be nonempty.\n"
-        f"Target sentence: {target}"
-    )
+    return render_template(__file__, "stage1", sentence_json=json.dumps(sentence, ensure_ascii=False))
+
+
+def build_reflection_stage1_prompt(round_number: int) -> str:
+    return render_template(__file__, "reflection_stage1", round_number=round_number) + "\n"

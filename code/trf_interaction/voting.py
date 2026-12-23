@@ -5,28 +5,23 @@ from fractions import Fraction
 import math
 
 from common.run_contract import VOTING_VERSION
+from self_annotator.config import default_aggregation
 from self_annotator.consensus import aggregate_predictions, _validated_annotation
 from trf_interaction.core import span_keys
 
-DEFAULT_IOU_THRESHOLD = 0.5
+_DEFAULT_AGGREGATION = default_aggregation()
+DEFAULT_IOU_THRESHOLD = _DEFAULT_AGGREGATION["hard_match"]["iou_threshold"]
 
 
 def voting_configuration(total_samples, iou_threshold=DEFAULT_IOU_THRESHOLD):
+    """Freeze the rule. The number of valid answers is known only at vote time."""
     if type(total_samples) is not int or total_samples < 1:
         raise ValueError("total_samples must be a positive integer")
     if type(iou_threshold) not in (int, float) or not math.isfinite(iou_threshold) or not 0 < iou_threshold <= 1:
         raise ValueError("iou_threshold must be finite and in (0, 1]")
-    minimum_support = (total_samples + 1) // 2
-    return {"version": VOTING_VERSION, "aggregation": {
-        "min_valid_samples": minimum_support, "min_has_skill_votes": minimum_support,
-        "min_no_skill_votes": (4 * total_samples + 4) // 5,
-        "min_exact_candidate_votes": minimum_support, "min_exact_accept_votes": minimum_support,
-        "min_family_candidate_votes": minimum_support, "hard_match_family_votes": minimum_support,
-        "hard_match": {
-            "overlap_metric": "character_iou", "iou_threshold": float(iou_threshold),
-            "comparison_epsilon": 1e-12,
-        },
-    }}
+    aggregation = deepcopy(_DEFAULT_AGGREGATION)
+    aggregation["hard_match"]["iou_threshold"] = float(iou_threshold)
+    return {"version": VOTING_VERSION, "aggregation": aggregation}
 
 
 def validated_prediction(prediction, sentence, idx=0):

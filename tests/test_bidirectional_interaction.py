@@ -14,8 +14,8 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header, publish_results
-from common.run_contract import RUN_SCHEMA, bind_checkpoint, checked_checkpoint, published_prompt_hashes
+from tests.run_fixtures import header, publish_results, use_legacy_prompt_header
+from common.run_contract import RUN_SCHEMA, bind_checkpoint, checked_checkpoint, inference_inputs
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, sha256_json
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction
 from bidirectional_interaction import checkpoints, prompts, runner, sources, state
@@ -61,7 +61,6 @@ def make_sources(root, count=1):
             atomic_write_jsonl(directory / f"{name}.jsonl", records)
         atomic_write_json(directory / "prompts/records.json", snapshots)
         atomic_write_json(directory / "manifest.json", {**header(branch=branch, records=snapshots),
-                                                        "published_prompt_hashes": published_prompt_hashes(rows["prompts"]),
                                                         "run_id": branch, "settings": settings})
         publish_results(directory)
         roots[branch] = directory
@@ -143,7 +142,7 @@ def test_limit_before_content_and_single_pass_per_prediction(setup):
     assert sum(call.args[0].name == "manifest.json" for call in reads.call_args_list) == 2
     assert settings.call_count == 2
     assert normalize.call_count == task.call_count == 4
-    assert render.call_count == 12 + 2 * 3  # Include both branches in each round of template checks.
+    assert render.call_count == 12  # Two predictions per sentence and round.
     assert parse.call_count == 12
     assert all(len(client.messages) == 6 for client in clients.values())
 
@@ -217,7 +216,7 @@ def test_private_prefix_and_latest_frozen_pair_only(setup, monkeypatch, rounds):
     root = root_of(result)
     manifest = load_json(root / "manifest.json")
     assert manifest["schema_version"] == RUN_SCHEMA
-    assert len(manifest["template_sha256"]) == 64
+    assert {"template_sha256", "prompts_sha256"}.isdisjoint(manifest)
     snapshot = load_json(root / "input_snapshot.json")["records"][0]
     steps = read_jsonl(root / "checkpoints.jsonl")[0]["rounds"]
     previous = {branch: snapshot["branches"][branch]["prediction"] for branch in BRANCHES}
@@ -529,7 +528,7 @@ def test_workspace_reconstructs_original_characters_and_excludes_raw_annotations
     snapshots[0]["sentence"] = original
     atomic_write_json(path, snapshots)
     manifest_path = roots["trf"] / "manifest.json"
-    atomic_write_json(manifest_path, {**load_json(manifest_path), "prompts_sha256": sha256_json(snapshots)})
+    atomic_write_json(manifest_path, {**load_json(manifest_path), "input_sha256": sha256_json(inference_inputs(snapshots))})
     publish_results(roots["trf"])
     # The shared parser can recover a changed dash outside a uniquely matched tagged span.
     tagged = json.loads(ANSWERS[2])["annotated_sentence"]
@@ -623,7 +622,7 @@ def test_resume_conflicts_do_not_modify_outputs(setup, extra):
 
 @pytest.mark.parametrize("damage", [
     "source_round", "round", "prediction", "status", "idx", "version", "schema",
-    "missing_prefix", "changed_prefix", "missing_task", "missing_rounds", "provider",
+    "missing_prefix", "changed_response", "missing_task", "missing_rounds", "provider",
 ])
 def test_damaged_checkpoints_rejected_before_calls(setup, damage):
     roots, clients, factory, _ = setup
@@ -632,18 +631,18 @@ def test_damaged_checkpoints_rejected_before_calls(setup, damage):
     if damage in ("version", "schema"):
         manifest = load_json(root / "manifest.json")
         if damage == "version":
-            manifest["template_sha256"] = "0" * 64
+            manifest["parser_version"] = "retired"
         else:
             manifest["schema_version"] = 1
         atomic_write_json(root / "manifest.json", manifest)
     elif damage == "provider":
         path = roots["trf"] / "manifest.json"
         atomic_write_json(path, {**load_json(path), "provider": {"resolved": "openai"}})
-    elif damage in ("missing_prefix", "changed_prefix", "missing_task"):
+    elif damage in ("missing_prefix", "changed_response", "missing_task"):
         snapshot = load_json(root / "input_snapshot.json")
         source = snapshot["records"][0]["branches"]["trf"]
-        if damage == "changed_prefix":
-            source["prefix"][0]["content"] += "CHANGED"
+        if damage == "changed_response":
+            source["prefix"][1]["content"] += "CHANGED"
         else:
             del source[damage.removeprefix("missing_")]
         atomic_write_json(root / "input_snapshot.json", snapshot)
@@ -717,39 +716,33 @@ def test_powershell_script_forwards_options(setup, tmp_path):
             invoke("-Resume", "-Workers", invalid)
 
 
-@pytest.mark.parametrize("renderer", ["build_workspace", "build_task", "render_messages"])
-def test_resume_checks_review_templates_before_recovery(setup, monkeypatch, renderer):
+def test_completed_resume_does_not_render_review_messages(setup, monkeypatch):
     roots, _, factory, calls = setup
     root = root_of(runner.run(args(roots, "--interaction-rounds", "2"), client_factory=factory))
-    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
-    original = getattr(prompts, renderer)
-    def changed(*args):
-        value = original(*args)
-        if isinstance(value, str):
-            return value + " changed"
-        return [*value, {"role": "user", "content": "changed"}]
-    monkeypatch.setattr(prompts, renderer, changed)
+    before = (root / "input_snapshot.json").read_bytes()
+    for module, renderer in ((sources, "build_task"), (state, "build_workspaces"), (state, "render_messages")):
+        monkeypatch.setattr(module, renderer, lambda *_: pytest.fail("Unexpected render"))
     calls.clear()
-    with pytest.raises(ValueError, match="new run-id"):
-        runner.run(args(None, "--resume"), client_factory=factory)
+    assert not runner.run(args(None, "--resume"), client_factory=factory)["has_errors"]
     assert not calls
-    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert (root / "input_snapshot.json").read_bytes() == before
 
 
-def test_prediction_serialization_is_part_of_resume_contract(setup, monkeypatch):
+def test_changed_serializer_only_applies_to_new_workspaces(setup, monkeypatch):
     roots, clients, factory, _ = setup
     clients["helpfulness"].actions[1] = RuntimeError("retry")
     runner.run(args(roots, "--interaction-rounds", "2"), client_factory=factory)
-    before = {k: len(c.messages) for k, c in clients.items()}
     monkeypatch.setattr(prompts, "prediction_payload",
                         lambda sent, pred: {"changed": prediction_payload(sent, pred)})
-    with pytest.raises(ValueError, match="new run-id"):
-        runner.run(args(None, "--resume"), client_factory=factory)
-    assert before == {k: len(c.messages) for k, c in clients.items()}
+    assert not runner.run(args(None, "--resume"), client_factory=factory)["has_errors"]
+    assert clients["helpfulness"].messages[1] == clients["helpfulness"].messages[0]
+    assert [len(clients[b].messages) for b in BRANCHES] == [2, 3]
+    for client in clients.values():
+        assert '"changed"' in client.messages[-1][-2]["content"]
 
 
 @pytest.mark.parametrize("branch", BRANCHES)
-def test_refuse_changed_source_prompt(setup, branch):
+def test_preview_reads_changed_source_prompt(setup, branch):
     roots, _, _, _ = setup
     if branch == "trf":
         path = roots[branch] / "prompts/records.json"
@@ -758,8 +751,13 @@ def test_refuse_changed_source_prompt(setup, branch):
         atomic_write_json(path, rows)
     else:
         change_rows(roots[branch] / "prompts.jsonl", lambda rows: rows[0]["prompts"].update(stage3="swapped"))
-    with pytest.raises(ValueError):
-        runner.run(args(roots), preview=True)
+    root = root_of(runner.run(args(roots), preview=True))
+    record = load_json(root / "input_snapshot.json")["records"][0]
+    prefix = record["branches"][branch]["prefix"]
+    if branch == "trf":
+        assert prefix[0]["content"].endswith(" external prompt")
+    else:
+        assert prefix[4]["content"] == "swapped"
 
 
 @pytest.mark.parametrize("bad", [-1, True, "invalid", 0.5])
@@ -774,24 +772,23 @@ def test_malformed_usage_retries_only_failed_branch(setup, bad):
     assert [len(clients[b].messages) for b in BRANCHES] == [2, 1]
 
 
-def test_changed_history_roles_block_pending_retry(setup, monkeypatch):
-    roots, clients, factory, calls = setup
-    clients["helpfulness"].actions[1] = RuntimeError("retry")
-    root = root_of(runner.run(args(roots, "--interaction-rounds", "2"), client_factory=factory))
-    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
-    render = prompts.render_messages
-
-    def change_role(prefix, workspace, task):
-        messages = render(prefix, workspace, task)
-        for row in messages[:-2]:
-            if row["role"] == "user":
-                row["role"] = "system"
-        return messages
-
-    monkeypatch.setattr(prompts, "render_messages", change_role)
-    monkeypatch.setattr(state, "render_messages", change_role)
-    calls.clear()
-    with pytest.raises(ValueError, match="new run-id"):
-        runner.run(args(None, "--resume"), client_factory=factory)
-    assert not calls
-    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+@pytest.mark.parametrize("branch", BRANCHES)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_retry_uses_saved_user_text_and_task_without_comparison(setup, branch, legacy):
+    roots, clients, factory, _ = setup
+    clients[branch].actions[1] = RuntimeError("retry")
+    root = root_of(runner.run(args(roots), client_factory=factory))
+    if legacy:
+        use_legacy_prompt_header(root)
+    path = root / "input_snapshot.json"
+    snapshot = load_json(path)
+    source = snapshot["records"][0]["branches"][branch]
+    source["prefix"][0]["content"] = "Updated user text"
+    source["task"] = "Updated review task"
+    atomic_write_json(path, snapshot)
+    assert not runner.run(args(None, "--resume"), client_factory=factory)["has_errors"]
+    first, retry = clients[branch].messages
+    assert retry[:6] == source["prefix"]
+    assert retry[-2] == first[-2]
+    assert retry[-1]["content"] == source["task"]
+    assert load_json(path) == snapshot

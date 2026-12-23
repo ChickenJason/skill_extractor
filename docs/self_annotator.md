@@ -1,16 +1,9 @@
 # 自我标注器（Self-annotator）
 
-自我标注器对每句话独立采样 5 次，先判断句中有没有技能，再确定每个技能在原句中的字符范围。最终有两份结果可用。
-
-- **使用正式标注**时，读取 `selected/annotations.json`，其中包含稳定的正例和高置信度负例。
-- **复核投票结果**时，在 `selected/decisions.jsonl` 中按 `idx` 查找原句、判定原因和接受的字符区间。未入选的句子也保存在这里。
-
-[配置与运行](#11-运行入口与全局参数) · [断点恢复](#12-主流程调度与断点恢复) · [投票规则](#16-存在性投票与跨度共识) · [硬匹配示例](#17-跨度家族硬匹配) · [结果验证](#19-运行结果验证) · [离线重聚合](#2-离线重聚合) · [历史统计](#3-历史运行示例)
-
 ## 总体流程结构
 
 ```text
-data/raw/skill_sentences.json                  输入句子
+-InputPath <JSON> 或 --input <JSON>            指定输入句子文件
         │
         ▼
 scripts/self_annotator/run.ps1 → runner.py     加载配置，建立或恢复运行
@@ -38,8 +31,6 @@ selection.py ───── selected/annotations.json   正式标注
 validator.py → manifest.json                   核对结果，由主流程保存摘要和验证结果
 ```
 
-以下命令在项目根目录执行。输出路径均相对于 `output/self_annotator/<run-id>/`。若已有原始回答，`-Resume` 在原目录补采或修复结果，`-ReaggregateFrom` 在新目录离线重算，保留原来失败的采样。
-
 ## 1. 自我标注主流程
 
 ### 1.1 运行入口与全局参数
@@ -48,19 +39,19 @@ validator.py → manifest.json                   核对结果，由主流程保�
 
 #### Input
 
-默认读取 [skill_sentences.json](../data/raw/skill_sentences.json) 中的 326 句。四套配置都引用 [annotation_defaults.json](../config/annotation_defaults.json)，使用 `-ConfigPath` 切换。下表列出配置文件和 `code/self_annotator/prompt_template/` 下的对应模板。
+每次自我标注都必须指定输入文件。下文以含 326 句的 [skill_sentences.json](../data/raw/skill_sentences.json) 为例。各模型配置共用 [annotation_defaults.json](../config/annotation_defaults.json)，使用 `-ConfigPath` 切换。下表列出配置文件和 `code/self_annotator/prompt_template/` 下的对应模板。
 
 | 配置                                                                                  | 模型                        | 模板                                                                                               | 响应格式             |
 | ------------------------------------------------------------------------------------- | --------------------------- | -------------------------------------------------------------------------------------------------- | -------------------- |
-| [self_annotator_qwen.json](../config/self_annotator_qwen.json)（默认）                 | `qwen3.7-plus-2026-05-26` | [skill_annotation_qwen.txt](../code/self_annotator/prompt_template/skill_annotation_qwen.txt)       | `json_object`      |
+| [self_annotator_qwen.json](../config/self_annotator_qwen.json)（默认）                 | `qwen3.7-plus`            | [skill_annotation_qwen.txt](../code/self_annotator/prompt_template/skill_annotation_qwen.txt)       | `json_object`      |
+| [self_annotator_qwen_20260526.json](../config/self_annotator_qwen_20260526.json)（快照） | `qwen3.7-plus-2026-05-26` | [skill_annotation_qwen.txt](../code/self_annotator/prompt_template/skill_annotation_qwen.txt)       | `json_object`      |
 | [self_annotator_gpt6_luna.json](../config/self_annotator_gpt6_luna.json)               | `gpt-6-luna`              | [skill_annotation_gpt.txt](../code/self_annotator/prompt_template/skill_annotation_gpt.txt)         | 严格 `json_schema` |
 | [self_annotator_gpt6_sol.json](../config/self_annotator_gpt6_sol.json)                 | `gpt-6-sol`               | [skill_annotation_gpt.txt](../code/self_annotator/prompt_template/skill_annotation_gpt.txt)         | 严格 `json_schema` |
-| [self_annotator_gpt6_sol_minimal.json](../config/self_annotator_gpt6_sol_minimal.json) | `gpt-6-sol`               | [skill_annotation_minimal.txt](../code/self_annotator/prompt_template/skill_annotation_minimal.txt) | 严格 `json_schema` |
 
-Qwen 读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。GPT 读取 `OPENAI_API_KEY`，可选的 `OPENAI_BASE_URL` 默认为 `https://api.openai.com/v1`。只有待采样的句子需要凭据。更多运行示例见[模块说明](../code/self_annotator/README.md)。
 
+Qwen 读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。GPT 读取 `OPENAI_API_KEY`，可选的 `OPENAI_BASE_URL` 默认为 `https://api.openai.com/v1`。
 - `-RunId` 必填，以英文字母或数字开头，其余字符可用英文字母、数字、点、下划线或连字符。
-- `-InputPath` 指定待标注的 JSON 文件，默认使用配置中的 `input`。对应 Python 参数为 `--input`。
+- `-InputPath` 指定待标注的 JSON 文件，对应 Python 参数 `--input`。新建、续跑和输入预检均必填。可用绝对路径或相对于项目根目录的路径。
 - `-Limit N` 按输入顺序选取前 N 条，N 必须是非负整数，省略时处理全部数据。
 - `-Resume` 继续原始运行，也可用于检查已完成运行并修复缺失的派生文件。
 - `-Workers N` 控制同时处理的句数，必须为正整数，默认 1，续跑时可调整。
@@ -73,22 +64,21 @@ Qwen 读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。GPT 读取 `OPENAI_AP
 
 - PowerShell 根据脚本位置确定项目根目录，默认调用 `code/self_annotator/runner.py`。
 - 指定 `-ReaggregateFrom` 时改为调用 `code/self_annotator/reaggregate.py`，仅传入配置、来源目录和新 Run ID。`-InputPath`、`-Limit`、`-Workers`、`-Resume`、`-FailFast` 不参与此分支。
-- Python 进程返回非零退出码时，PowerShell 脚本抛出异常。
 
-```powershell
-# 只检查配置、输入和模板，无需凭据，也不会创建运行目录
-python .\code\self_annotator\runner.py --run-id validation-only --validate-only
+  ```powershell
+  # 只检查配置、输入和模板，无需凭据，也不会创建运行目录
+  python .\code\self_annotator\runner.py --run-id validation-only --input .\data\raw\skill_sentences.json --validate-only
 
-# 新建运行，处理输入文件的前 10 句
-.\scripts\self_annotator\run.ps1 -RunId self-demo -InputPath .\data\raw\skill_sentences.json -Limit 10 -Workers 4
+  # 新建运行，处理输入文件的前 10 句
+  .\scripts\self_annotator\run.ps1 -RunId self-demo -InputPath .\data\raw\skill_sentences.json -Limit 10 -Workers 4
 
-# 在原运行上续跑，可省略 -InputPath 和 -Limit（沿用冻结设置），调整并发数
-.\scripts\self_annotator\run.ps1 -RunId self-demo -Resume -Workers 2
-```
+  # 续跑时重新指定原数据文件，省略 -Limit 时沿用原运行的条数限制
+  .\scripts\self_annotator\run.ps1 -RunId self-demo -InputPath .\data\raw\skill_sentences.json -Resume -Workers 2
+  ```
 
 #### Output
 
-- 主流程将结果写入 `output/self_annotator/<run-id>/`。上例对应 `output/self_annotator/self-demo/`。
+- 主流程将结果写入 `output/self_annotator/<run-id>/`。
 - 离线重聚合使用新的 Run ID，创建独立的派生运行目录。
 
 ### 1.2 主流程调度与断点恢复
@@ -116,39 +106,34 @@ python .\code\self_annotator\runner.py --run-id validation-only --validate-only
 
 #### Process
 
-- [config.py](../code/self_annotator/config.py) 从所选配置文件的目录读取 `defaults` 指定的公共设置，再用所选配置覆盖相应字段。同一配置块内按字段合并。配置格式为 `schema_version=1`，标注协议为 `skill-inline-span-v1`，共识协议为 `span-xmlc-majority-anchor-overlap-v2`。
-- 新建时先校验整个输入数组，再按 `--limit` 截取。若目标目录已经存在则拒绝覆盖。有待采样句子时先检查凭据，再创建目录并写入 Prompt 快照。
-- 续跑时逐句核对模板渲染结果与冻结快照，检查输入内容摘要、选中索引、条数限制、服务商、模型、响应格式、采样及聚合配置（可省略 `--input` 和 `--limit`，支持运行目录迁移后续跑）。仅重命名模板时同步更新 `prompt.template` 即可，正文变化需新建运行。
-- 主流程在同一进程内依次调用 `ask_qwen.py`、`parse_answers.py`、`consensus.py` 和 `selection.py` 的处理函数。初次发布前用 `validator.py` 校验结果，最后将文件摘要和验证结果写入清单。
-- 续跑时，`postprocessing` 保存的逐句响应摘要决定哪些句子需要重新解析、聚合和筛选。缓存完整时只更新有变化的句子，按 `idx` 合并并原子替换各输出文件。若某阶段文件缺失或内容变化，则从上游重建该阶段。
-- 若状态为 `completed`，解析器版本、缓存文件记录和五项发布摘要均匹配，则直接返回上次验证结果。JSONL 和正式标注按内容摘要核对，各 `summary.json` 按文件大小与修改时间核对。
+- 读取配置文件，明确采样个数，温度，超时时间，重试次数，模型等
+- 按 `--limit` 截取数据。若目标目录已经存在则拒绝覆盖。有待采样句子时先检查凭据，再创建目录并写入 Prompt 快照。
+- 续跑时直接读取 `prompts/records.json`，不加载当前模板。程序仍检查输入内容摘要、选中索引、条数限制、服务商、模型、响应格式、采样及聚合配置。迁移数据文件后，请通过 `--input` 指定新路径，文件内容须与原运行一致。省略 `--limit` 时沿用原值。
+- 主流程在同一进程内依次调用 `ask_qwen.py`、`parse_answers.py`、`consensus.py` 和 `selection.py` 的处理函数。
+- 续跑时，`postprocessing` 保存的逐句响应摘要决定哪些句子需要重新解析、聚合和筛选。缓存完整时只更新有变化的句子，按 `idx` 合并并替换各输出文件。若某阶段文件缺失或内容变化，则从上游重建该阶段。
+- 若状态为 `completed`，解析器版本、投票依据、聚合输出版本、缓存文件记录和五项发布摘要均匹配，则直接返回上次验证结果。JSONL 和正式标注按内容摘要核对，`selected/summary.json` 按文件大小与修改时间核对。在配置兼容的前提下，若 `postprocessing.vote_basis` 和 `postprocessing.aggregation_output_version` 与当前值（`valid_votes`、`3`）不一致，程序会复用有效解析结果，重新聚合和筛选全部句子。
 
 #### Output
 
 ```text
 output/self_annotator/<run-id>/
 ├── prompts/
-│   └── records.json
+│   └── records.json                -- 生成326条完整提示词
 ├── raw/
-│   ├── responses.jsonl
-│   └── summary.json
+│   └── responses.jsonl             -- 保存326组原始回答，每组5次采样
 ├── parsed/
-│   ├── samples.jsonl
-│   └── summary.json
+│   └── samples.jsonl               -- 每次采样一条解析记录，326句共1630条
 ├── aggregated/
-│   ├── consensus.jsonl
-│   ├── aggregation_audit.jsonl
-│   ├── uncertainty_audit.jsonl
-│   └── summary.json
+│   ├── consensus.jsonl             -- 保存每个句子经过存在性投票、精确跨度投票和跨度家族匹配后的最终共识结果
+│   ├── aggregation_audit.jsonl     -- 保存从五次独立采样到最终共识结果的详细决策过程。
+│   └── uncertainty_audit.jsonl     -- 有效采样编号及每次采样的跨度集合，供示例检索排序使用
 ├── selected/
-│   ├── annotations.json
-│   ├── decisions.jsonl
-│   └── summary.json
-├── manifest.json
-└── run.log
+│   ├── annotations.json            -- 正式标注，只收录 accepted 和 negative，技能跨度以文本列表保存
+│   ├── decisions.jsonl             -- 保留四类决策，包括票数、接受的字符区间和未达成共识的原因
+│   └── summary.json                -- 四类决策、正式正负例和技能跨度数量
+├── manifest.json                   -- 保存运行配置和状态信息，包括运行ID，时间，模型，状态；输入的参数信息等等
+└── run.log                         -- 保存运行日志
 ```
-
-`manifest.json` 的运行格式为 `schema_version=6`、`mode=self_annotation`。`settings` 记录输入和实际运行参数，`performance` 记录最近一次在线采样统计，`postprocessing` 记录后处理缓存。只有实际发起采样时才会生成 `run.log`。
 
 ### 1.3 生成零样本 Prompt
 
@@ -156,27 +141,18 @@ output/self_annotator/<run-id>/
 
 #### Input
 
-使用选中的原句与 `prompt.template` 指定的模板。第 1.2 节的 `idx=1` 会贯穿以下采样、解析和筛选示例。
+使用选中的原句与 `prompt.template` 指定的模板。
 
 #### Process
 
-- 以 UTF-8 读取模板并去掉末尾换行。正文必须非空且恰好含一个 `<sentence_json>` 占位符。
-- 用 JSON 字符串编码原句，保留引号、空白和特殊字符，再替换占位符。
-- 模板要求模型只在原句中插入 `<skill>...</skill>` 标签，保持其余字符完全不变。没有技能时原样返回。响应只能包含字符串字段 `annotated_sentence`。
+- 用目标句替换提示词模板 `<sentence_json>`占位符，整理成完整的提示词
+- 模板要求模型只在原句中插入 `<skill>...</skill>` 标签，保持其余字符完全不变。没有技能时原样返回。
 
 #### Output
 
-`prompts/records.json` 中每条记录只含 `idx`、`sentence`、`prompt`。下例省略了提示词正文。
+`prompts/records.json` 中每条记录只含 `idx`、`sentence`、`prompt`。
 
-```json
-{
-  "idx": 1,
-  "sentence": "Work in a way that is patient-centred and inclusive .",
-  "prompt": "..."
-}
-```
-
-主流程将模板正文摘要写入 `template_sha256`，将快照文件摘要写入 `prompts_sha256`。同一条句子的 5 次请求复用同一份提示词。
+同一条句子的 5 次请求复用同一份提示词。续跑时，待补采的句子使用快照中保存的 `prompt`。修改模板只影响新运行，已完成的句子不会重新采样。
 
 ### 1.4 五次独立采样与原始回答
 
@@ -187,7 +163,7 @@ output/self_annotator/<run-id>/
 主流程传入原始输入路径、`prompts/records.json` 中的记录及展开后的模型配置。Qwen 和 GPT 都由该脚本调用。默认 Qwen 使用以下模型与采样参数。
 
 ```text
-model.name=qwen3.7-plus-2026-05-26
+model.name=qwen3.7-plus
 generation.samples=5（固定，每句 5 次独立采样）
 generation.temperature=0.7
 generation.max_tokens=1024
@@ -195,7 +171,7 @@ generation.timeout_seconds=120
 generation.max_retries=5（每次采样最多尝试 5 次，含首次）
 model.enable_thinking=false
 model.structured_output=true
-model.strict_schema=false（默认 Qwen 使用 JSON 对象，三份 GPT 配置均为 true）
+model.strict_schema=false（两份 Qwen 配置均为 false，GPT-6 Luna 和 Sol 均为 true）
 ```
 
 #### Process
@@ -207,11 +183,11 @@ model.strict_schema=false（默认 Qwen 使用 JSON 对象，三份 GPT 配置�
 - GPT-6 Luna 和 Sol 发送 `max_completion_tokens=1024`、`reasoning_effort="none"` 和严格的 `json_schema`。`skill_inline_annotation` 只允许必填字符串 `annotated_sentence`。接口拒绝该格式时不会退回 JSON 对象模式，模型拒答记为不可重试的失败样本。
 - 每次请求记为 `ok` 或 `failed`。整句 5 次成功记为 `complete`，1～4 次成功记为 `partial_failed`，0 次成功记为 `failed`。请求成功与否和后续解析是否有效分别记录。
 - 默认处理完全部句子后，有未完整采样的句子时清单状态为 `completed_with_errors`，否则为 `completed`。前者仍会执行后处理。启用 `-FailFast` 时遇到采样不完整的句子会在保存已分派的结果后报错，清单状态为 `failed`。
-- `-Resume` 按每句最新记录跳过 `complete`。缺失、`partial_failed` 或 `failed` 的句子整句重新采样 5 次。已经 `complete` 的句子即使解析失败，也不会自动重新请求模型。
+- `-Resume` 按每句最新记录跳过 `complete`。缺失、`partial_failed` 或 `failed` 的句子整句重新采样 5 次。重新采样后，只按最新一组的有效回答数计算该句的投票门槛，前后两组不合并。已经 `complete` 的句子即使解析失败，也不会自动重新请求模型。
 
 #### Output
 
-`raw/responses.jsonl` 每行保存一整句的 5 次回答。以下是[归档示例](#3-历史运行示例) `idx=1` 中一次成功响应的 `content` 解码后的 JSON 对象。
+`raw/responses.jsonl` 每行保存一整句的 5 次回答。以下是归档示例 `idx=1` 中一次成功响应的 `content` 解码后的 JSON 对象，可与[正式标注](#18-生成正式标注与完整决策)对照。
 
 ```json
 {"annotated_sentence":"Work in a way that is <skill>patient-centred</skill> and <skill>inclusive</skill> ."}
@@ -219,7 +195,7 @@ model.strict_schema=false（默认 Qwen 使用 JSON 对象，三份 GPT 配置�
 
 - 每行包含 `run_id`、`idx`、`sentence`、`prompt`、`model`、`status`、`created_at` 和 `samples`。
 - `samples` 中每个采样位置包含请求状态、响应格式、正文、token 用量、延迟、尝试次数和错误信息。
-- `raw/summary.json` 按每个 `idx` 的最新一组响应汇总。`total_calls` 统计采样位置数，含失败样本。`attempts` 记录该次采样的实际尝试次数，含首次。最近一次在线采样的重试、耗时和用量见 `manifest.json` 的 `performance`，请求进度见 `run.log`。
+- `manifest.json` 的 `summary` 按每个 `idx` 的最新一组响应汇总请求状态、采样次数和 Token 用量。`total_calls` 统计采样位置数，含失败样本。`attempts` 记录该次采样的实际尝试次数，含首次。最近一次在线采样的重试、耗时和用量见 `manifest.json` 的 `performance`，请求进度见 `run.log`。
 
 ### 1.5 解析回答并还原字符跨度
 
@@ -231,12 +207,14 @@ model.strict_schema=false（默认 Qwen 使用 JSON 对象，三份 GPT 配置�
 
 #### Process
 
-- [records.py](../code/self_annotator/records.py) 先逐行核对运行 ID、模型、原句和 Prompt，检查 `sample_index=0..4` 各出现一次且整句状态与成功数一致。核对通过后才取每个 `idx` 最后一组回答。已完成运行还需覆盖全部选中句子。
-- 请求失败的采样保留原编号并记为 `parse_status=failed`、`annotation=null`。请求成功的采样进入 JSON 解析。
-- 依次尝试直接解析 JSON 对象、提取代码块中唯一可解析的对象（`json_code_fence`）、提取正文中唯一可解析且括号平衡的对象（`embedded_json_object`）。对象只能含字符串字段 `annotated_sentence`。
+- 检查：
+  - 运行 ID 一致、
+  - idx 属于本次选中的句子集合
+  - 原句与对应 idx 的输入一致
+- `request_status` 记录每次采样最终的请求状态。请求失败时保留原编号，记为 `request_status=failed`、`parse_status=failed`、`annotation=null`。请求成功时记为 `request_status=ok`，再解析 JSON。
+- 依次尝试直接解析 JSON 对象、提取代码块中唯一可解析的对象、提取正文中唯一可解析且括号平衡的对象。
 - 扫描 `<skill>` 和 `</skill>`。空标签、标签嵌套、跨度重叠、缺少开标签或闭标签都会导致解析失败。
 - 去掉标签后应逐字符还原原句。原文完全一致时，重复出现的同一技能可按位置分别标注。
-- 如果标签外的文字发生变化，只有全部技能文本能精确、按顺序且互不重叠地映射回原句，并且整组映射唯一时，才执行 `exact_tag_payload_projection`。定位有歧义或无标签的原句被改写时，解析失败。
 - 每个跨度使用从零开始的左闭右开区间 `[start, end)`，必须满足 `sentence[start:end] == text`。用 `span:<idx>:<start>:<end>` 生成 `label_id`。
 
 #### Output
@@ -247,6 +225,7 @@ model.strict_schema=false（默认 Qwen 使用 JSON 对象，三份 GPT 配置�
 {
   "idx": 1,
   "sample_index": 0,
+  "request_status": "ok",
   "parse_status": "ok",
   "annotation": {
     "has_skill": 1,
@@ -258,75 +237,64 @@ model.strict_schema=false（默认 Qwen 使用 JSON 对象，三份 GPT 配置�
 }
 ```
 
-直接解析成功记为 `ok`，恢复成功记为 `recovered`，请求或解析失败记为 `failed`。`recovery_methods` 列出恢复步骤，`reconstruction_status` 区分 `exact` 和 `projected`，投影恢复时 `source_edit_summary` 记录原句与去标签文本的差异。
-
-`parsed/summary.json` 汇总各状态数量、恢复方法和失败原因。
-
 ### 1.6 存在性投票与跨度共识
 
-**[code/self_annotator/consensus.py](../code/self_annotator/consensus.py)**
+**[code/self_annotator/consensus.py](../code/self_annotator/consensus.py)**、**[config/annotation_defaults.json](../config/annotation_defaults.json)**
 
 #### Input
 
-从 `parsed/samples.jsonl` 按 `idx` 分组。自我标注器要求 `aggregation` 中的以下七项门槛取固定整数值。
-
-| 参数                           | 票数 | 用途                           |
-| ------------------------------ | ---: | ------------------------------ |
-| `min_valid_samples`          |    3 | 允许作出判断的最少有效样本数   |
-| `min_has_skill_votes`        |    3 | 进入跨度聚合的有技能票数       |
-| `min_no_skill_votes`         |    4 | 确认为正式负例的无技能票数     |
-| `min_exact_candidate_votes`  |    3 | 精确跨度写入候选列表的门槛     |
-| `min_exact_accept_votes`     |    3 | 直接接受精确跨度的门槛         |
-| `min_family_candidate_votes` |    3 | 将跨度家族作为候选的最低支持度 |
-| `hard_match_family_votes`    |    3 | 进入硬匹配的最低家族支持度     |
+- `parsed/samples.jsonl`（采样解析结果）
+- `manifest.json`（`settings.aggregation` 聚合配置）
 
 #### Process
 
-每个 `idx` 下的原句必须一致，`sample_index=0..4` 各出现一次。缺号或重号会报错。结构完整后，只让 `ok` 或 `recovered` 且通过复核的样本参与投票。复核时检查 `has_skill` 与跨度列表是否一致、字符区间是否匹配原文，以及同一次采样内是否有重复或重叠跨度。
+- 按照idx分组聚合，计算出有效回答次数V（请求成功且1.5部分解析成功）
 
-**第一层判断句中是否有技能。** 按表中先后顺序判断，满足一行就停止。
+- 复核：
+  - 技能存在性与跨度一致
+  - 字符位置正确
+  - 字符位置未越界
+  - 跨度没有重复和重叠
 
-| 条件              | 结果                   | 5 个回答全部有效时 |
-| ----------------- | ---------------------- | ------------------ |
-| 有效样本少于 3 个 | `abstained`，弃权    | 不会出现           |
-| 无技能票至少 4 票 | `negative`，正式负例 | 有技能 0～1 票     |
-| 有技能票少于 3 票 | `unsolved`，未达共识 | 有技能 2 票        |
-| 有技能票至少 3 票 | 进入第二层             | 有技能 3～5 票     |
+- 确定投票的门槛
+  | 参数 | 基准票数 | 实际计算方式 |
+  |---|---:|---|
+  | 最少有效回答数 | 3 | 固定为 3 |
+  | 有技能票数 | 3 | V × 60% |
+  | 无技能票数 | 4 | V × 80% |
+  | 精确跨度候选票数 | 3 | V × 60% |
+  | 精确跨度接受票数 | 3 | V × 60% |
+  | 跨度家族候选票数 | 3 | V × 60% |
+  | 家族硬匹配支持票数 | 3 | V × 60% |
 
-失败样本不计入无技能票，门槛也不会降低。例如，3 个有效回答均无技能、另外 2 个失败时，有效数达到 3，但无技能票只有 3 票，结果为 `unsolved`。
+
+**第一层判断句中是否有技能。**
+
+  按下表从上到下判断，命中第一项后停止本层判断。
+
+  | 条件 | `existence_consensus.outcome` | 处理结果 |
+  | --- | --- | --- |
+  | `V < 3` | `abstained` | 有效回答不足，直接弃权。即使仅有的 2 份回答完全一致也不例外 |
+  | 无技能票达到门槛 | `negative` | 判为正式负例，`has_skill=0`，`spans=[]` |
+  | 有技能票未达到门槛 | `unsolved` | 存在性未达成共识，原因是 `has_skill_no_consensus` |
+  | 有技能票达到门槛 | `positive` | 进入跨度聚合，整句最终可能为 `accepted` 或 `unsolved` |
 
 **第二层确定每个技能的字符边界。**
 
-1. 按 `(start, end)` 分别计票。文字相同、位置不同的技能单独统计。相同区间至少 3 票就直接接受，记为 `exact_vote`。
-2. 与已接受跨度重叠的低票变体写入 `explained_variants`，记录能解释它的全部精确跨度，不再参与家族匹配。
-3. 其余候选按直接或间接的字符重叠组成家族，首尾相接不算重叠。支持度按家族覆盖的不同采样编号计数。支持度 1～2 记为 `audit_noise`，达到 3 就做[硬匹配](#17-跨度家族硬匹配)。
-4. 只有至少接受一个跨度、所有候选家族都已解决且接受的跨度互不重叠时，整句才是 `accepted`。否则整句为 `unsolved`。
-
-**投票示例**
-
-原句为 `Strong project planning skills.`。表格每列代表一组独立的 5 次回答。为方便比较，只列出标签内的文字。
-
-| 采样编号 | A 组                    | B 组             | C 组             |
-| -------: | ----------------------- | ---------------- | ---------------- |
-|        0 | project planning        | project planning | project planning |
-|        1 | project planning        | project planning | project planning |
-|        2 | planning                | planning         | planning         |
-|        3 | project planning skills | planning         | 无技能           |
-|        4 | project planning        | 无技能           | 无技能           |
-
-- **A 组直接接受。** `project planning` 的 `[7, 23)` 获得 3 票。`planning` 和 `project planning skills` 都与它重叠，记入 `explained_variants`。
-- **B、C 组进入硬匹配。** `project planning` 的 `[7, 23)` 与 `planning` 的 `[15, 23)` 重叠。B 组覆盖 `{0, 1, 2, 3}`，支持度为 4。C 组覆盖 `{0, 1, 2}`，支持度恰好为 3。两组都没有任何精确跨度获得 3 票。
+1. **按精确区间计票。** 每个 `(start, end)` 单独计票。同名技能出现在不同位置时分别统计。`exact_labels` 记录每个区间的票数。达到 `V × 60%` 时，`is_candidate` 和 `is_accepted` 均为 `true`，该区间以 `exact_vote` 通过。
+2. **排除已解释的边界变体。** 与已通过区间重叠的低票跨度记入 `explained_variants`，不再参与家族匹配。例如，`Python` 已通过时，与它重叠的低票跨度 `Python programming` 只记录其 `label_id` 和解释它的 `explained_by_label_ids`。
+3. **合并其余低票跨度。** 直接或间接重叠的区间组成一个家族，首尾相接不算重叠。`families[].members` 保存家族成员的跨度标识。`sample_indexes` 是对家族内所有支持票去重后的采样编号，数量即 `support`。支持度低于 `V × 60%` 时记为 `audit_noise`，达到门槛时进行[硬匹配](#17-跨度家族硬匹配)。
+4. **检查整句。** 至少接受一个跨度、没有未解决家族且接受的跨度互不重叠时，整句为 `accepted`。否则记为 `unsolved`，`has_skill=null`、`spans=[]`。
 
 #### Output
 
-| 文件                                   | 内容                                                               |
-| -------------------------------------- | ------------------------------------------------------------------ |
-| `aggregated/consensus.jsonl`         | 每句的最终状态、投票、候选及接受的跨度、未解决家族和原因           |
-| `aggregated/aggregation_audit.jsonl` | 无效样本、精确票数、边界变体、家族成员、锚点选择和冲突检查         |
-| `aggregated/uncertainty_audit.jsonl` | 有效回答两两之间的跨度集合 Jaccard、平均 Jaccard、标签熵和跨度数量 |
-| `aggregated/summary.json`            | 四类状态的句数、接受的跨度总数和各接受方式的数量                   |
+同一运行的三个文件均按句保存，每句各有一条记录，**通过 `idx` 关联**。原句和最终状态只在 `consensus.jsonl` 中保存。
 
-Jaccard 按 `label_id` 集合计算。两个空集的相似度为 1，没有可比较的样本对时均值为 `null`。标签熵取所有出现过的跨度在有效回答中出现与否的二元熵均值。跨度数量同时记录每次采样的值、均值、最小值和最大值。
+| 文件 | 核心内容 |
+| -------------------------------------- | ------------------------------------------------------------------ |
+| `aggregated/consensus.jsonl` | 最终标注、最终状态、投票摘要和决策原因。`sentence` 为原句，`has_skill`、`spans` 和 `accepted_span_details` 给出最终标注，`status` 和 `reasons` 说明整句结论，`existence_consensus` 汇总票数与存在性判断 |
+| `aggregated/aggregation_audit.jsonl` | 投票门槛、跨度过滤、家族匹配、候选排序和冲突检查。`min_valid_samples` 是有效回答数下限，`vote_thresholds` 记录六项投票门槛，`invalid_samples` 记录无效采样及原因，`accepted_span_conflicts` 列出冲突的跨度标识对 |
+| `aggregated/uncertainty_audit.jsonl` | 每次有效采样的跨度集合和有效采样编号。仅保存 `idx`、`valid_sample_indexes` 和 `sample_label_ids` |
 
 ### 1.7 跨度家族硬匹配
 
@@ -334,41 +302,93 @@ Jaccard 按 `label_id` 集合计算。两个空集的相似度为 1，没有可�
 
 #### Input
 
-每个进入硬匹配的家族包含候选跨度、精确票数和来源采样编号。自我标注器在 `aggregation.hard_match` 中使用 `anchor_character_coverage`。这是以锚点长度为分母的单向覆盖率，和 TRF、Helpfulness 多次采样使用的字符 IoU 算法不同。
+- `parsed/samples.jsonl`（采样解析结果，第 1.6 节据此构建跨度家族并统计票数）
+- `manifest.json`（`settings.aggregation` 中的投票门槛和 `settings.aggregation.hard_match` 中的硬匹配参数）
 
 #### Process
 
-依次把每个候选视为锚点，计算它与其余每个成员的覆盖率，再按以下顺序选出一个锚点。
+**1. 检查家族内是否存在拆分与合并冲突。** 只处理第 1.6 节中支持度达标的家族。设整句有效回答数为 `V`，支持该家族的采样次数为 `N_F`。如果同一次采样在该家族中标出多个独立跨度，记为 `family_split_merge_conflict`，停止匹配该家族。不同家族中的技能可以来自同一次采样。
+
+**示例。** 对原句 `Experience with Python and SQL is required.` 采样 5 次，方括号表示技能边界。
+
+| 采样次序 | 标注结果 |
+| --- | --- |
+| 第 1、2 次 | `[Python] and [SQL]` |
+| 第 3、4 次 | `[Python and SQL]` |
+| 第 5 次 | 无技能 |
+
+`Python` 和 `SQL` 都与 `Python and SQL` 重叠，因此三个跨度属于同一家族。该家族获得 4 次采样支持，达到 3 票门槛。但第 1、2 次采样各自在家族内标出了两个跨度，触发 `family_split_merge_conflict`，该家族不再计算 IoU。
+
+**2. 计算字符区间交并比（IoU）。** 将家族内每种实际出现的边界依次作为候选。按原句的半开字符区间计算重叠长度，包括区间中的空格。交换两个区间，IoU 保持不变。
 
 ```text
-锚点覆盖率 = 锚点与另一跨度的重叠字符数 ÷ 锚点字符数
+交集长度 = max(0, min(end₁, end₂) − max(start₁, start₂))
+并集长度 = 区间长度₁ + 区间长度₂ − 交集长度
+IoU = 交集长度 ÷ 并集长度
 ```
 
-1. 精确票数更高。
-2. 与其他成员的最小覆盖率更高。
-3. 平均覆盖率更高。
-4. `word_units` 更少。
-5. 字符长度更短。
-6. 起点更靠前，再比较终点。
+**示例。** 换用原句 `Strong project planning skills.`。`project planning` 的区间为 `[7, 23)`，含空格共 16 个字符。`planning` 的区间为 `[15, 23)`，共 8 个字符。两者交集长 8，并集长 16，因此 `IoU = 8 ÷ 16 = 0.5`，达到 0.4 的门槛。
 
-计算 `word_units` 时先做 NFKC 规范化、转小写并合并空白。技术词按匹配到的词数计算，汉字数除以 2 后向上取整，两者相加且至少为 1。例如 `C++` 计 1 个单位，`项目管理` 计 2 个单位。原句的字符起止位置保持不变。 默认阈值随锚点的 `word_units` 增加而提高。
+**3. 按采样计算边界支持票数和平均 IoU。** 对每个候选，逐一比较该家族的 `N_F` 次标注。IoU 达到 **0.4** 就记 1 张边界支持票，每次采样最多贡献 1 票。完全相同的边界每次都计 1 票，IoU 为 1。低于 0.4 的比较仍计入平均值。
 
 ```text
-threshold = min(0.85, 0.45 + 0.05 × (word_units - 1))
+边界支持票数 = IoU 达到门槛的采样次数
+平均 IoU     = 与各次标注的 IoU 之和 ÷ N_F
+最低支持票数 = ceil(V × 60%)
 ```
 
-选定锚点后，逐一检查其与其他成员的覆盖率。所有比较均满足 `coverage + comparison_epsilon >= threshold` 时，接受锚点，标记为 `family_hard_match`。`comparison_epsilon` 默认为 `1e-12`。任一成员不达标时，家族记为 `family_anchor_overlap_failed`，不会改选第二名。
+**示例。** 对第 2 步的原句采样 5 次，以 `planning` 为候选，逐一与每次标注比较。
 
-**回到第 1.6 节的两组分歧。**
+| 采样次序 | 标注结果 | 与 `planning` 的 IoU | 边界支持票数 |
+| --- | --- | ---: | ---: |
+| 第 1 次 | `project planning` | 0.500 | 1 |
+| 第 2 次 | `project planning` | 0.500 | 1 |
+| 第 3 次 | `planning` | 1.000 | 1 |
+| 第 4 次 | `planning` | 1.000 | 1 |
+| 第 5 次 | `project planning skills` | 0.348 | 0 |
 
-| 组别 | 两个候选的精确票数                           | 如何选锚点                                                    | 覆盖率与阈值                         | 接受结果             |
-| ---- | -------------------------------------------- | ------------------------------------------------------------- | ------------------------------------ | -------------------- |
-| B 组 | `project planning` 2 票，`planning` 2 票 | 平票时，`planning` 的覆盖率 `8/8` 高于另一候选的 `8/16` | `1.0 ≥ 0.45`                      | `planning`         |
-| C 组 | `project planning` 2 票，`planning` 1 票 | 先比较精确票数，选中 `project planning`                     | `8/16 = 0.5`，恰好达到阈值 `0.5` | `project planning` |
+`planning` 获得 4 张边界支持票。第 5 次标注的 IoU 为 `8/23 ≈ 0.348`，低于 0.4，仍计入平均值。平均 IoU 为 `(0.5 + 0.5 + 1 + 1 + 8/23) ÷ 5 ≈ 0.6696`。
+
+**4. 选择代表边界。** 候选至少要获得 `ceil(V × 60%)` 张边界支持票。按以下顺序比较，上一项相同才比较下一项。
+
+1. 边界支持票数（`overlap_votes`）更高。
+2. 平均 IoU（`average_iou`）更高。
+3. 精确票数（`exact_votes`）更高。
+
+只有唯一胜出的候选才以 `family_hard_match` 接受。三项完全相同时保留分歧，长度、起止位置和采样顺序都不参与决胜。比较使用精确分数。
+
+**示例。** 沿用第 3 步的 5 次采样，分别计算三个候选的指标。
+
+| 候选跨度 | 边界支持票数 | 平均 IoU | 精确票数 |
+| --- | ---: | ---: | ---: |
+| `project planning` | 5 | 0.7391 | 2 |
+| `planning` | 4 | 0.6696 | 2 |
+| `project planning skills` | 3 | 0.6174 | 1 |
+
+最低支持票数为 `ceil(5 × 60%) = 3`，三个候选均达标。`project planning` 以 5 张边界支持票单独排名第一，无需再比较平均 IoU 和精确票数，最终以 `family_hard_match` 接受。
 
 #### Output
 
-该模块将结果返回给 `consensus.py`，由后者写入 `aggregated/aggregation_audit.jsonl`。其中包含候选排序、锚点、动态阈值、各成员覆盖率、是否通过和失败原因。
+硬匹配在第 1.6 节的聚合过程中完成。每个家族的匹配结果先返回给 [consensus.py](../code/self_annotator/consensus.py)，整句检查完成后再按 `idx` 写入以下文件。硬匹配不单独生成文件。
+
+| 文件 | 写入内容 |
+| --- | --- |
+| `aggregated/aggregation_audit.jsonl` | 在该句的 `families[]` 中记录每个家族的 `outcome` 和 `winner_label_id`。达到支持门槛的家族将匹配过程写入 `hard_match`，其中 `comparisons` 记录不同边界的交集、并集和 IoU，`candidate_rankings` 记录候选的票数、平均 IoU 和是否达标。按 `label_id` 可在同句的 `exact_labels` 中查到原文和位置 |
+| `aggregated/consensus.jsonl` | 写入整句的 `status`、`reasons` 和最终标注。整句通过时，将获选跨度的文本写入 `spans`，在对应的 `accepted_span_details[]` 中标记 `accepted_by="family_hard_match"`。若仍有未解决家族或跨度冲突，则写入 `status="unsolved"`、`has_skill=null`、`spans=[]` 和 `accepted_span_details=[]` |
+| `aggregated/uncertainty_audit.jsonl` | 随聚合一起写入，仅保留 `idx`、有效采样编号和每次采样原有的跨度标识集合。获选边界不会替换各次采样的原始标注 |
+
+**示例。** 第 4 步的 `project planning` 通过整句检查后，审计文件中该家族的 `outcome="accepted"`，`winner_label_id` 指向 `project planning`。共识文件中同一 `idx` 的 `status="accepted"`、`spans=["project planning"]`。`uncertainty_audit.jsonl` 中第 3、4 次采样的跨度标识仍指向 `planning`。
+
+**匹配原因。** 在 `aggregated/aggregation_audit.jsonl` 中查看 `families[].hard_match.reason`。
+
+| `reason` | 判定与处理 |
+| --- | --- |
+| `family_hard_match` | 唯一候选胜出，`winner_label_id` 记录获选边界，继续整句检查 |
+| `family_split_merge_conflict` | 同一次采样贡献多个家族成员，`conflicting_sample_indexes` 记录冲突编号 |
+| `family_insufficient_overlap_votes` | 没有候选达到 `required_overlap_votes`，即最低支持票数 |
+| `family_boundary_tie` | 达标候选在三项指标上并列第一，`tied_label_ids` 记录并列边界 |
+
+后三种情况均将该家族记为 `unresolved`，整句记为 `unsolved`，自我标注器不发布部分技能。
 
 ### 1.8 生成正式标注与完整决策
 
@@ -390,7 +410,7 @@ threshold = min(0.85, 0.45 + 0.05 × (word_units - 1))
 | 文件                          | 内容                                                                                                                                                                         |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `selected/annotations.json` | `skill-annotation-record-v1` 格式的正式标注。`spans` 是按原句顺序排列的文本列表，不同位置的同名技能保留多次                                                              |
-| `selected/decisions.jsonl`  | `demonstration-record-v1` 格式的完整决策，包含 `status`、`existence_consensus`、`accepted_span_details`、`candidate_spans`、`unresolved_families` 和 `reasons` |
+| `selected/decisions.jsonl`  | 保留共识文件中的逐句决策，并补充版本、数据集标识、记录编号和来源摘要。候选区间与未解决家族可按 `idx` 查询聚合审计中的 `exact_labels` 和 `families` |
 | `selected/summary.json`     | 四类决策的句数、正式正负例数及正式正例的跨度总数                                                                                                                             |
 
 归档示例 `idx=1` 中，`patient-centred` 和 `inclusive` 各得 5 票，均以 `exact_vote` 接受。下面是正式标注中的主要字段。要查回字符位置和票数，可在完整决策中查找同一 `idx` 的 `accepted_span_details`。
@@ -404,110 +424,14 @@ threshold = min(0.85, 0.45 + 0.05 × (word_units - 1))
 }
 ```
 
-### 1.9 运行结果验证
+<a id="19-运行结果验证"></a>
 
-**[code/self_annotator/validator.py](../code/self_annotator/validator.py)**
+#### 运行结果验证
 
-#### Input
+主流程首次生成结果后，[validator.py](../code/self_annotator/validator.py) 自动执行以下检查。
 
-验证需要 `manifest.json`、`selected/summary.json` 和下表中的五份文件。独立验证时使用与运行的标注协议、共识协议和聚合设置一致的配置，默认读取 `config/self_annotator_qwen.json`。
+1. 对照 `manifest.json` 中的文件摘要，核对采样解析结果、共识、不确定性审计、完整决策和正式标注的完整性。
+2. 核对决策数和正式标注数，检查每条决策的句子编号、数据集标识和数据来源。
+3. 根据共识重建完整决策，再从 `accepted` 和 `negative` 决策重建正式标注，逐条核对内容和顺序。
 
-| 清单中的 SHA-256 字段  | 对应文件                               |
-| ---------------------- | -------------------------------------- |
-| `parsed_sha256`      | `parsed/samples.jsonl`               |
-| `consensus_sha256`   | `aggregated/consensus.jsonl`         |
-| `audit_sha256`       | `aggregated/uncertainty_audit.jsonl` |
-| `decisions_sha256`   | `selected/decisions.jsonl`           |
-| `annotations_sha256` | `selected/annotations.json`          |
-
-#### Process
-
-1. 要求运行状态为 `completed` 或 `completed_with_errors`，逐项核对 [records.py](../code/self_annotator/records.py) 定义的五项文件摘要。
-2. 核对决策数与 `selected_count`、正式标注数与 `formal_annotations`。检查每条决策的 `dataset_id`、`record_id` 和 `source_sha256`。
-3. 将共识按 `idx` 排序并补齐身份字段，重建完整决策。再从 `accepted` 和 `negative` 决策重建正式标注，逐条核对字段类型、内容和顺序。
-
-主流程首次生成结果时自动验证。也可对第 1.1 节的示例运行单独执行只读检查。
-
-```powershell
-python .\code\self_annotator\validator.py --run-id self-demo
-```
-
-#### Output
-
-独立验证向终端输出结果，不改动运行文件。假设示例运行的 10 句中有 9 句进入正式标注，输出格式如下，决策文件的摘要已省略。
-
-```json
-{
-  "run_id": "self-demo",
-  "status": "valid",
-  "records": 10,
-  "formal": 9,
-  "dataset_id": "sentence-dataset-0c426247d64c23db",
-  "decisions_sha256": "..."
-}
-```
-
-`valid` 表示清单、共识、决策和正式标注之间一致。评估抽取质量仍需独立的人工标注数据。自我标注阶段不计算 Gold Precision、Recall 或 F1，也不生成向量文件。
-
-## 2. 离线重聚合
-
-### 2.1 复用原始回答
-
-**[code/self_annotator/reaggregate.py](../code/self_annotator/reaggregate.py)**
-
-#### Input
-
-使用 `-ReaggregateFrom` 指定当前格式的原始运行。来源须使用固定五次采样，状态为 `completed` 或 `completed_with_errors`。每个选中 `idx` 都要有完整的五个采样位置，其中可以包含请求失败的样本。
-
-```text
-<source-run>/
-├── manifest.json
-├── prompts/
-│   └── records.json
-└── raw/
-    └── responses.jsonl
-```
-
-#### Process
-
-1. 核对运行类型 `self_annotation`、标注协议、数据集标识、输入摘要及冻结提示词。逐行匹配运行 ID、模型、原句、提示词、采样编号与请求状态。每句采用最后一组回答。
-2. 记录来源清单和原始响应文件的 SHA-256，使用新 Run ID 创建目录。目标目录已存在时拒绝覆盖。
-3. 按当前配置依次重新执行解析、共识聚合和筛选。原有失败样本保持失败，不调用模型。
-4. 再次核对两份来源文件的摘要。如果发生变化就报错，否则写入五项结果摘要与汇总。
-
-下面复用第 1.1 节的 `self-demo`，将结果写入 `self-demo-replay`，然后单独验证派生结果。
-
-```powershell
-.\scripts\self_annotator\run.ps1 -RunId self-demo-replay -ReaggregateFrom .\output\self_annotator\self-demo
-python .\code\self_annotator\validator.py --run-id self-demo-replay
-```
-
-#### Output
-
-```text
-output/self_annotator/<new-run-id>/
-├── raw/
-│   └── source_reference.json
-├── parsed/
-├── aggregated/
-├── selected/
-└── manifest.json
-```
-
-派生清单记录 `run_kind=offline_reaggregation`、`network_called=false` 和 `source_unchanged=true`（成功时）。`settings` 保存来源 Run ID、路径、哈希、数据集标识、输入摘要、选中条数及本次聚合设置。
-
-`raw/source_reference.json` 保存来源引用。原始响应和 Prompt 快照仍保存在原运行中。若需补采失败句子，用原 Run ID 加 `-Resume`。若需再次重聚合，仍指定原始目录。
-
-## 3. 历史运行示例
-
-上文 `idx=1` 的示例来自 `output/self_annotator/self-annotator-0921/`。下表是这次归档运行的实际统计，与前面演示命令使用的 `self-demo` 分开。归档目录采用旧版清单，只供查阅，不能直接用于当前版本的恢复、验证或离线重聚合。
-
-| 阶段 | 归档结果                                                                                                |
-| ---- | ------------------------------------------------------------------------------------------------------- |
-| 采样 | 326 句均为 `complete`，共 1,630 次采样                                                                |
-| 解析 | 1,620 条 `ok`、10 条 `recovered`、0 条 `failed`。10 条恢复均使用 `exact_tag_payload_projection` |
-| 共识 | 230 句 `accepted`、88 句 `negative`、8 句 `unsolved`、0 句 `abstained`                          |
-| 跨度 | 共接受 505 个跨度，其中 504 个来自 `exact_vote`，1 个来自 `family_hard_match`                       |
-| 筛选 | 230 个正例加 88 个负例，共 318 条正式标注。全部 326 条均保留在完整决策中                                |
-
-唯一通过硬匹配的跨度来自 `idx=265`。`additional languages` 和 `additional languages to Danish & English` 各得 2 票，合计覆盖 4 次采样。前者作为锚点时，20 个字符全部被后者覆盖，最终接受 `additional languages`。
+验证通过时返回 `status=valid`，失败时报告具体原因。验证只检查文件完整性和数据一致性，不评价技能抽取的准确性。

@@ -1,0 +1,1 @@
+Type-Related Features (TRFs) are words statistically associated with the presence of Skills in the corpus. <trf_roles> The vector-matched TRFs listed with each example are retrieval cues. They may be absent from the example text and do not establish Skill labels.

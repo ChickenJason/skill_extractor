@@ -4,7 +4,6 @@ from common.io_utils import require
 from common.qwen_runtime import require_credentials
 from common.sampling_lifecycle import sampling_inputs, validate_inputs
 from trf_inference.AskQwen_trf import run_conversation
-from trf_inference.core import template_material
 from trf_interaction.sampling import SamplingBranch, run as run_sampling
 from trf_interaction.voting import vote_samples
 
@@ -24,7 +23,7 @@ def validate_records(records):
 
 def source_inputs(source, limit, manifest):
     records = []
-    for record, _, demos in sampling_inputs(source, limit, manifest, template_material):
+    for record, _, demos in sampling_inputs(source, limit, manifest):
         record["retrieval"] = {"demonstrations": [
             {"sentence": demo["sentence"], "trfs": [{"word": t["word"]} for t in demo["trfs"]]}
             for demo in demos]}
@@ -34,7 +33,7 @@ def source_inputs(source, limit, manifest):
 
 def run(args, **kwargs):
     branch = SamplingBranch(
-        "trf", SAMPLING_LABEL, template_material,
+        "trf", SAMPLING_LABEL,
         source_inputs, validate_records, run_conversation, require_credentials, vote_samples,
     )
     return run_sampling(branch, args, **kwargs)

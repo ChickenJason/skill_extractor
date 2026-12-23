@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from common.failed_responses import format_failure, request_failure
 from common.io_utils import redact_secrets, utc_now
 from common.run_contract import STAGES
 from common.skill_spans import parse_response_with_reconstruction
@@ -39,14 +40,15 @@ def run_conversation(
                 max_tokens=int(generation["max_tokens"]),
             )
         except Exception as error:
+            if not include_audit:
+                return {**request_failure(stage, error, secrets), "prediction": None}
             result["status"] = "request_error"
             result["error"] = {
                 "stage": stage,
                 "type": type(error).__name__,
                 "message": redact_secrets(str(error), secrets or []),
             }
-            if include_audit:
-                result["error"]["attempts"] = getattr(error, "attempts", None)
+            result["error"]["attempts"] = getattr(error, "attempts", None)
             return result
         if include_audit:
             responses[stage] = raw
@@ -58,6 +60,8 @@ def run_conversation(
                 if include_audit:
                     parsed[stage] = {**prediction, "reconstruction": reconstruction}
             except (ValueError, TypeError) as error:
+                if not include_audit:
+                    return {**format_failure(stage, error, raw.get("content"), secrets), "prediction": None}
                 result["status"] = "format_error"
                 result["error"] = {"stage": stage, "type": type(error).__name__, "message": str(error)}
                 return result

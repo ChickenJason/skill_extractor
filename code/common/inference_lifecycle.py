@@ -11,15 +11,15 @@ from common.concurrent_executor import Conversation, Performance, execute_conver
 from common.inference_outputs import (
     attempt_identity, latest_attempts, outputs_intact, same_resume_settings, write_result_artifacts,
 )
-from common.io_utils import atomic_write_json, load_json, resolve_project_path, utc_now, validate_run_id
+from common.io_utils import atomic_write_json, resolve_project_path, sha256_json, utc_now, validate_run_id
 from common.qwen_runtime import apply_resolved_provider, require_resume_provider, resolve_provider
 from common.run_contract import (
-    RUN_SCHEMA, baseline_prompts, bind_checkpoint, checkpoint_identity, prompt_hashes, read_baseline, track_attempts,
+    RUN_SCHEMA, baseline_prompts, bind_checkpoint, checkpoint_identity, inference_inputs, read_baseline, track_attempts,
 )
 from common.skill_spans import PARSER_VERSION
 from demo_retrieval.cli import check_inputs
 from demo_retrieval.core import load_sentences
-from demo_retrieval.ranking import RANKING_RULES, RANKING_VERSION
+from demo_retrieval.ranking import RANKING_RULES
 from self_annotator.config import load_config
 
 
@@ -35,7 +35,10 @@ def parse_inference_args(argv, description, branch):
         "--test-set", dest="query_input",
         help="Test sentence JSON; its embedding is matched by filename",
     )
-    parser.add_argument("--decisions", help="Override automatic latest completed matching self-annotation run")
+    parser.add_argument(
+        "--decisions",
+        help="Self-annotation decisions JSONL, required for direct retrieval",
+    )
     if branch == "trf":
         parser.add_argument("--trf-input")
         parser.add_argument("--trf-embeddings")
@@ -62,7 +65,7 @@ def parse_inference_args(argv, description, branch):
     args = parser.parse_args(argv)
     if args.workers < 1:
         parser.error("--workers must be positive")
-    check_inputs(parser, args, decisions_required=branch == "trf")
+    check_inputs(parser, args, trf_required=branch == "trf")
     return args
 
 
@@ -107,7 +110,7 @@ def _has_explicit_inputs(args, branch):
 
 
 def _check_resume_overrides(project_root, args, branch, manifest, prompts, config, config_path,
-                            *, load_inputs, generate, same_snapshot):
+                            *, load_inputs, generate, same_inputs):
     """Validate explicitly passed CLI overrides without rerunning retrieval when omitted."""
     saved = manifest["settings"]
     saved_retrieval = saved.get("retrieval", {})
@@ -143,11 +146,11 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
             current_queries = load_sentences(resolve_project_path(project_root, raw_query))[:limit]
             frozen_queries = [{"idx": r["idx"], "sentence": r["sentence"]} for r in prompts]
             if current_queries != frozen_queries:
-                raise ValueError("Resume prompts differ. Use a new run-id.")
+                raise ValueError("Resume queries or retrieval evidence differ. Use a new run-id.")
         return
 
     # If the caller explicitly passed input paths on --resume, fill any omitted companion
-    # paths from the saved manifest so full snapshot parity can be verified.
+    # paths from the saved manifest to compare the queries and retrieved evidence.
     saved_inputs = saved.get("inputs", {})
     effective = argparse.Namespace(**vars(args))
     if effective.limit is None:
@@ -182,8 +185,7 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
             current_settings["generation"] = saved["generation"]
     inputs = load_inputs(project_root, effective)
     paths = inputs["paths"]
-    retrieval = {k: inputs["parameters"][k] for k in ("neighbors", "examples", "ranking_rule")}
-    retrieval.update(ranking_version=RANKING_VERSION, tie_break="score_desc, similarity_desc, idx_asc")
+    retrieval = {**inputs["parameters"], **inputs["ranking_metadata"]}
     if branch == "trf":
         retrieval["trf_top_k"] = effective.trf_top_k
     else:
@@ -192,12 +194,12 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
                             retrieval=retrieval)
     if not same_resume_settings(saved, current_settings):
         raise ValueError("Resume settings differ. Use a new run-id.")
-    generated = generate(inputs, effective, None)
-    if not same_snapshot(prompts, generated):
-        raise ValueError("Resume prompts differ. Use a new run-id.")
+    generated = generate(inputs, effective, render=False)
+    if not same_inputs(inference_inputs(prompts), generated):
+        raise ValueError("Resume queries or retrieval evidence differ. Use a new run-id.")
 
 
-def run_inference(project_root, args, branch, *, load_inputs, generate, templates, same_snapshot,
+def run_inference(project_root, args, branch, *, load_inputs, generate, same_inputs,
                   run_conversation, require_credentials, create_client, append_attempt, progress):
     validate_run_id(args.run_id)
     root = project_root / "output" / f"{branch}_inference" / args.run_id
@@ -230,12 +232,9 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, template
             provider = manifest["provider"]["resolved"]
         model = {**model_dict, "provider": provider}
         prompts = baseline_prompts(root, manifest)
-        check_templates = templates(prompts)
-        from common.run_contract import check_template
-        check_template(manifest, check_templates)
         _check_resume_overrides(
             project_root, args, branch, manifest, prompts, config, path,
-            load_inputs=load_inputs, generate=generate, same_snapshot=same_snapshot,
+            load_inputs=load_inputs, generate=generate, same_inputs=same_inputs,
         )
         return execute_inference(
             root, prompts, manifest, workers=args.workers, resume=True,
@@ -253,8 +252,7 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, template
         progress("Loading and validating sentences, decisions, and vectors...")
     inputs = load_inputs(project_root, args)
     paths = inputs["paths"]
-    retrieval = {k: inputs["parameters"][k] for k in ("neighbors", "examples", "ranking_rule")}
-    retrieval.update(ranking_version=RANKING_VERSION, tie_break="score_desc, similarity_desc, idx_asc")
+    retrieval = {**inputs["parameters"], **inputs["ranking_metadata"]}
     if branch == "trf":
         retrieval["trf_top_k"] = args.trf_top_k
     else:
@@ -267,7 +265,7 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, template
         progress(f"Inputs ready: queries={len(inputs['queries'])}, "
                  f"eligible_examples={inputs['eligible_examples']}, {trfs}dimension={inputs['dimension']}")
     prompts, manifest = prepare_inference(
-        root, branch, generate(inputs, args, progress), templates, settings, inputs, model, config,
+        root, branch, generate(inputs, args, progress), settings, inputs, model, config,
         base_url=credentials[1], workers=args.workers,
     )
     return execute_inference(
@@ -293,16 +291,15 @@ def inference_main(argv, label, parse_args, run):
         return 1
 
 
-def prepare_inference(root, branch, generated, templates, settings, inputs, model, config,
+def prepare_inference(root, branch, generated, settings, inputs, model, config,
                       *, base_url=None, workers=1):
-    rendered_templates = templates(generated)
     path = root / "prompts" / "records.json"
     status = "running" if generated else "prepared"
     manifest = {
         "schema_version": RUN_SCHEMA, "mode": "inference", "branch": branch,
         "parser_version": PARSER_VERSION,
         "run_id": root.name, "created_at": utc_now(), "status": status,
-        "settings": settings, **prompt_hashes(rendered_templates, generated),
+        "settings": settings, "input_sha256": sha256_json(inference_inputs(generated)),
         "vector_dimension": inputs["dimension"],
         "eligible_examples": inputs["eligible_examples"],
     }
@@ -377,7 +374,7 @@ def execute_inference(root, prompts, manifest, *, workers, resume=False, credent
         idx = task.record["idx"]
         if attempt["idx"] != idx:
             raise ValueError(f"Unexpected attempt for idx={idx}")
-        attempt.update(attempt_identity(manifest, task.record))
+        attempt.update(attempt_identity(manifest))
         with log.commit(bind_checkpoint(attempt, manifest["config_sha256"])):
             attempts.append(attempt)
             latest[idx] = attempt

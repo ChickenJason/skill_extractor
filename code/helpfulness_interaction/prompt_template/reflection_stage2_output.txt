@@ -1,0 +1,1 @@
+Return only JSON with exactly helpfulness. Rate example IDs 1 through <example_count> exactly once, with items containing exactly example_id (integer), score (integer 1 to 5), and reason (one short sentence of at most <max_reason_words> words), e.g. {"helpfulness":[{"example_id":1,"score":4,"reason":"Relevant skill usage."}]}. No explanation outside reason.

@@ -69,10 +69,12 @@ class QwenSettings:
 
 
 class QwenRequestError(RuntimeError):
-    def __init__(self, message: str, *, attempts: int, retriable: bool) -> None:
+    def __init__(self, message: str, *, attempts: int, retriable: bool,
+                 response_content: str | None = None) -> None:
         super().__init__(message)
         self.attempts = attempts
         self.retriable = retriable
+        self.response_content = response_content
 
 
 def _object_value(value: Any, name: str, default: Any = None) -> Any:
@@ -231,21 +233,27 @@ class QwenClient:
             )
         choice = choices[0]
         message = _object_value(choice, "message")
+        content = _object_value(message, "content")
         refusal = _object_value(message, "refusal")
         if refusal:
+            reason = str(refusal).replace(self._api_key, "<redacted>")
+            reply = content if isinstance(content, str) and content else reason
             raise QwenRequestError(
-                "Chat completion refused: " + str(refusal).replace(self._api_key, "<redacted>"),
+                "Chat completion refused: " + reason,
                 attempts=attempts,
                 retriable=False,
+                response_content=reply.replace(self._api_key, "<redacted>"),
             )
-        content = _object_value(message, "content", "") or ""
         usage = _object_value(response, "usage")
         try:
             usage_value = _usage_value(usage)
         except ValueError as error:
-            raise QwenRequestError(str(error), attempts=attempts, retriable=False) from error
+            raise QwenRequestError(
+                str(error), attempts=attempts, retriable=False,
+                response_content=content.replace(self._api_key, "<redacted>") if isinstance(content, str) else None,
+            ) from error
         return {
-            "content": content,
+            "content": content or "",
             "finish_reason": _object_value(choice, "finish_reason"),
             "latency_ms": latency_ms,
             "attempts": attempts,

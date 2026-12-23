@@ -331,12 +331,10 @@ def test_incremental_workspace_and_no_checkpoint_reload_on_new_run(fixture, monk
                if mixed else reflection_args(roots, "--reflection-rounds", "3"))
     assert not runner.run(options, client_factory=lambda **_: Client())["has_errors"]
     load.assert_not_called()
-    # Nine live messages and a single offline message-layout check per invocation.
-    expected = dict(stage1=4, stage2=4, saved_stage3=1, stage3=3, messages=10)
+    expected = dict(stage1=4, stage2=4, saved_stage3=1, stage3=3, messages=9)
     assert counts == expected
     assert not runner.run(resume_args())["has_errors"]
     load.assert_called_once()
-    expected["messages"] += 1
     assert counts == expected
 
 
@@ -356,7 +354,7 @@ def test_resume_uses_latest_valid_assessment_after_unstructured_replies(fixture,
     assert retry.messages[0] == client.messages[-1]
     assert 'stage1: {"has_skill": true, "skills": ["SQL"]}' in retry.messages[0][1]["content"]
     # Only Stage 1 needs to look back past the latest reply.
-    assert counts == dict(stage1=3, stage2=2, saved_stage3=1, stage3=1, messages=3)
+    assert counts == dict(stage1=3, stage2=2, saved_stage3=1, stage3=1, messages=2)
 
 
 @pytest.mark.parametrize("rounds", [0, 2])

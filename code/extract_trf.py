@@ -10,19 +10,18 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from common.run_contract import RUN_SCHEMA
-from self_annotator.records import annotation_source
 from common.io_utils import (
     atomic_write_json,
     load_json,
+    read_jsonl,
     resolve_project_path,
     sha256_file,
     validate_run_id,
 )
+from common.run_contract import RUN_SCHEMA
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-STATUSES = {"accepted", "negative", "unsolved", "abstained"}
 
 
 def normalize_token(token: str) -> str:
@@ -66,34 +65,22 @@ def validate_sources(value: Any) -> dict[int, str]:
 
 
 def validate_decisions(
-    value: Any, sentences: dict[int, str], source_sha256: str
+    rows: list[dict[str, Any]], sentences: dict[int, str]
 ) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        raise TypeError("Decisions input must be a JSONL sequence")
+    """Match decisions to source sentences and validate accepted span offsets."""
     seen: set[int] = set()
     decisions: list[dict[str, Any]] = []
-    for position, item in enumerate(value):
-        if not isinstance(item, dict):
-            raise TypeError(f"Decision {position} must be an object")
+    for position, item in enumerate(rows):
         idx = item.get("idx")
         if type(idx) is not int or idx not in sentences or idx in seen:
             raise ValueError(f"Decision {position} has a missing, unknown, or duplicate idx: {idx!r}")
         sentence = sentences[idx]
         if item.get("sentence") != sentence:
             raise ValueError(f"Decision sentence differs from source for idx={idx}")
-        if item.get("source_sha256") != source_sha256:
-            raise ValueError(f"Decision source hash differs from input for idx={idx}")
         status = item.get("status")
-        if status not in STATUSES:
-            raise ValueError(f"Unknown decision status for idx={idx}: {status!r}")
-        expected_label = 1 if status == "accepted" else (0 if status == "negative" else None)
-        if item.get("has_skill") != expected_label:
-            raise ValueError(f"Decision label disagrees with status for idx={idx}")
-        details = item.get("accepted_span_details")
+        details = item.get("accepted_span_details", [])
         if not isinstance(details, list) or (status == "accepted" and not details):
             raise ValueError(f"Decision spans are invalid for idx={idx}")
-        if status != "accepted" and details:
-            raise ValueError(f"Non-positive decision has accepted spans for idx={idx}")
         ranges: list[tuple[int, int]] = []
         for span in details:
             if not isinstance(span, dict):
@@ -153,7 +140,7 @@ def extract_trfs(
     num_per_domain: int = 40,
     min_positive_documents: int = 2,
 ) -> dict[str, Any]:
-    """Rank positively associated skill vocabulary by binary MI."""
+    """Rank skill and context words from accepted sentences by binary MI."""
 
     if not math.isfinite(rho) or rho <= 0:
         raise ValueError("rho must be a positive finite number")
@@ -162,7 +149,6 @@ def extract_trfs(
     if type(min_positive_documents) is not int or min_positive_documents < 1:
         raise ValueError("min_positive_documents must be a positive integer")
 
-    skill_vocabulary: set[str] = set()
     all_tokens: Counter[str] = Counter()
     positive_tokens: Counter[str] = Counter()
     all_documents: Counter[str] = Counter()
@@ -174,28 +160,24 @@ def extract_trfs(
         status_counts[status] += 1
         if status not in {"accepted", "negative"}:
             continue
-        positive = status == "accepted"
-        spans = decision["spans"]
         tokens: list[str] = []
-        for raw, start, end in space_tokens(sentences[decision["idx"]]):
+        for raw, _, _ in space_tokens(sentences[decision["idx"]]):
             word = normalize_token(raw)
-            if not word:
-                continue
-            tokens.append(word)
-            if positive and any(start < right and left < end for left, right in spans):
-                skill_vocabulary.add(word)
+            if word:
+                tokens.append(word)
+        unique_words = set(tokens)
         all_tokens.update(tokens)
-        all_documents.update(set(tokens))
-        if positive:
+        all_documents.update(unique_words)
+        if status == "accepted":
             positive_tokens.update(tokens)
-            positive_documents.update(set(tokens))
+            positive_documents.update(unique_words)
 
     labeled_count = status_counts["accepted"] + status_counts["negative"]
     candidates: list[dict[str, Any]] = []
-    for word in skill_vocabulary:
-        count_positive = positive_tokens[word]
+    # The entire positive sentence supplies candidates, including words outside skill spans.
+    for word, count_positive in positive_tokens.items():
         positive_document_count = positive_documents[word]
-        if count_positive == 0 or positive_document_count < min_positive_documents:
+        if positive_document_count < min_positive_documents:
             continue
         ratio = all_tokens[word] / count_positive
         if ratio >= rho:
@@ -239,8 +221,8 @@ def extract_trfs(
             "total_sentences": len(sentences),
             "positive_sentences": status_counts["accepted"],
             "negative_sentences": status_counts["negative"],
-            "excluded_sentences": status_counts["unsolved"] + status_counts["abstained"],
-            "skill_vocabulary_size": len(skill_vocabulary),
+            "excluded_sentences": len(decisions) - labeled_count,
+            "skill_vocabulary_size": len(positive_tokens),
             "eligible_candidates": len(candidates),
         },
         "trfs": selected,
@@ -258,11 +240,11 @@ def run(
 ) -> dict[str, Any]:
     if output_path.resolve() in {input_path.resolve(), decisions_path.resolve()}:
         raise ValueError("Output path must differ from input paths")
-    source_hash = sha256_file(input_path)
-    manifest, rows = annotation_source(decisions_path)
-    decisions_hash = manifest["decisions_sha256"]
+    manifest = load_json(decisions_path.parent.parent / "manifest.json")
+    if manifest.get("status") not in ("completed", "completed_with_errors"):
+        raise ValueError("Expected completed self-annotation decisions")
     sentences = validate_sources(load_json(input_path))
-    decisions = validate_decisions(rows, sentences, source_hash)
+    decisions = validate_decisions(read_jsonl(decisions_path), sentences)
     result = extract_trfs(
         sentences,
         decisions,
@@ -270,11 +252,12 @@ def run(
         num_per_domain=num_per_domain,
         min_positive_documents=min_positive_documents,
     )
+    # Record the files actually used for this extraction, independent of upstream metadata.
     result["inputs"] = {
         "sentences": str(input_path.resolve()),
-        "sentences_sha256": source_hash,
+        "sentences_sha256": sha256_file(input_path),
         "decisions": str(decisions_path.resolve()),
-        "decisions_sha256": decisions_hash,
+        "decisions_sha256": sha256_file(decisions_path),
     }
     if output_path.exists():
         raise FileExistsError(f"TRF output already exists: {output_path}")

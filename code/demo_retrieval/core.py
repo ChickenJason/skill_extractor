@@ -107,7 +107,9 @@ def validate_pseudo_annotation(
     return {"has_skill": expected, "spans": spans}
 
 
-def load_decisions(rows: list[dict[str, Any]], demos: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+def load_decisions(
+    rows: list[dict[str, Any]], demos: list[dict[str, Any]], *, ranking_rule: str = "exact_votes",
+) -> dict[int, dict[str, Any]]:
     sentences = {item["idx"]: item["sentence"] for item in demos}
     decisions: dict[int, dict[str, Any]] = {}
     for item in rows:
@@ -123,10 +125,9 @@ def load_decisions(rows: list[dict[str, Any]], demos: list[dict[str, Any]]) -> d
             pseudo = validate_pseudo_annotation(
                 sentences[idx], status, item.get("accepted_span_details"), idx=idx,
             )
-            decisions[idx] = {
-                "status": status, "score_source": score_decision(item),
-                "pseudo_annotation": pseudo, "raw_decision": item,
-            }
+            decisions[idx] = {"status": status, "pseudo_annotation": pseudo, "raw_decision": item}
+            if ranking_rule == "exact_votes":
+                decisions[idx]["score_source"] = score_decision(item)
         else:
             decisions[idx] = {"status": status, "raw_decision": item}
     if set(decisions) != set(sentences):
@@ -146,8 +147,8 @@ def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") ->
             raise ValueError(
                 f"Query idx={query['idx']} contains a reserved Skill tag in its source sentence"
             )
-    _, rows = annotation_source(paths["decisions"], paths.get("uncertainty_audit"))
-    decisions = load_decisions(rows, demos)
+    _, rows = annotation_source(paths["decisions"])
+    decisions = load_decisions(rows, demos, ranking_rule=ranking_rule)
     if ranking_rule != "exact_votes":
         if "uncertainty_audit" not in paths:
             raise ValueError(f"Ranking rule {ranking_rule} requires an uncertainty audit")
@@ -168,7 +169,7 @@ def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") ->
         {**item, "status": decisions[item["idx"]]["status"],
          "score_source": decisions[item["idx"]]["score_source"],
          "pseudo_annotation": decisions[item["idx"]]["pseudo_annotation"]}
-        for item in demos if decisions[item["idx"]]["status"] in {"accepted", "negative"}
+        for item in demos if "score_source" in decisions[item["idx"]]
     ]
     return {
         "demos": eligible, "queries": queries, "demo_vectors": demo_vectors,

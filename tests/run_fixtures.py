@@ -2,18 +2,22 @@
 
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, sha256_file, sha256_json
 from common.skill_spans import PARSER_VERSION
-from common.run_contract import RUN_SCHEMA, REFLECTION_CHECKPOINT, VOTING_VERSION, checkpoint_identity, prompt_hashes
+from common.run_contract import (
+    RUN_SCHEMA, REFLECTION_CHECKPOINT, VOTING_VERSION, bind_checkpoint, checked_checkpoint,
+    checkpoint_identity, inference_inputs, interaction_input_digest,
+)
 
 
 def header(mode="inference", branch=None, records=()):
-    if mode == "inference" and records and all("retrieval" in row for row in records):
-        if branch == "trf":
-            from trf_inference.core import template_material
-        else:
-            from helpfulness_inference.core import template_material
-        templates = template_material(records)
+    if mode == "inference":
+        metadata = {"input_sha256": sha256_json(inference_inputs(records))}
+    elif mode in ("multi_sample", "self_reflection", "trf_interaction"):
+        metadata = {"input_sha256": interaction_input_digest(records)}
+    elif mode == "bidirectional":
+        from bidirectional_interaction.sources import input_digest
+        metadata = {"input_sha256": input_digest(records)}
     else:
-        templates = "fixture"
+        metadata = {}
     return {
         "schema_version": RUN_SCHEMA, "mode": mode, "run_id": "fixture",
         **({"branch": branch} if branch else {}),
@@ -24,8 +28,27 @@ def header(mode="inference", branch=None, records=()):
             (mode == "self_reflection" and branch == "trf")
             or (mode == "trf_interaction" and branch is None)
         ) else {}),
-        **prompt_hashes(templates, records),
+        **metadata,
     }
+
+
+def use_legacy_prompt_header(root):
+    """Simulate a pre-change run with its original configuration and bound checkpoints."""
+    manifest = load_json(root / "manifest.json")
+    original = manifest["config_sha256"]
+    if manifest["mode"] == "bidirectional":
+        snapshot = load_json(root / "input_snapshot.json")
+        manifest["input_sha256"] = sha256_json(snapshot)
+        prompts = snapshot["records"]
+    else:
+        prompts = read_jsonl(root / "prompts.jsonl")
+    manifest.update(template_sha256="a" * 64, prompts_sha256=sha256_json(prompts))
+    manifest["config_sha256"] = checkpoint_identity(manifest)
+    rows = read_jsonl(root / "checkpoints.jsonl")
+    atomic_write_jsonl(root / "checkpoints.jsonl", [
+        bind_checkpoint(checked_checkpoint(row, original), manifest["config_sha256"]) for row in rows
+    ])
+    atomic_write_json(root / "manifest.json", manifest)
 
 
 def publish_decisions(path, audit=None, **kwargs):

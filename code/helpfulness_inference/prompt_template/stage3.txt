@@ -1,0 +1,5 @@
+Use the earlier Skill-term assessment and the Stage 2 helpfulness scores and reasons to mark Skill spans in the target sentence. Match each rating to its example by example_id. The initial assessment may be revised. Pseudo-labels may be wrong. Use helpfulness as guidance without a hard score cutoff.
+Copy the target sentence character for character. Only insert <skill> and </skill> around exact, contiguous Skill spans. In slash or coordinated phrases, never repeat a shared word to complete an implied skill. Tags must be balanced and cannot be empty, nested, overlapping, or redundant. If there is no Skill, copy the entire sentence unchanged. Verify that removing the tags restores the original text, including spaces before punctuation.
+Return only a JSON object with exactly one field, annotated_sentence, and no explanation.
+<format_examples>
+Target sentence: <sentence_json>

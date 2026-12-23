@@ -7,7 +7,7 @@ from common.io_utils import atomic_write_jsonl, load_json, required_jsonl, sha25
 
 RUN_SCHEMA = 6
 STAGES = ("stage1", "stage2", "stage3")
-VOTING_VERSION = "skill-trf-half-consensus-fallback-v4-iou"
+VOTING_VERSION = "skill-span-consensus-fallback-v6-iou"
 REFLECTION_CHECKPOINT = 2
 
 
@@ -15,7 +15,8 @@ def valid_digest(value):
     return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
 
 
-def require_run(manifest, mode, branch=None):
+def require_run_header(manifest, mode, branch=None):
+    """Validate the run format, branch and provider independently of stored digests."""
     from common.skill_spans import PARSER_VERSION
 
     if (not isinstance(manifest, dict) or manifest.get("mode") != mode
@@ -52,9 +53,11 @@ def require_run(manifest, mode, branch=None):
             or provider.keys() - {"name", "resolved", "api_key", "base_url"}
             or provider.get("resolved") not in ("qwen", "openai")):
         raise ValueError("Missing or invalid resolved provider. Use a new run-id.")
-    for key in ("template_sha256", "prompts_sha256"):
-        if not valid_digest(manifest.get(key)):
-            raise ValueError(f"Missing or invalid {key}. Use a new run-id.")
+    return manifest
+
+
+def require_run(manifest, mode, branch=None):
+    require_run_header(manifest, mode, branch)
     # A run may not have published anything yet. Reject damaged catalogues
     # before even repairing a torn log, compacting a snapshot or calling a model.
     hashes = manifest.get("results_sha256", {})
@@ -69,6 +72,7 @@ def require_run(manifest, mode, branch=None):
 
 def checkpoint_identity(manifest, *, settings_override=None):
     """Only immutable, result-affecting fields belong to a run's checkpoint identity."""
+    # Retain legacy header fields in the identity of already committed checkpoints.
     keys = ("schema_version", "run_id", "mode", "branch", "settings", "sources", "sources_config",
             "input_sha256", "template_sha256", "prompts_sha256", "groups", "retrieval",
             "offline_reaggregation", "reaggregation_source",
@@ -120,12 +124,15 @@ def checked_checkpoint(row, identity, group=""):
 
 
 def publish_result(root, manifest, name, rows):
-    """Publish a projection and keep its digest with the manifest written last."""
+    """Publish data with a digest. Prompt exports are for inspection and reuse."""
     if not isinstance(rows, list):
         rows = list(rows)
-    digest = sha256_json(rows)
     atomic_write_jsonl(root / name, rows)
-    manifest.setdefault("results_sha256", {})[name] = digest
+    hashes = manifest.setdefault("results_sha256", {})
+    if Path(name).name == "prompts.jsonl":
+        hashes.pop(name, None)
+    else:
+        hashes[name] = sha256_json(rows)
 
 
 def published_result(root, manifest, name):
@@ -141,43 +148,37 @@ def read_baseline(root: Path, branch: str):
     return require_run(load_json(root / "manifest.json"), "inference", branch)
 
 
-def baseline_prompts(root: Path, manifest, templates=None):
+def inference_inputs(records):
+    """Keep the query, retrieved evidence and example mapping separate from prompt text."""
+    return [{key: value for key, value in row.items() if key != "prompts"} for row in records]
+
+
+def interaction_input_digest(records):
+    """Bind saved examples, predictions and replies without including prompt wording."""
+    inputs = []
+    for record in records:
+        data = {key: value for key, value in record.items()
+                if key not in ("prompts", "reflection_prefix", "reflection_prompts")}
+        if "trf" in data:
+            data["trf"] = {key: value for key, value in data["trf"].items() if key != "prompts"}
+        for key in ("history", "trf_history"):
+            if key in data:
+                data[key] = [msg for msg in data[key] if msg["role"] == "assistant"]
+        inputs.append(data)
+    return sha256_json(inputs)
+
+
+def check_interaction_inputs(manifest, records):
+    # Older logs remain bound to their original config_sha256 and have no input-only digest.
+    if "input_sha256" in manifest and manifest["input_sha256"] != interaction_input_digest(records):
+        raise ValueError("Frozen input data changed. Use a new run-id.")
+
+
+def baseline_prompts(root: Path, manifest):
     path = root / "prompts" / "records.json"
     if not path.is_file():
         raise ValueError(f"Missing baseline prompt snapshot: {path}")
     records = load_json(path)
-    check_snapshot(manifest, records)
-    if templates is not None:
-        check_template(manifest, templates)
+    if "input_sha256" in manifest and manifest["input_sha256"] != sha256_json(inference_inputs(records)):
+        raise ValueError("Baseline queries or retrieval evidence changed. Use a new run-id.")
     return records
-
-
-def published_prompt_hashes(rows):
-    return {str(r["idx"]): sha256_json(r["prompts"]) for r in rows}
-
-
-def check_published_prompt(manifest, idx, prompts):
-    # Only check selected conversations. Unused or failed queries need no prompts.
-    hashes = manifest.get("published_prompt_hashes")
-    if not isinstance(hashes, dict) or hashes.get(str(idx)) != sha256_json(prompts):
-        raise ValueError(f"Published prompts changed at idx={idx}. Use a new run-id.")
-
-
-def prompt_hashes(templates, prompts):
-    """Hash template content independently of its location and the frozen input data."""
-    return {"template_sha256": sha256_json(templates), "prompts_sha256": sha256_json(prompts)}
-
-
-def check_snapshot(manifest, prompts):
-    if manifest.get("prompts_sha256") != sha256_json(prompts):
-        raise ValueError("Frozen prompts changed. Use a new run-id.")
-
-
-def check_template(manifest, templates):
-    if manifest.get("template_sha256") != sha256_json(templates):
-        raise ValueError("Prompt template changed. Use a new run-id.")
-
-
-def check_prompts(manifest, templates, prompts):
-    check_snapshot(manifest, prompts)
-    check_template(manifest, templates)

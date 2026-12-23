@@ -4,8 +4,8 @@ from pathlib import Path
 
 from common.skill_spans import PARSER_VERSION
 from common.run_contract import (
-    RUN_SCHEMA, STAGES, check_published_prompt, check_snapshot, check_template, checkpoint_identity,
-    prompt_hashes, published_result, read_baseline, require_run,
+    RUN_SCHEMA, STAGES, check_interaction_inputs, checkpoint_identity,
+    interaction_input_digest, published_result, read_baseline, require_run,
 )
 from common.io_utils import atomic_write_json, load_json, require, required_jsonl, resolve_project_path
 from common.qwen_runtime import (
@@ -14,7 +14,7 @@ from common.qwen_runtime import (
 from common.reflection_checkpoints import publish_groups
 from common.reflection_executor import execute_reflections
 from helpfulness_interaction.reflection import (
-    GROUP, template_material, ReflectionState, freeze_prompts,
+    GROUP, ReflectionState, freeze_prompts,
     load_states, run_reflection_step,
 )
 from common.reflection_render import empty_usage
@@ -40,7 +40,6 @@ def source_records(source, limit, rounds, manifest):
         history, examples = [], []
         if eligible and rounds:
             require(idx in prompts and idx in process, f"Missing original conversation idx={idx}")
-            check_published_prompt(manifest, idx, prompts[idx]["prompts"])
             for stage in STAGES:
                 user = prompts[idx]["prompts"][stage]
                 answer = process[idx]["responses"][stage]["content"]
@@ -84,8 +83,7 @@ def prepare(args, project_root, preview, saved_manifest=None):
                 manifest, settings["model"], read_baseline(source_manifest.parent, "helpfulness"),
             )
         records = load_json(root / "input_snapshot.json")["records"]
-        check_snapshot(manifest, records)
-        check_template(manifest, template_material(records, settings["reflection_rounds"]))
+        check_interaction_inputs(manifest, records)
         states = load_states(root, records, settings["reflection_rounds"], manifest)
         publish_groups(root, {GROUP: states}, manifest, recovering=True)
         return root, manifest, states
@@ -104,7 +102,8 @@ def prepare(args, project_root, preview, saved_manifest=None):
                 "reflection_rounds": rounds, "model": model, "generation": generation}
     manifest = {
         "branch": "helpfulness", "mode": "self_reflection", "run_id": args.run_id,
-        "schema_version": RUN_SCHEMA, "parser_version": PARSER_VERSION, **prompt_hashes(template_material(records, rounds), records),
+        "schema_version": RUN_SCHEMA, "parser_version": PARSER_VERSION,
+        "input_sha256": interaction_input_digest(records),
         "settings": settings, "sources": {"helpfulness": {"path": str(source)}},
         "status": "preview" if preview else "prepared",
         "usage_all_attempts": empty_usage(), "usage_requests": [],

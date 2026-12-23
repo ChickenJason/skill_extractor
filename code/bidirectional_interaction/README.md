@@ -1,5 +1,7 @@
 # TRF / Helpfulness 双向交互
 
+首次使用可先看[双向交互说明文档](../../docs/bidirectional_interaction.md)，跟着第 5 句的例子查看双方收到的消息、每轮标注和最终预测。
+
 输入为两个已保存的三阶段 inference 运行。每条有效句子交互 K 轮，双方每轮各独立标注一次，共 2K 次逻辑调用，不含重试。K 默认为 1，必须为正整数。中途答案一致也会完成全部轮次，最后分别发布双方第 K 轮预测。
 
 ## 每轮发送的 8 条消息
@@ -25,7 +27,7 @@
 每个来源的 `manifest.json` 只读一次，从 `settings` 读取模型和生成参数。允许模型、参数和示例不同，两个分支须使用同一模型服务提供方。
 
 - 两边均需 `manifest.json`、`predictions.jsonl`、`statuses.jsonl` 和 `process.jsonl`。原始回答来自 `process.jsonl` 中的 `responses`。
-- TRF 使用 `prompts/records.json`。Helpfulness 使用 `prompts.jsonl`，其中包含根据 Stage 2 实际评分生成的 Stage 3 提示词。带占位符的预览模板无法还原此请求。
+- TRF 使用 `prompts/records.json`。Helpfulness 使用 `prompts.jsonl` 还原实际发送的提示词。新基线通过对话历史读取 Stage 2 评分和理由。旧基线在 Stage 3 重列的内容也按原记录保留。
 - 入选样本的双方原句须逐字符一致。已完成的来源必须具有完整三阶段上下文及合法预测。任一来源未完成的样本标记为 `skipped_source_invalid`，跳过交互。`-Limit` 包含这些跳过项。
 
 在项目根目录先离线预览三条样本。预览无需凭据，冻结第一轮工作区，写入 `output/bidirectional_interaction/.previews/<run-id>/`。`-Limit` 按 `idx` 升序选择前若干条。去掉该参数可预览完整来源。
@@ -50,7 +52,7 @@
 
 Python 入口为 `code/bidirectional_interaction/runner.py` 和同目录的 `preview.py`。参数为 `--run-id`、`--trf-run`、`--helpfulness-run`、`--interaction-rounds`、`--limit`、`--workers`、`--resume` 和 `--no-progress`。预览不接受恢复参数。
 
-新建时会对照双方清单的 `results_sha256` 校验预测、状态和过程文件，并核对用于构造原始问答的提示词。只替换其中一个文件会导致输入校验失败。
+新建时按双方清单的 `results_sha256` 核对预测、状态和过程文件。构造原始问答时直接读取两条基线保存的提示词。双向交互把双方原始问答和复核任务保存到 `input_snapshot.json`。新运行的输入摘要覆盖原句、来源状态、预测及模型回复，不包含用户提示词和复核任务文本。
 
 ## 并发请求
 
@@ -62,7 +64,7 @@ Python 入口为 `code/bidirectional_interaction/runner.py` 和同目录的 `pre
 
 | 文件 | 内容 |
 | --- | --- |
-| `manifest.json` | 模板及提示词校验值、模型配置、来源路径、轮数、输入快照校验值、状态、累计 `usage_summary` 和本次执行的 `performance` |
+| `manifest.json` | 模型配置、来源路径、轮数、输入数据摘要、状态、累计 `usage_summary` 和本次执行的 `performance` |
 | `input_snapshot.json` | 每句每个分支的 `prefix`、`task`、原始预测和来源状态 |
 | `checkpoints.jsonl` | 完整快照，含每句的 `checkpoint_sha256` 及各轮 `source_round`、双方 `workspace`、回复、预测、错误及 `usage_attempts` |
 | `checkpoint_updates.jsonl` | 最近快照之后的增量日志，记录后续轮次的两份工作区或单个分支的一次尝试，合并成功后清除 |
@@ -89,7 +91,11 @@ Workers 不参与恢复时的参数校验。可在串行与并发间切换，以
 .\scripts\bidirectional_interaction\run.ps1 -RunId bidirectional-workspace-r3 -Resume -Workers 2
 ```
 
-恢复时先核对运行、分支配置、历史消息的角色与顺序、任务及工作区模板、冻结快照。模板或轮数变化时须使用新 Run ID。正式断点与增量日志逐条核对 `checkpoint_sha256`，再检查当前轮位置、待执行分支的工作区和已完成分支的预测。恢复用量汇总时一并核对历史预测的跨度及各次用量，无需重新解析历史回复。所有检查通过后才修复输出并继续。原始来源可移走，若来源清单仍在则核对服务提供方。已全部完成的运行无需凭据。
+恢复时核对运行、分支配置、轮数和输入数据。重试直接使用快照中的 `prefix`、`task` 和断点中的 `workspace`，不重新生成或比对提示词。下一轮的 `workspace` 根据上一轮双方的预测生成。更改轮数须使用新 Run ID。
+
+旧运行的输入摘要包含提示词，无法单独核对输入数据。恢复时保留旧清单及断点的归属校验，跳过这项混合摘要的比对。
+
+正式断点与增量日志逐条核对 `checkpoint_sha256`，再检查当前轮位置、待执行分支的工作区和已完成分支的预测。恢复用量汇总时一并核对历史预测的跨度及各次用量，无需重新解析历史回复。所有检查通过后才修复输出并继续。原始来源可移走，若来源清单仍在则核对模型服务商。已全部完成的运行无需凭据。
 
 预览正常结束返回 0。任一来源无效时摘要仍会标明 `has_errors=true`。正式运行存在失败、未完成或来源无效样本时返回非零退出码。
 

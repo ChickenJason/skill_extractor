@@ -18,7 +18,7 @@ if str(CODE_ROOT) not in sys.path:
 from common.checkpoint_log import CheckpointLog  # noqa: E402
 from common.concurrent_executor import Performance  # noqa: E402
 from common.run_contract import (  # noqa: E402
-    RUN_SCHEMA, check_identity, check_prompts, checkpoint_identity, prompt_hashes, publish_result, require_run, track_progress,
+    RUN_SCHEMA, check_identity, checkpoint_identity, publish_result, require_run, track_progress,
 )
 from common.io_utils import (  # noqa: E402
     atomic_write_json, atomic_write_jsonl, indexed, load_json, redact_secrets, require,
@@ -63,10 +63,6 @@ def parse_args(argv=None):
     return args
 
 
-def _template_material():
-    return render_messages({"sentence": "<target>", "predictions": {"trf": [], "helpfulness": None}})
-
-
 def _render_prompts(records):
     return [{"idx": r["idx"], "messages": render_messages(r) if has_prediction(r) else []}
             for r in records]
@@ -87,7 +83,7 @@ def _new_run(root, args, preview):
         "schema_version": RUN_SCHEMA, "mode": "fusion", "run_id": args.run_id,
         "parser_version": PARSER_VERSION,
         "sources_config": str(config), "sources": sources, "settings": settings,
-        "input_sha256": sha256_json(snapshot), **prompt_hashes(_template_material(), prompts),
+        "input_sha256": sha256_json(snapshot),
         "created_at": utc_now(), "status": "preview" if preview else "prepared",
         "planned_logical_calls": sum(bool(p["messages"]) for p in prompts),
     }
@@ -122,9 +118,13 @@ def _resume(root, args):
     records = snapshot["records"]
     by_idx = indexed(records, "Frozen inputs")
     prompts = required_jsonl(root, "prompts.jsonl")
-    check_prompts(manifest, _template_material(), list(prompts.values()))
-    require(_render_prompts(records) == list(prompts.values()), "Fusion prompts changed. Use a new run-id.")
     require(by_idx.keys() == prompts.keys(), "Prompt queries differ")
+    for idx, record in by_idx.items():
+        messages = prompts[idx].get("messages")
+        require(isinstance(messages, list) and bool(messages) == has_prediction(record)
+                and all(isinstance(msg, dict) and isinstance(msg.get("role"), str)
+                        and isinstance(msg.get("content"), str) for msg in messages),
+                f"Missing or invalid messages idx={idx}")
     states = checkpoints.load(root, by_idx, manifest["config_sha256"])
     return manifest, records, prompts, states
 

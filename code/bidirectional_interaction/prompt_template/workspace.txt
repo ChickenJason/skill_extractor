@@ -1,0 +1,12 @@
+Interaction Workspace
+
+Current interaction round: <round_number> of <total_rounds>
+Prediction source round: <source>
+
+<origin>
+
+Your previous prediction (<branch>):
+<answer>
+
+Other branch's previous prediction (<peer>):
+<peer_answer>

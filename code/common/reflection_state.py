@@ -12,16 +12,6 @@ def workspace_line(stage, payload):
     return f"{stage}: {json.dumps(payload, ensure_ascii=False, sort_keys=True)}"
 
 
-def reflection_material(tasks, stage2):
-    """Include the dynamic workspace and message roles when reflection is scheduled."""
-    if not tasks:
-        return []
-    payloads = ({"has_skill": True, "skills": ["SQL"]}, stage2,
-                {"annotated_sentence": "Use <skill>SQL</skill>."})
-    workspace = "\n".join(workspace_line(stage, payload) for stage, payload in zip(STAGES, payloads))
-    return [tasks, render_reflection_messages("<prefix>", workspace, "<task>")]
-
-
 def validate_reflection_metadata(manifest, *, mixed=False):
     """Check what the next write will use. Historical usage entries are append-only."""
     usage = manifest.get("reflection_usage") if mixed else manifest
@@ -60,7 +50,8 @@ def _stage3_payload(content):
 class ThreeStageReflection:
     """Stage progression depends only on committed responses and frozen tasks."""
 
-    def __init__(self, record, rounds, checkpoint, *, scheduled, baseline, history_key, read_stage2):
+    def __init__(self, record, rounds, checkpoint, *, scheduled, baseline, history_key, read_stage2,
+                 read_baseline_stage2=None):
         self.record, self.rounds = record, rounds
         self.scheduled = scheduled
         self.responses, self.stage3_prompts = [], []
@@ -88,9 +79,9 @@ class ThreeStageReflection:
             self._restore(checkpoint)
         self._workspace_lines = {}
         if self.has_pending():
-            self._initialize_workspace(record[history_key], read_stage2)
+            self._initialize_workspace(record[history_key], read_stage2, read_baseline_stage2)
 
-    def _initialize_workspace(self, history, read_stage2):
+    def _initialize_workspace(self, history, read_stage2, read_baseline_stage2):
         """Read each stage's latest usable reply once, only at startup or resume."""
         parsers = (_stage1_payload, read_stage2, _stage3_payload)
         for offset, (stage, parser) in enumerate(zip(STAGES, parsers)):
@@ -102,6 +93,8 @@ class ThreeStageReflection:
                     # Never send stale cues in place of a damaged Stage 2 checkpoint.
                     raise ValueError("Invalid saved Stage 2 response")
             else:
+                if stage == "stage2" and read_baseline_stage2 is not None:
+                    parser = read_baseline_stage2
                 payload = parser(history[2 * offset + 1]["content"])
             self._update_workspace(stage, payload)
 
@@ -111,7 +104,6 @@ class ThreeStageReflection:
 
     def _restore(self, checkpoint):
         record, rounds = self.record, self.rounds
-        tasks = record["reflection_prompts"]
         require(set(checkpoint) == {"idx", "responses", "stage3_prompts", "status", "error", "prediction"}
                 and checkpoint["idx"] == record["idx"], "Invalid reflection checkpoint fields")
         self.responses = checkpoint["responses"]
@@ -120,10 +112,8 @@ class ThreeStageReflection:
         self.stage3_prompts = checkpoint["stage3_prompts"]
         completed_stage2 = (len(self.responses) + 1) // 3
         require(isinstance(self.stage3_prompts, list) and len(self.stage3_prompts) == completed_stage2
-                and self.stage3_prompts == [
-                    row["stage3"] for row in tasks[:completed_stage2]
-                ],
-                "Missing or inconsistent saved Stage 3 prompt for completed Stage 2")
+                and all(isinstance(text, str) and text.strip() for text in self.stage3_prompts),
+                "Missing saved Stage 3 prompt for completed Stage 2")
         baseline = self.prediction
         self.status, self.prediction = checkpoint["status"], checkpoint["prediction"]
         self.error = checkpoint["error"]

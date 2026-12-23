@@ -4,22 +4,22 @@ from collections import Counter
 
 from common.checkpoint_log import CheckpointLog, UPDATES, replay_updates
 from common.concurrent_executor import Conversation, Performance, execute_conversations
+from common.failed_responses import FailedResponses
 from common.io_utils import atomic_write_json, atomic_write_jsonl, indexed, read_jsonl, require
 from common.qwen_runtime import create_client
 from common.run_contract import (
-    STAGES, baseline_prompts, bind_checkpoint, check_identity, check_template, checked_checkpoint,
+    STAGES, baseline_prompts, bind_checkpoint, check_identity, checked_checkpoint,
     publish_result, published_result, track_progress,
 )
 
 GROUP = "multi_sample_all"
 
 
-def sampling_inputs(source, limit, manifest, templates):
+def sampling_inputs(source, limit, manifest):
     """Read verified baseline files once. Each branch keeps only its own evidence."""
     predictions = published_result(source, manifest, "predictions.jsonl")
     statuses = published_result(source, manifest, "statuses.jsonl")
     snapshot = baseline_prompts(source, manifest)
-    check_template(manifest, templates(snapshot))
     prompts = indexed(snapshot, "Baseline prompts")
     for idx in sorted(predictions)[:limit]:
         require(idx in prompts and idx in statuses, f"Missing baseline source record idx={idx}")
@@ -209,6 +209,7 @@ def execute_sampling(branch, root, manifest, records, states, *, preview, client
             )
 
         log = CheckpointLog(root)
+        failures = FailedResponses(root, manifest)
         performance = Performance(workers)
         manifest["status"] = "running"
         manifest["performance"] = {**performance.snapshot(), **log.metrics()}
@@ -218,7 +219,9 @@ def execute_sampling(branch, root, manifest, records, states, *, preview, client
 
         def commit(task, result):
             idx, number = task.record["idx"], task.sample_id
-            slot = {"idx": idx, "sample_id": number, **result}
+            failures.record(GROUP, task.record, result, sample_id=number)
+            slot = {"idx": idx, "sample_id": number, "status": result["status"],
+                    "prediction": result["prediction"], "error": result["error"]}
             with log.commit(bind_checkpoint(slot, manifest["config_sha256"], GROUP)):
                 states[idx][number - 1] = slot
                 remaining[idx] -= 1

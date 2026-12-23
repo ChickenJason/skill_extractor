@@ -1,0 +1,1 @@
+A TRF may be a Skill itself, part of a longer Skill expression, or a context word indicating that a Skill is more likely to occur nearby.

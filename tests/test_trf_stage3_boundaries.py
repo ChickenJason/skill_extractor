@@ -8,15 +8,31 @@ from tests.test_trf_interaction import fixture, load_json, mutate_json, Client, 
 from tests.test_trf_sampling import sampling_fixture, args, resume_args, SamplingClient
 from tests.test_trf_reflection import reflection_args, ReflectionClient
 from tests.test_trf_consensus_voting import file_hashes
-from common.skill_prompts import TRF_STAGE3_BOUNDARY_GUIDANCE
+from common.io_utils import read_jsonl
+from common.skill_prompts import (
+    TRF_EXAMPLE_GUIDANCE, TRF_REVIEW_GUIDANCE, TRF_ROLES, TRF_STAGE2_SELECTION,
+    TRF_STAGE3_BOUNDARY_GUIDANCE,
+)
 from common.qwen_client import QwenRequestError
+from bidirectional_interaction.prompts import build_task
+from fusion_agent.prompts import render_messages
 from trf_inference import core as inference
-from trf_interaction import core, runner, reflection
+from trf_interaction import core, runner, reflection, sources
 
 
 def test_normal_inference_guidance_and_literal_output_contract():
     sentence = "Experience in project planning is required."
     prompts = inference.build_prompts({"idx": 0, "sentence": sentence}, {"demonstrations": []})
+    assert "TRF" not in prompts["stage1"]
+    assert "a Skill itself, part of a longer Skill expression" in prompts["stage2"]
+    assert "a Skill is more likely to occur nearby" in prompts["stage2"]
+    assert "absent from the example text" in prompts["stage2"]
+    assert "Copy each selected word exactly as written in the target" in prompts["stage2"]
+    assert '{"trfs":[]}' in prompts["stage2"]
+    assert "the word itself and nearby phrases" in prompts["stage3"]
+    assert "Do not tag a word solely because it is a TRF" in prompts["stage3"]
+    assert "even if no TRF was identified" in prompts["stage3"]
+    assert 'Mark only "project management"' in prompts["stage3"]
     assert prompts["stage3"].count(TRF_STAGE3_BOUNDARY_GUIDANCE.strip()) == 1
     assert "object, domain, tool, or method" in prompts["stage3"]
     assert "not verified skill boundaries" in prompts["stage3"]
@@ -29,16 +45,30 @@ def test_normal_inference_guidance_and_literal_output_contract():
         assert TRF_STAGE3_BOUNDARY_GUIDANCE.strip() not in prompts[stage]
 
 
+def test_trf_review_guidance_is_scoped_to_the_expert(fixture):
+    _, roots = fixture
+    record = sources.freeze_sources(roots["trf"], roots["helpfulness"])["records"][0]
+    for variant in ("evidence", "evidence_answer"):
+        task = core.build_stage4_prompt(record, variant)
+        assert TRF_ROLES in task and TRF_REVIEW_GUIDANCE in task
+    trf = build_task("trf", record["sentence"])
+    peer = build_task("helpfulness", record["sentence"])
+    assert TRF_ROLES in trf and TRF_REVIEW_GUIDANCE in trf
+    assert TRF_ROLES not in peer and TRF_REVIEW_GUIDANCE not in peer
+    system, workspace, task = render_messages({
+        "sentence": record["sentence"], "predictions": {"trf": [], "helpfulness": []},
+    })
+    assert TRF_ROLES in system["content"]
+    assert TRF_ROLES not in workspace["content"] and TRF_ROLES not in task["content"]
+
+
 @pytest.mark.parametrize("already_present", [False, True])
-def test_sampling_checks_and_copies_source_without_rewriting(sampling_fixture, monkeypatch, already_present):
+def test_sampling_copies_source_without_rewriting(sampling_fixture, already_present):
     _, roots = sampling_fixture
     source = roots["trf"]
     path = source / "prompts/records.json"
     if not already_present:
         mutate_json(path, lambda rows: rows[0]["prompts"].update(stage3="Unverified text"))
-        with pytest.raises(ValueError, match="Frozen prompts changed"):
-            runner.run(args(roots, "--samples", "1"), preview=True)
-        return
     saved = load_json(path)[0]["prompts"]
     source_before = file_hashes(source)
     client = SamplingClient({3: QwenRequestError("failure", attempts=1, retriable=True)})
@@ -46,15 +76,18 @@ def test_sampling_checks_and_copies_source_without_rewriting(sampling_fixture, m
     snapshot = Path(result["run_root"]) / "input_snapshot.json"
     actual = load_json(snapshot)["records"][0]["prompts"]
     assert actual["stage1"] == saved["stage1"] and actual["stage2"] == saved["stage2"]
-    assert actual["stage3"].count(TRF_STAGE3_BOUNDARY_GUIDANCE.strip()) == 1
+    assert TRF_STAGE2_SELECTION in client.messages[1][-1]["content"]
+    assert actual["stage3"].count(TRF_STAGE3_BOUNDARY_GUIDANCE.strip()) == int(already_present)
     assert actual["stage3"] == saved["stage3"]
     assert client.messages[-1][-1]["content"] == actual["stage3"]
     assert file_hashes(source) == source_before
+    if not already_present:
+        mutate_json(snapshot, lambda data: data["records"][0]["prompts"].update(stage3="Saved retry task"))
     frozen = snapshot.read_bytes()
     path.unlink()
     retry = SamplingClient()
     runner.run(resume_args(), client_factory=lambda **_: retry)
-    assert retry.messages[-1][-1]["content"] == actual["stage3"]
+    assert retry.messages[-1][-1]["content"] == (actual["stage3"] if already_present else "Saved retry task")
     assert snapshot.read_bytes() == frozen
 
 
@@ -75,7 +108,9 @@ def test_every_reflection_round_uses_guidance_and_keeps_original_history(fixture
     root = Path(result["run_root"])
     frozen = load_json(root / "input_snapshot.json")["records"][0]
     prefix = frozen["reflection_prefix"]
+    assert TRF_EXAMPLE_GUIDANCE in prefix
     for prompts in frozen["reflection_prompts"]:
+        assert TRF_STAGE2_SELECTION in prompts["stage2"]
         assert prompts["stage3"].count(TRF_STAGE3_BOUNDARY_GUIDANCE.strip()) == 1
         assert "Target sentence:" not in prompts["stage3"]
         assert prompts["stage3"].count("Return only") == 1
@@ -95,47 +130,52 @@ def test_every_reflection_round_uses_guidance_and_keeps_original_history(fixture
             frozen["reflection_prompts"][1]["stage3"],
         )
     assert file_hashes(roots["trf"]) == source_before
+    # The committed Stage 3 task takes precedence over the original snapshot.
+    mutate_json(root / "input_snapshot.json", lambda data:
+                data["records"][0]["reflection_prompts"][0].update(stage3="Changed snapshot task"))
     retry = ReflectionClient()
     runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]), client_factory=lambda **_: retry)
     assert retry.messages[0] == client.messages[-1]
     for position in (0, 3):
         assert retry.messages[position][-1]["content"] == frozen["reflection_prompts"][position // 3]["stage3"]
     manifest = load_json(root / "manifest.json")
-    assert len(manifest["template_sha256"]) == 64
+    assert not {"template_sha256", "prompts_sha256"} & manifest.keys()
 
 
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("renderer", ["build_reflection_prefix", "build_reflection_prompts"])
-def test_reflection_rejects_template_changes_before_writes(fixture, monkeypatch, mixed, renderer):
+def test_reflection_reuses_saved_prompts_after_template_changes(fixture, monkeypatch, mixed, renderer):
     _, roots = fixture
     options = mixed_args(roots, "--limit", "1") if mixed else reflection_args(roots)
     result = runner.run(options, client_factory=lambda **_: Client() if mixed else ReflectionClient())
     root = Path(result["run_root"])
-    before = file_hashes(root)
-    original = getattr(reflection, renderer)
-    def changed(*args):
-        value = original(*args)
-        if isinstance(value, str):
-            return value + " updated"
-        return {**value, "stage3": value["stage3"] + " updated"}
-    monkeypatch.setattr(reflection, renderer, changed)
+    snapshot = root / "input_snapshot.json"
+    before = snapshot.read_bytes()
+    monkeypatch.setattr(reflection, renderer, lambda *_: pytest.fail("Unexpected re-render"))
     monkeypatch.setattr(runner, "require_credentials", lambda *a, **kw: pytest.fail("No calls"))
-    with pytest.raises(ValueError, match="new run-id"):
-        runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]))
-    assert file_hashes(root) == before
+    runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]))
+    assert snapshot.read_bytes() == before
 
 
-def test_evidence_resume_checks_only_active_templates(fixture, monkeypatch):
+def test_evidence_resume_does_not_check_live_templates(fixture, monkeypatch):
     _, roots = fixture
     options = mixed_args(roots, "--variant", "evidence", "--scope", "all", "--limit", "1")
-    result = runner.run(options, client_factory=lambda **_: Client())
+    client = Client({1: QwenRequestError("failure", attempts=1, retriable=True)})
+    result = runner.run(options, client_factory=lambda **_: client)
     root = Path(result["run_root"])
+    manifest = load_json(root / "manifest.json")
+    assert not {"template_sha256", "prompts_sha256"} & manifest.keys()
+    assert "evidence_all/prompts.jsonl" not in manifest["results_sha256"]
+    path = root / "evidence_all/prompts/records.json"
+    mutate_json(path, lambda rows: rows[0]["messages"][-1].update(content="Saved evidence task"))
+    before = path.read_bytes()
+    monkeypatch.setattr(core, "build_stage4_prompt", lambda *_: pytest.fail("Unexpected re-render"))
+    retry = Client()
     resume = runner.parse_args(["--run-id", "experiment", "--resume"])
-    monkeypatch.setattr(reflection, "build_reflection_prefix", lambda r: "unrelated")
-    runner.run(resume)
-    before = file_hashes(root)
-    original = core.build_stage4_prompt
-    monkeypatch.setattr(core, "build_stage4_prompt", lambda *a: original(*a) + " changed")
-    with pytest.raises(ValueError, match="new run-id"):
-        runner.run(resume)
-    assert file_hashes(root) == before
+    assert not runner.run(resume, client_factory=lambda **_: retry)["has_errors"]
+    assert len(retry.messages) == 1
+    assert retry.messages[0][:-1] == client.messages[0][:-1]
+    assert retry.messages[0][-1]["content"] == "Saved evidence task"
+    exported = read_jsonl(root / "evidence_all/prompts.jsonl")
+    assert exported[0]["prompts"]["stage4"] == retry.messages[0][-1]["content"]
+    assert path.read_bytes() == before

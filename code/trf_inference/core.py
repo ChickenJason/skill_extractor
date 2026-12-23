@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from common.io_utils import load_json
-from common.skill_prompts import build_skill_terms_stage1_prompt, TRF_STAGE3_BOUNDARY_GUIDANCE
+from common.prompt_templates import render_template
+from common.skill_prompts import (
+    NO_EXAMPLES, TRF_EXAMPLE_GUIDANCE, TRF_STAGE2_SELECTION, TRF_STAGE3_BOUNDARY_GUIDANCE,
+    build_skill_terms_stage1_prompt,
+)
 from demo_retrieval.core import load_embeddings
 from demo_retrieval.ranking import cosine
 from embedding.embed_trfs import validate_trfs
@@ -51,36 +55,18 @@ def build_prompts(query: dict[str, Any], evidence: dict[str, Any]) -> dict[str, 
     sentence = json.dumps(query["sentence"], ensure_ascii=False)
     stage1 = build_skill_terms_stage1_prompt(query["sentence"])
     examples = "\n".join(
-        f"Example {position}: {json.dumps(demo['sentence'], ensure_ascii=False)}\n"
-        f"TRFs: {json.dumps([item['word'] for item in demo['trfs']], ensure_ascii=False)}"
+        render_template(
+            __file__, "stage2_example", number=position,
+            sentence_json=json.dumps(demo["sentence"], ensure_ascii=False),
+            trfs_json=json.dumps([item["word"] for item in demo["trfs"]], ensure_ascii=False),
+        )
         for position, demo in enumerate(evidence["demonstrations"], start=1)
     )
-    stage2 = (
-        "TRFs are corpus-level terms related to Skill extraction. Based on the example "
-        "sentences and their vector-matched TRFs, infer relevant TRFs for the target sentence. "
-        "These TRFs are retrieval cues, not verified Skill spans or ground-truth annotations. "
-        "Return only a JSON object: {\"trfs\": [\"term\", ...]}. An empty list is allowed.\n"
-        f"Target sentence: {sentence}\n"
-        f"{examples if examples else 'No examples are available.'}"
+    stage2 = render_template(
+        __file__, "stage2", example_guidance=TRF_EXAMPLE_GUIDANCE,
+        selection=TRF_STAGE2_SELECTION, sentence_json=sentence, examples=examples or NO_EXAMPLES,
     )
-    stage3 = TRF_STAGE3_BOUNDARY_GUIDANCE + (
-        "Using the earlier Skill-term assessment and inferred TRFs, mark only Skill "
-        "spans in the target sentence. Copy the target sentence character for character "
-        "and only insert <skill> immediately before each Skill span and </skill> "
-        "immediately after it. Preserve every space, punctuation mark, letter case, "
-        "and other character exactly; do not rewrite or infer text. Tags must be "
-        "balanced and cannot be empty, nested, overlapping, or redundant. "
-        "If there is no Skill, copy the entire sentence unchanged. "
-        "Before answering, remove the tags mentally and confirm the result is "
-        "identical to the target sentence. Return only a JSON object with exactly "
-        "one field, annotated_sentence, and no explanation. "
-        "Positive example: {\"annotated_sentence\":\"Use <skill>SQL</skill> .\"}. "
-        "Negative example: {\"annotated_sentence\":\"No explicit skill .\"}.\n"
-        f"Target sentence: {sentence}"
+    stage3 = render_template(
+        __file__, "stage3", boundary_guidance=TRF_STAGE3_BOUNDARY_GUIDANCE, sentence_json=sentence,
     )
     return {"stage1": stage1, "stage2": stage2, "stage3": stage3}
-
-
-def template_material(records):
-    """Use only layouts present in this experiment."""
-    return [build_prompts(row, row["retrieval"]) for row in records]

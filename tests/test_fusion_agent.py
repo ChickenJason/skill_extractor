@@ -15,7 +15,7 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header, publish_results
+from tests.run_fixtures import header, publish_results, use_legacy_prompt_header
 from common.skill_spans import PARSER_VERSION
 from common.run_contract import RUN_SCHEMA
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
@@ -140,7 +140,7 @@ class FusionTests(unittest.TestCase):
         root = self.root.parent / ".previews/one"
         manifest = load_json(root / "manifest.json")
         self.assertEqual(manifest["schema_version"], RUN_SCHEMA)
-        self.assertEqual(len(manifest["template_sha256"]), 64)
+        self.assertTrue({"template_sha256", "prompts_sha256"}.isdisjoint(manifest))
         self.assertEqual(load_json(root / "input_snapshot.json")["schema_version"], RUN_SCHEMA)
         self.assertEqual(set(manifest["sources"]), set(self.paths))
         self.assertEqual(record["source_statuses"], {"trf": "complete", "helpfulness": "complete"})
@@ -398,20 +398,34 @@ class FusionTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.run_agent()
 
-    def test_changed_fusion_template_stops_before_checkpoint_repair(self):
-        from fusion_agent import prompts
-
-        self.run_agent()
-        self.credentials.reset_mock()
-        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
-        for field in ("ROLE", "LEGEND", "TASK"):
-            with self.subTest(field=field), patch.object(prompts, field, "changed"):
-                with self.assertRaisesRegex(ValueError, "new run-id"):
-                    self.run_agent("--resume")
+    def test_resume_uses_saved_messages_without_rendering_templates(self):
+        self.client.chat.side_effect = [RuntimeError("retry"), response()]
+        self.assertTrue(self.run_agent()["has_errors"])
+        path = self.root / "prompts.jsonl"
+        prompts = read_jsonl(path)
+        prompts[0]["messages"][-1]["content"] = "Saved adjudication task"
+        atomic_write_jsonl(path, prompts)
+        with patch.object(runner, "render_messages", side_effect=AssertionError("Unexpected render")):
+            self.assertFalse(self.run_agent("--resume")["has_errors"])
+            self.credentials.reset_mock()
+            self.assertFalse(self.run_agent("--resume")["has_errors"])
         self.credentials.assert_not_called()
-        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+        self.assertEqual(self.client.chat.call_count, 2)
+        self.assertEqual(self.client.chat.call_args.args[0], prompts[0]["messages"])
+        self.assertEqual(read_jsonl(path), prompts)
 
-    def test_frozen_messages_inputs_identity_and_settings_cannot_drift(self):
+    def test_legacy_template_metadata_does_not_block_retry(self):
+        self.client.chat.side_effect = [RuntimeError("retry"), response()]
+        self.run_agent()
+        use_legacy_prompt_header(self.root)
+        path = self.root / "prompts.jsonl"
+        prompts = read_jsonl(path)
+        prompts[0]["messages"][0]["content"] = "Revised instructions"
+        atomic_write_jsonl(path, prompts)
+        self.assertFalse(self.run_agent("--resume")["has_errors"])
+        self.assertEqual(self.client.chat.call_args.args[0], prompts[0]["messages"])
+
+    def test_resume_requires_messages_input_data_and_matching_configuration(self):
         self.run_agent()
         for flag, value in [("--model", "other"), ("--temperature", "0.1"),
                             ("--max-tokens", "888"), ("--limit", "2")]:
@@ -419,7 +433,7 @@ class FusionTests(unittest.TestCase):
                 self.run_agent("--resume", flag, value)
         manifest_path = self.root / "manifest.json"
         original = load_json(manifest_path)
-        for field in ("template_sha256", "parser_version", "schema_version", "settings"):
+        for field in ("input_sha256", "parser_version", "schema_version", "settings"):
             data = deepcopy(original)
             data[field] = "modified"
             atomic_write_json(manifest_path, data)
@@ -428,7 +442,7 @@ class FusionTests(unittest.TestCase):
         atomic_write_json(manifest_path, original)
         prompts = read_jsonl(self.root / "prompts.jsonl")
         atomic_write_jsonl(self.root / "prompts.jsonl", [{"idx": 1, "messages": []}])
-        with self.assertRaisesRegex(ValueError, "Frozen prompts changed"):
+        with self.assertRaisesRegex(ValueError, "Missing or invalid messages"):
             self.run_agent("--resume")
         atomic_write_jsonl(self.root / "prompts.jsonl", prompts)
         atomic_write_json(self.root / "input_snapshot.json", {"records": []})
@@ -510,29 +524,50 @@ class FusionTests(unittest.TestCase):
                 atomic_write_json(path, saved)
         self.credentials.assert_not_called()
 
-    def test_replaced_expert_results_are_rejected_before_freezing(self):
+    def test_new_run_ignores_missing_or_malformed_source_digests(self):
+        for branch, directory in self.paths.items():
+            path = self.project / directory / "manifest.json"
+            manifest = load_json(path)
+            if branch == "trf":
+                manifest.pop("config_sha256")
+                manifest.pop("results_sha256")
+                manifest["settings"]["model"]["name"] = "current-model"
+            else:
+                manifest.update(config_sha256="stale", results_sha256=["invalid"])
+            atomic_write_json(path, manifest)
+        self.run_agent()
+        self.assertEqual(self.factory.call_args.kwargs["settings"].chat_model, "current-model")
+        record, = load_json(self.root / "input_snapshot.json")["records"]
+        self.assertEqual(record["predictions"], {
+            "trf": prediction(FIRST)["spans"], "helpfulness": prediction(SECOND)["spans"],
+        })
+
+    def test_freezes_current_predictions_and_statuses_despite_stale_source_digests(self):
         for mode in ("inference", "multi_sample", "self_reflection", "bidirectional"):
-            for name in ("predictions.jsonl", "statuses.jsonl"):
-                with self.subTest(mode=mode, name=name):
-                    self.baselines([prediction(FIRST)], [prediction(SECOND)])
-                    root = self.project / self.paths["trf"]
-                    directory = root
-                    if mode == "bidirectional":
-                        root = self.interaction([prediction(FIRST)], [prediction(SECOND)])
-                        directory = root / "trf" if name == "predictions.jsonl" else root
-                    elif mode != "inference":
-                        root = self.enhanced("trf", mode, [prediction(FIRST)])
-                        directory = root / (mode + "_all")
-                    self.configure("trf", root)
-                    row, = read_jsonl(directory / name)
-                    if name == "predictions.jsonl":
-                        row["prediction"] = prediction(SECOND)
-                    else:
-                        row["error"] = None
-                    atomic_write_jsonl(directory / name, [row])
-                    with self.assertRaisesRegex(ValueError, "Published result"):
-                        self.run_agent()
-                    self.assertFalse(self.root.exists())
+            with self.subTest(mode=mode):
+                if mode == "inference":
+                    root = group = self.project / self.paths["trf"]
+                elif mode == "bidirectional":
+                    root = self.interaction([prediction(FIRST)], [prediction(SECOND)])
+                    group = root / "trf"
+                else:
+                    root = self.enhanced("trf", mode, [prediction(FIRST)])
+                    group = root / (mode + "_all")
+                self.configure("trf", root)
+                status_root = root if mode == "bidirectional" else group
+                manifest = load_json(root / "manifest.json")
+                manifest["config_sha256"] = "0" * 64
+                atomic_write_json(root / "manifest.json", manifest)
+                atomic_write_jsonl(group / "predictions.jsonl", [
+                    {"idx": 1, "sentence": SENTENCE, "prediction": None}])
+                atomic_write_jsonl(status_root / "statuses.jsonl", [
+                    {"idx": 1, "status": "request_error"}])
+                result = self.run_agent("--preview", run_id=mode)
+                record, = load_json(Path(result["preview_root"]) / "input_snapshot.json")["records"]
+                self.assertIsNone(record["predictions"]["trf"])
+                self.assertEqual(record["source_statuses"]["trf"], "request_error")
+                self.assertEqual(record["predictions"]["helpfulness"], prediction(SECOND)["spans"])
+                self.assertEqual(load_json(root / "manifest.json"), manifest)
         self.credentials.assert_not_called()
 
     def test_invalid_source_data_fails_before_any_call(self):

@@ -4,8 +4,8 @@ from pathlib import Path
 
 from common.skill_spans import PARSER_VERSION
 from common.run_contract import (
-    REFLECTION_CHECKPOINT, RUN_SCHEMA, STAGES, baseline_prompts, check_prompts, checkpoint_identity,
-    prompt_hashes, published_result, read_baseline, require_run,
+    REFLECTION_CHECKPOINT, RUN_SCHEMA, STAGES, baseline_prompts, check_interaction_inputs,
+    checkpoint_identity, interaction_input_digest, published_result, read_baseline, require_run,
 )
 from common.reflection_state import validate_reflection_metadata
 from common.io_utils import (
@@ -16,11 +16,12 @@ from common.qwen_runtime import (
 )
 from common.reflection_executor import execute_reflections
 from common.checkpoint_log import CheckpointLog
+from common.failed_responses import FailedResponses
 from common.reflection_checkpoints import commit_stage, publish_groups
 from common.reflection_render import empty_usage
 from trf_interaction.core import groups, schedule, span_keys
 from trf_interaction.reflection import (
-    template_material, freeze_prompts, prepare_group_states,
+    freeze_prompts, prepare_group_states,
     run_reflection_step,
 )
 
@@ -105,7 +106,7 @@ def prepare(args, project_root, preview, saved_manifest):
         if source_manifests:
             require_resume_provider(manifest, settings["model"], *source_manifests)
         records = load_json(root / "input_snapshot.json")["records"]
-        check_prompts(manifest, template_material(records, settings["reflection_rounds"]), records)
+        check_interaction_inputs(manifest, records)
         states = prepare_group_states(root, records, manifest["groups"], settings["reflection_rounds"],
                                       manifest, resume=True)
         publish_groups(root, states, manifest, recovering=True)
@@ -129,7 +130,7 @@ def prepare(args, project_root, preview, saved_manifest):
     records = _source_records(trf_root, peer_root, args.limit, rounds, scope, source_manifest, peer_manifest)
     manifest = {"mode": "self_reflection", "reflection_version": REFLECTION_CHECKPOINT, "run_id": args.run_id,
                 "schema_version": RUN_SCHEMA, "parser_version": PARSER_VERSION, "branch": "trf",
-                **prompt_hashes(template_material(records, rounds), records),
+                "input_sha256": interaction_input_digest(records),
                 "status": "preview" if preview else "prepared", "groups": selected,
                 "settings": {"variant": "self_reflection", "scope": scope, "limit": args.limit,
                              "reflection_rounds": rounds, "model": model, "generation": generation},
@@ -149,6 +150,7 @@ def prepare(args, project_root, preview, saved_manifest):
 def run_mixed_reflections(root, manifest, groups, client, api_key, progress):
     """Mixed runs execute the reflection groups serially after the evidence groups."""
     log = CheckpointLog(root)
+    failures = FailedResponses(root, manifest)
 
     def compact(*, interrupted):
         # On success the mixed runner first computes the combined final status.
@@ -163,6 +165,7 @@ def run_mixed_reflections(root, manifest, groups, client, api_key, progress):
                         progress(f"{group} idx={prompt['idx']} round={prompt['round']} {prompt['stage']}")
                     result = run_reflection_step(client, prompt, manifest["settings"]["generation"],
                                                  secrets=[api_key])
+                    failures.record(group, prompt, result, round=prompt["round"])
                     commit_stage(log, manifest, group, state, prompt, result)
                     if result["status"] != "complete":
                         break

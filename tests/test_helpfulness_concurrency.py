@@ -76,8 +76,10 @@ def test_out_of_order_inference_and_resume_with_different_workers(tmp_path, monk
                 content = {"helpfulness": [{"example_id": i, "score": i, "reason": sentence}
                                             for i in (1, 2)]}
             else:
-                assert sentence in messages[3]["content"]
-                assert f'Reason: "{sentence}"' in messages[4]["content"]
+                assert all(item["reason"] == sentence for item in
+                           json.loads(messages[3]["content"])["helpfulness"])
+                assert messages[4]["content"].endswith(f'Target sentence: "{sentence}"')
+                assert "Reason:" not in messages[4]["content"]
                 content = {"annotated_sentence": sentence.replace("SQL", "<skill>SQL</skill>")}
             return {"content": json.dumps(content), "usage": {"total_tokens": 7}}
 
@@ -145,7 +147,8 @@ def test_sampling_stable_order_independent_histories_and_offline_revoting(source
         for n in range(client.sample_number):
             first, second, third = client.messages[3*n:3*n+3]
             assert first == second[:1] and second == third[:3]
-            assert f"Sample {n+1}:" in third[-1]["content"]
+            assert f"Sample {n+1}:" in third[3]["content"]
+            assert "Sample " not in third[4]["content"]
     manifest = load_json(group.parent / "manifest.json")
     assert "workers" not in manifest["settings"]
     assert manifest["performance"]["total_tokens"] == 210
@@ -199,7 +202,7 @@ def test_preview_no_client_and_reject_workers_for_offline_voting(source, monkeyp
             sampling.args(source, "--workers", value)
         with pytest.raises(SystemExit):
             inference.parse_args(["--run-id", "bad", "--example-set", "a", "--test-set", "b",
-                                  "--workers", value])
+                                  "--decisions", "c", "--workers", value])
 
 
 def test_resume_without_credentials_preserves_published_vote(source, monkeypatch):
@@ -272,8 +275,12 @@ def test_powershell_passes_inference_workers(tmp_path):
     capture = tmp_path / "capture.ps1"
     capture.write_text("$args | ConvertTo-Json -Compress\n$global:LASTEXITCODE = 0\n")
     script = PROJECT_ROOT / "scripts/helpfulness_inference/run.ps1"
-    result = subprocess.run([
+    command = [
         shell, "-NoProfile", "-NonInteractive", "-File", str(script), "-RunId", "test",
         "-ExampleSet", "a", "-TestSet", "b", "-Workers", "4", "-PythonExecutable", str(capture),
-    ], capture_output=True, text=True, check=True)
-    assert inference.parse_args(json.loads(result.stdout)[1:]).workers == 4
+    ]
+    missing = subprocess.run(command, capture_output=True, text=True)
+    assert missing.returncode != 0 and "-Decisions" in missing.stderr
+    result = subprocess.run([*command, "-Decisions", "c"], capture_output=True, text=True, check=True)
+    parsed = inference.parse_args(json.loads(result.stdout)[1:])
+    assert parsed.workers == 4 and parsed.decisions == "c"

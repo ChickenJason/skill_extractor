@@ -25,7 +25,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--example-set", dest="demo_input", required=True)
     parser.add_argument("--test-set", dest="query_input", required=True)
     parser.add_argument(
-        "--decisions", help="Override automatic latest completed matching self-annotation run"
+        "--decisions", required=True, help="Path to the selected self-annotation decisions JSONL"
     )
     parser.add_argument("--demo-embeddings")
     parser.add_argument("--query-embeddings")

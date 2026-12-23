@@ -122,7 +122,7 @@ class FakeClient:
 
 
 @pytest.mark.parametrize("count", [1, 2, 7])
-def test_independent_dynamic_prompts_and_minimal_outputs(setup, monkeypatch, count):
+def test_independent_ratings_in_history_and_minimal_outputs(setup, monkeypatch, count):
     _, source = setup
     client = FakeClient()
     result = runner.run(args(source, "--samples", str(count)), client_factory=lambda **_: client)
@@ -132,14 +132,20 @@ def test_independent_dynamic_prompts_and_minimal_outputs(setup, monkeypatch, cou
     for i in range(count):
         first, second, third = client.messages[3*i:3*i+3]
         assert second[:1] == first and third[:3] == second
+        examples = third[2]["content"]
+        assert 'Pseudo-label: ["SQL", "SQL"]' in examples
+        assert examples.index("Example 1") < examples.index("Example 2")
+        ratings = json.loads(third[3]["content"])["helpfulness"]
+        assert ratings == [
+            {"example_id": n, "score": (i + 1 + n) % 5 + 1,
+             "reason": f'Sample {i + 1}: "example {n}".\nHelpful.'}
+            for n in (2, 1)
+        ]
         prompt = third[-1]["content"]
-        assert 'Pseudo-label: ["SQL", "SQL"]' in prompt
-        assert prompt.index("Example 1") < prompt.index("Example 2")
-        assert f"Example 1 (helpfulness={(i + 2) % 5 + 1})" in prompt
-        assert f"Example 2 (helpfulness={(i + 3) % 5 + 1})" in prompt
-        assert json.dumps(f'Sample {i+1}: "example 1".\nHelpful.') in prompt
-        assert "<score from Stage 2>" not in prompt and "<reason from Stage 2>" not in prompt
-        assert "TRFs" not in prompt
+        assert prompt == client.messages[2][-1]["content"]
+        for marker in ("SQL and SQL", "Pseudo-label:", "Sample ", "helpfulness=", "TRFs",
+                       "<score from Stage 2>", "<reason from Stage 2>"):
+            assert marker not in prompt
         if i:
             assert f"Sample {i}:" not in str(third)
     assert {p.name for p in output.parent.iterdir()} == {
@@ -164,7 +170,7 @@ def test_defaults_and_overrides(setup):
     result = runner.run(args(source), preview=True)
     settings = load_json(group(result).parent / "manifest.json")["settings"]
     assert settings["samples"] == 5 and settings["generation"]["temperature"] == 0.7
-    assert settings["iou_threshold"] == 0.5
+    assert settings["iou_threshold"] == 0.4
     assert settings["model"]["name"] == "qwen-fake"
     assert settings["generation"]["max_tokens"] == 4096
     client = FakeClient()
@@ -188,7 +194,8 @@ def test_sampling_keeps_stage1_history_without_parsing(setup, monkeypatch, stage
     assert [len(m) for m in client.messages] == [1, 3, 5]
     assert client.messages[-1][1]["content"] == (stage1 if isinstance(stage1, str) else "")
     assert '"helpfulness": []' in client.messages[-1][3]["content"]
-    assert "No examples are available." in client.messages[-1][-1]["content"]
+    assert "No examples are available." in client.messages[-1][2]["content"]
+    assert "No examples are available." not in client.messages[-1][-1]["content"]
 
 
 @pytest.mark.parametrize("stage,kind", [
@@ -214,6 +221,38 @@ def test_failed_sample_restarts_without_extra_votes(setup, stage, kind):
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
     assert [len(m) for m in retry.messages] == [1, 3, 5]
     assert len(read_jsonl(output / "checkpoints.jsonl")) == 2
+
+
+def test_new_sampling_from_legacy_baseline_enforces_limit_without_altering_source(setup):
+    _, source = setup
+    path = source / "prompts/records.json"
+    records = load_json(path)
+    for record in records:
+        record.pop("max_reason_words")
+        record["prompts"]["stage2"] = record["prompts"]["stage2"].replace("16 words", "12 words")
+    atomic_write_json(path, records)
+    change_json(source / "manifest.json", lambda m: m.update(header(branch="helpfulness", records=records)))
+    publish_results(source)
+    original = path.read_bytes()
+    ratings = {"helpfulness": [
+        {"example_id": 1, "score": 5, "reason": "word " * 17},
+        {"example_id": 2, "score": 3, "reason": "ok"},
+    ]}
+    client = FakeClient({2: ratings})
+    result = runner.run(args(source, "--samples", "1"), client_factory=lambda **_: client)
+    assert [len(m) for m in client.messages] == [1, 3]
+    assert "at most 16 words" in client.messages[1][-1]["content"]
+    assert path.read_bytes() == original
+    output = group(result)
+    assert load_json(output.parent / "input_snapshot.json")["records"][0]["max_reason_words"] == 16
+    row = read_jsonl(output / "checkpoints.jsonl")[0]
+    assert row["status"] == "format_error" and row["error"]["stage"] == "stage2"
+    rejected = read_jsonl(output.parent / "failed_responses.jsonl")[0]
+    assert json.loads(rejected["raw_response"]) == ratings
+    ratings["helpfulness"][0]["reason"] = "word " * 16
+    retry = FakeClient({2: ratings})
+    assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
+    assert len(retry.messages) == 3 and retry.messages[1] == client.messages[1]
 
 
 @pytest.mark.parametrize("rating", [
@@ -245,7 +284,7 @@ def test_invalid_final_spans_cannot_cast_votes(setup, annotated):
     assert row["error"]["stage"] == "stage3"
 
 
-def test_one_valid_sample_uses_full_answer_fallback_without_reducing_n(setup, monkeypatch):
+def test_one_valid_sample_uses_fallback_without_changing_slot_count(setup, monkeypatch):
     _, source = setup
     original = sampling_runner.vote_samples
     counts = []
@@ -255,13 +294,36 @@ def test_one_valid_sample_uses_full_answer_fallback_without_reducing_n(setup, mo
         return original(rows, total_samples, **kwargs)
 
     monkeypatch.setattr(sampling_runner, "vote_samples", tracked)
+    original_winner = voting._winner
+    fallbacks = []
+
+    def winner(rows):
+        fallbacks.append(len(rows))
+        return original_winner(rows)
+
+    monkeypatch.setattr(voting, "_winner", winner)
     result = runner.run(args(source), client_factory=lambda **_: FakeClient(
         {i: RuntimeError("failed") for i in (4, 5, 6, 7)}, answers=["Use SQL ."],
     ))
-    assert counts == [(5, 3)]
+    assert counts == [(5, 3)] and fallbacks == [1]
     assert result["has_errors"]
     # The positive baseline does not get a vote or override the new negative answer.
     assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == EMPTY
+
+
+def test_partial_sampling_uses_valid_answers_for_initial_offline_and_resumed_votes(setup):
+    _, source = setup
+    negative, positive = "Use SQL .", "Use <skill>SQL</skill> ."
+    client = FakeClient({13: RuntimeError("failed")}, answers=[negative, negative, positive, positive])
+    result = runner.run(args(source), client_factory=lambda **_: client)
+    assert result["has_errors"]
+    assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == EMPTY
+    offline = runner.run(runner.parse_args(["--run-id", "revoted", "--reaggregate-from", result["run_root"]]))
+    assert read_jsonl(group(offline) / "predictions.jsonl")[0]["prediction"] == EMPTY
+    retry = FakeClient(answers=[positive])
+    resumed = runner.run(resume_args(), client_factory=lambda **_: retry)
+    assert len(retry.messages) == 3 and not resumed["has_errors"]
+    assert read_jsonl(group(resumed) / "predictions.jsonl")[0]["prediction"] == POSITIVE
 
 
 @pytest.mark.parametrize("baseline", ["complete", "pending", "format_error", "invalid"])
@@ -515,20 +577,20 @@ def test_resume_rejects_invalid_checkpoint_error(setup, old_error):
     assert path.read_bytes() == before
 
 
-def test_sampling_checks_live_stage3_before_retry(setup, monkeypatch):
+def test_sampling_reuses_frozen_stage3_after_template_change(setup, monkeypatch):
     _, source = setup
     client = FakeClient({4: RuntimeError("retry")})
     result = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: client)
     assert result["has_errors"]
     root = group(result).parent
-    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
-    render = helpful_core.build_stage3_prompt
-    def changed(query, evidence, stage2=None):
-        return render(query, evidence, stage2) + (" updated" if stage2 is not None else "")
-    monkeypatch.setattr(helpful_core, "build_stage3_prompt", changed)
-    with pytest.raises(ValueError, match="new run-id"):
-        runner.run(resume_args(), client_factory=lambda **_: pytest.fail("No calls"))
-    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    snapshot = root / "input_snapshot.json"
+    before = snapshot.read_bytes()
+    monkeypatch.setattr(helpful_core, "build_stage3_prompt", lambda *_: pytest.fail("Re-render"))
+    retry = FakeClient()
+    assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
+    assert len(retry.messages) == 3
+    assert retry.messages[-1][-1] == client.messages[2][-1]
+    assert snapshot.read_bytes() == before
 
 
 @pytest.mark.parametrize("damage", ["schema", "missing", "sentence", "empty_prompt", "mapping", "pseudo"])
@@ -557,7 +619,7 @@ def test_bad_source_does_not_create_run(setup, damage):
 
 
 @pytest.mark.parametrize("field", [
-    "sampling_version", "template_sha256", "parser_version", "voting_version", "branch",
+    "sampling_version", "input_sha256", "parser_version", "voting_version", "branch",
 ])
 def test_resume_rejects_incompatible_manifest(setup, monkeypatch, field):
     _, source = setup
@@ -630,50 +692,49 @@ def test_current_source_is_readable_without_retrieval(setup):
     assert len(records) == 1 and "prompt_version" not in records[0]
 
 
-def test_dynamic_change_blocks_sampling_resume_but_preserves_offline_votes(setup, monkeypatch):
+def test_sampling_resume_and_offline_votes_do_not_render_prompts(setup, monkeypatch):
     _, source = setup
     first = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: FakeClient())
     root = Path(first["run_root"])
     original = load_json(root / "manifest.json")
-    render = helpful_core.build_stage3_prompt
-
-    def change_spacing(query, evidence, stage2=None):
-        text = render(query, evidence, stage2)
-        return text + " changed" if stage2 and len(evidence["demonstrations"]) == 2 else text
-
-    monkeypatch.setattr(helpful_core, "build_stage3_prompt", change_spacing)
+    monkeypatch.setattr(helpful_core, "build_stage3_prompt", lambda *_: pytest.fail("Re-render"))
     monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_: pytest.fail("Offline"))
-    with pytest.raises(ValueError, match="template changed"):
-        runner.run(resume_args())
+    assert not runner.run(resume_args())["has_errors"]
+    resumed = load_json(root / "manifest.json")
     result = runner.run(runner.parse_args(["--run-id", "rerank", "--reaggregate-from", str(root)]))
     saved = load_json(Path(result["run_root"]) / "manifest.json")
-    assert load_json(root / "manifest.json") == original
-    for key in ("prompts_sha256", "template_sha256"):
-        assert saved[key] == original[key]
+    assert load_json(root / "manifest.json") == resumed
+    assert saved["input_sha256"] == resumed["input_sha256"] == original["input_sha256"]
+    for manifest in (saved, resumed, original):
+        assert not {"prompts_sha256", "template_sha256"} & manifest.keys()
     assert read_jsonl(group(result) / "predictions.jsonl") == read_jsonl(group(first) / "predictions.jsonl")
     assert "sampling_version" not in saved and "sampling_version" not in original
 
 
-def test_rating_newlines_are_part_of_template_identity(setup, monkeypatch):
+def test_sampling_from_legacy_baseline_and_retry_use_compact_task(setup):
     _, source = setup
-    api = FakeClient({6: RuntimeError("retry")})
-    first = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: api)
+    path = source / "prompts/records.json"
+    records = load_json(path)
+    expected = records[0]["prompts"]["stage3"]
+    legacy = "Old task\nExample 1 (helpfulness=<score from Stage 2>):\nReason: <reason from Stage 2>"
+    for row in records:
+        row["prompts"]["stage3"] = legacy
+    atomic_write_json(path, records)
+    first = runner.run(args(source, "--samples", "2"),
+                       client_factory=lambda **_: FakeClient({6: RuntimeError("retry")}))
     assert first["has_errors"]
-    root = Path(first["run_root"])
-    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
-    render = helpful_core.build_stage3_prompt
-
-    def single_line(query, evidence, stage2=None):
-        if stage2:
-            stage2 = deepcopy(stage2)
-            for rating in stage2["helpfulness"]:
-                rating["reason"] = rating["reason"].replace("\n", " ")
-        return render(query, evidence, stage2)
-
-    monkeypatch.setattr(helpful_core, "build_stage3_prompt", single_line)
-    with pytest.raises(ValueError, match="new run-id"):
-        runner.run(resume_args(), client_factory=lambda **_: pytest.fail("unexpected call"))
-    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    snapshot = Path(first["run_root"]) / "input_snapshot.json"
+    saved = load_json(snapshot)
+    assert saved["records"][0]["prompts"]["stage3"] == expected
+    assert load_json(path) == records
+    saved["records"][0]["prompts"]["stage3"] = legacy
+    atomic_write_json(snapshot, saved)
+    before = snapshot.read_bytes()
+    retry = FakeClient()
+    assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
+    assert len(retry.messages) == 3
+    assert retry.messages[-1][-1]["content"] == expected
+    assert snapshot.read_bytes() == before
 
 
 def test_offline_voting_rejects_older_attempted_slots(setup):

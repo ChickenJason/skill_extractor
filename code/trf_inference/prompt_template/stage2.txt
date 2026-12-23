@@ -1,0 +1,5 @@
+<example_guidance>
+Use the examples and your initial assessment to identify relevant TRFs in the target. <selection>
+Return only a JSON object with a single field "trfs" containing an array of strings. If none apply, return {"trfs":[]}.
+Target sentence: <sentence_json>
+<examples>

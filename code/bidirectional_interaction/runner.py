@@ -16,12 +16,12 @@ if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
 from common.run_contract import (  # noqa: E402
-    RUN_SCHEMA, check_identity, check_prompts, checked_checkpoint, checkpoint_identity,
-    prompt_hashes, publish_result, read_baseline, require_run, track_progress,
+    RUN_SCHEMA, check_identity, checked_checkpoint, checkpoint_identity,
+    publish_result, read_baseline, require_run, track_progress,
 )
 from common.io_utils import (  # noqa: E402
     atomic_write_json, atomic_write_jsonl, indexed, load_json, redact_secrets, require,
-    required_jsonl, resolve_project_path, sha256_json, utc_now, validate_run_id,
+    required_jsonl, resolve_project_path, utc_now, validate_run_id,
 )
 from common.qwen_runtime import (  # noqa: E402
     apply_resolved_provider, create_client, require_credentials, resolve_provider,
@@ -31,8 +31,8 @@ from common.reflection_render import empty_usage, normalized_usage  # noqa: E402
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction  # noqa: E402
 from bidirectional_interaction import checkpoints  # noqa: E402
 from bidirectional_interaction.executor import InteractionPerformance, execute_interactions  # noqa: E402
-from bidirectional_interaction.prompts import BRANCHES, template_material  # noqa: E402
-from bidirectional_interaction.sources import freeze_sources  # noqa: E402
+from bidirectional_interaction.prompts import BRANCHES  # noqa: E402
+from bidirectional_interaction.sources import freeze_sources, input_digest  # noqa: E402
 from bidirectional_interaction.state import QueryState  # noqa: E402
 from bidirectional_interaction.usage import add_usage, usage_rows, usage_summary  # noqa: E402
 
@@ -126,10 +126,12 @@ def _prepare(args, preview):
             require(arg is None or str(resolve_project_path(PROJECT_ROOT, arg).resolve()) ==
                     manifest["sources"][branch]["path"], "Resume source path conflicts")
         snapshot = load_json(root / "input_snapshot.json")
-        require(sha256_json(snapshot) == manifest.get("input_sha256"), "Frozen inputs changed")
-        check_prompts(manifest, template_material(manifest["settings"]["interaction_rounds"]), snapshot["records"])
         records = indexed(snapshot["records"], "Frozen inputs")
         require(bool(records), "Empty frozen inputs")
+        digest = input_digest(snapshot["records"])
+        # Legacy input_sha256 included prompt text and only identifies the old checkpoints.
+        if "prompts_sha256" not in manifest:
+            require(digest == manifest.get("input_sha256"), "Frozen inputs changed")
         saved = required_jsonl(root, "checkpoints.jsonl")
         require(saved.keys() == records.keys(), "Checkpoint queries differ from frozen inputs")
         identity = check_identity(manifest)
@@ -146,9 +148,9 @@ def _prepare(args, preview):
     snapshot, branches, sources, provider = freeze_sources(trf_root, helpfulness_root, args.limit)
     manifest = {
         "schema_version": RUN_SCHEMA, "mode": "bidirectional", "run_id": args.run_id,
-        "parser_version": PARSER_VERSION, **prompt_hashes(template_material(rounds), snapshot["records"]),
+        "parser_version": PARSER_VERSION,
         "settings": {"interaction_rounds": rounds, "limit": args.limit, "branches": branches},
-        "sources": sources, "input_sha256": sha256_json(snapshot),
+        "sources": sources, "input_sha256": input_digest(snapshot["records"]),
         "created_at": utc_now(), "status": "preview" if preview else "prepared",
         "usage_summary": usage_summary(),
     }

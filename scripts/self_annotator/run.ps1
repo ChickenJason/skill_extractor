@@ -20,11 +20,13 @@ if ($ReaggregateFrom) {
         "--config", $Config, "--source-run-root", $ReaggregateFrom, "--run-id", $RunId
     )
 } else {
+    if ([string]::IsNullOrWhiteSpace($InputPath)) {
+        throw "Specify -InputPath <sentence-file.json> for self-annotation, including -Resume."
+    }
     $Arguments = @(
         (Join-Path $ProjectRoot "code\self_annotator\runner.py"),
-        "--config", $Config, "--run-id", $RunId
+        "--config", $Config, "--run-id", $RunId, "--input", $InputPath
     )
-    if ($InputPath) { $Arguments += @("--input", $InputPath) }
     if ($PSBoundParameters.ContainsKey("Limit")) { $Arguments += @("--limit", $Limit) }
     if ($PSBoundParameters.ContainsKey("Workers")) { $Arguments += @("--workers", $Workers) }
     if ($Resume) { $Arguments += "--resume" }

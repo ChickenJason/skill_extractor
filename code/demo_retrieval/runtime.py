@@ -8,6 +8,7 @@ from typing import Any
 from common.io_utils import resolve_project_path
 from demo_retrieval.cli import raw_paths, reject_raw_only
 from demo_retrieval.core import load_inputs, retrieve
+from demo_retrieval.ranking import ranking_metadata
 from demo_retrieval.snapshot import effective_parameters, load_snapshot
 
 
@@ -20,13 +21,16 @@ def resolve_retrieval(project_root: Path, args: Any) -> dict[str, Any]:
             root, test_set, neighbors=args.neighbors, examples=args.examples,
             ranking_rule=args.ranking_rule,
         )
+        manifest = snapshot["manifest"]
         return {
             "queries": snapshot["queries"], "by_idx": snapshot["by_idx"],
             "demo_vectors": snapshot["demo_vectors"], "dimension": snapshot["dimension"],
             "parameters": snapshot["parameters"],
+            "ranking_metadata": {"ranking_version": manifest.get("ranking_version"),
+                                 "tie_break": manifest["parameters"].get("tie_break")},
             "paths": {"query_input": test_set, "retrieval_input": root},
             "source": {"mode": "snapshot", "path": str(root)},
-            "eligible_examples": snapshot["manifest"]["eligible_examples"],
+            "eligible_examples": manifest.get("eligible_examples"),
         }
     params = effective_parameters(
         neighbors=args.neighbors, examples=args.examples, ranking_rule=args.ranking_rule
@@ -43,6 +47,7 @@ def resolve_retrieval(project_root: Path, args: Any) -> dict[str, Any]:
         "queries": inputs["queries"], "by_idx": by_idx,
         "demo_vectors": inputs["demo_vectors"], "dimension": inputs["dimension"],
         "parameters": params, "paths": paths,
+        "ranking_metadata": ranking_metadata(params["ranking_rule"]),
         "source": {"mode": "direct", "path": None},
         "eligible_examples": len(inputs["demos"]),
     }

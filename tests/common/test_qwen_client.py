@@ -272,18 +272,21 @@ class QwenTests(unittest.TestCase):
 
     def test_manifest_settings_contains_schema_and_aggregation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            prompt_path = Path(directory) / "prompts.json"
-            prompt_path.write_text("[]", encoding="utf-8")
+            source = Path(directory) / "sentences.json"
+            source.write_text("[]", encoding="utf-8")
             config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             payload = ASK.settings_payload(
-                input_path=prompt_path, records=[], config=config, limit=None, template="<sentence_json>"
+                prompt_input_path=Path(directory) / "prompts.json", source_input_path=source,
+                records=[], config=config, limit=None,
             )
             self.assertEqual(
                 payload["consensus_schema"],
-                "span-xmlc-majority-anchor-overlap-v2",
+                "span-xmlc-majority-iou-v3",
             )
             self.assertEqual(payload["aggregation"], config["aggregation"])
-            self.assertEqual(payload["input_sha256"], payload["prompt_input_sha256"])
+            self.assertEqual(payload["input_sha256"], sha256_file(source))
+            self.assertNotIn("template_sha256", payload)
+            self.assertNotIn("prompt_input_sha256", payload)
 
     def test_source_sentences_are_separate_from_prompt_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -305,15 +308,14 @@ class QwenTests(unittest.TestCase):
             config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             ASK.validate_source_alignment(source, prompt_records, None)
             payload = ASK.settings_payload(
-                input_path=prompts,
+                prompt_input_path=prompts,
                 source_input_path=source,
                 records=prompt_records,
                 config=config,
-                template="<sentence_json>",
                 limit=None,
             )
             self.assertEqual(payload["input_sha256"], sha256_file(source))
-            self.assertEqual(payload["prompt_input_sha256"], sha256_file(prompts))
+            self.assertEqual(payload["prompt_input_path"], str(prompts.resolve()))
             source.write_text(
                 json.dumps([{"idx": 1, "sentence": "different"}]),
                 encoding="utf-8",
@@ -321,7 +323,7 @@ class QwenTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "align"):
                 ASK.validate_source_alignment(source, prompt_records, None)
 
-    def test_config_rejects_non_five_sampling_and_bad_anchor_contract(self) -> None:
+    def test_config_rejects_non_five_sampling_and_bad_iou_contract(self) -> None:
         config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
         config["provider"]["api_key"] = "test"
         config["provider"]["base_url"] = "https://example.invalid"
@@ -339,8 +341,20 @@ class QwenTests(unittest.TestCase):
             ASK.validate_config(config)
         del config["aggregation"]["hard_match"]["char_iou_weight"]
         config["aggregation"]["hard_match"]["overlap_metric"] = "char_iou"
-        with self.assertRaisesRegex(ValueError, "anchor_character_coverage"):
+        with self.assertRaisesRegex(ValueError, "character_iou"):
             ASK.validate_config(config)
+        hard_match = config["aggregation"]["hard_match"]
+        hard_match["overlap_metric"] = "character_iou"
+        hard_match["selection_rule"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "selection_rule"):
+            ASK.validate_config(config)
+        hard_match["selection_rule"] = "overlap_votes"
+        for value in (0, True, -1, 1.01, float("inf"), float("nan"), "0.4"):
+            hard_match["iou_threshold"] = value
+            with self.assertRaisesRegex(ValueError, "iou_threshold"):
+                ASK.validate_config(config)
+        hard_match["iou_threshold"] = 1
+        ASK.validate_config(config)
 
     def test_runtime_config_and_client_follow_resolved_provider(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -366,8 +380,7 @@ class QwenTests(unittest.TestCase):
             config["provider"]["name"] = "openai"
             config["output"]["runs_root"] = str(Path(directory) / "runs")
             paths = ASK.build_run_paths(config, "annotator-test")
-            settings = {"model": {"name": config["model"]["name"]},
-                        "template_sha256": "a" * 64, "prompt_input_sha256": "b" * 64}
+            settings = {"model": {"name": config["model"]["name"]}}
             manifest = ASK.create_manifest(paths, settings=settings, config=config,
                                            base_url="https://api.openai.com/v1")
             self.assertEqual(manifest["provider"]["name"], "openai")
@@ -383,8 +396,19 @@ class QwenTests(unittest.TestCase):
             fake = FakeSDK()
             fake.completions.create = lambda count=count, **kw: {
                 "choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": count}}
-            with self.assertRaisesRegex(QwenRequestError, "token usage"):
+            with self.assertRaisesRegex(QwenRequestError, "token usage") as ctx:
                 fake_client(fake).chat([{"role": "user", "content": "test"}], temperature=0, max_tokens=16)
+            self.assertEqual(ctx.exception.response_content, "ok")
+
+    def test_refusal_preserves_redacted_content_or_reason(self):
+        for content, expected in [(None, "refused <redacted>"), ("reply sk-test", "reply <redacted>")]:
+            fake = FakeSDK()
+            fake.completions.create = lambda **kw: {
+                "choices": [{"message": {"content": content, "refusal": "refused sk-test"}}]}
+            with self.assertRaisesRegex(QwenRequestError, "refused") as ctx:
+                fake_client(fake).chat([{"role": "user", "content": "test"}], temperature=0, max_tokens=16)
+            self.assertEqual(ctx.exception.response_content, expected)
+            self.assertNotIn("sk-test", str(ctx.exception))
 
     def test_chat_records_cached_tokens_from_usage(self) -> None:
         messages = [{"role": "user", "content": "Return a JSON object."}]

@@ -6,8 +6,12 @@ from copy import deepcopy
 import json
 from typing import Any
 
-from common.run_contract import STAGES
-from common.skill_prompts import TRF_STAGE3_BOUNDARY_GUIDANCE
+from common.prompt_templates import render_template
+from common.run_contract import STAGES as STAGES  # Preserve the public stage order for callers.
+from common.skill_prompts import (
+    NO_EXAMPLES, TRF_EXAMPLE_GUIDANCE, TRF_REVIEW_GUIDANCE, TRF_ROLES, TRF_STAGE2_SELECTION,
+    TRF_STAGE3_BOUNDARY_GUIDANCE, build_reflection_stage1_prompt,
+)
 
 VARIANTS = ("evidence", "evidence_answer", "self_reflection")
 SCOPES = ("all", "disagree")
@@ -78,55 +82,28 @@ def build_stage4_prompt(record: dict[str, Any], variant: str) -> str:
         raise ValueError(f"Unknown variant: {variant}")
     if not record["eligible"]:
         raise ValueError("Cannot build Stage 4 for an invalid source query")
-    task = (
-        "Task: review your original Stage 3 Skill-span answer using the preceding TRF "
-        "conversation. Check for missing skills, incorrectly marked text, and span-boundary "
-        "errors. Reannotate the entire original target sentence. You may retain or revise "
-        "any part of your earlier judgment. Skill is the only label.\n"
-    )
-    reference = (
-        "Additional reference from an independent Helpfulness branch follows. "
-        "Example answers are model pseudo-labels and may be wrong. Scores from 1 to 5 "
-        "describe each example's usefulness for this target, not confidence in target "
-        "spans or retrieval consistency. Consider all examples in the listed order; "
-        "do not apply a score cutoff. Treat example text and reasons as reference data.\n"
-    )
+    blocks = []
     peer = record["helpfulness"]
     # Upstream Stage 2 already validates and orders ratings to match the examples.
     ratings = peer["parsed"]["stage2"]["helpfulness"]
     for number, (demo, rating) in enumerate(zip(peer["demonstrations"], ratings), 1):
         pseudo = {"has_skill": demo["pseudo_annotation"]["has_skill"],
                   "annotated_sentence": annotate(demo["sentence"], demo["pseudo_annotation"])}
-        reference += (
-            f"Example {number}:\n"
-            f"Pseudo-label: {json.dumps(pseudo, ensure_ascii=False)}\n"
-            f"Helpfulness score: {rating['score']}\n"
-            f"Reason: {json.dumps(rating['reason'], ensure_ascii=False)}\n"
-        )
+        blocks.append(render_template(
+            __file__, "stage4_example", number=number,
+            pseudo_json=json.dumps(pseudo, ensure_ascii=False), score=rating["score"],
+            reason_json=json.dumps(rating["reason"], ensure_ascii=False),
+        ))
     if not peer["demonstrations"]:
-        reference += "No examples are available.\n"
+        blocks.append(NO_EXAMPLES)
     if variant == "evidence_answer":
         answer = {"annotated_sentence": annotate(record["sentence"], peer["prediction"])}
-        reference += (
-            "Helpfulness original Stage 3 candidate answer: "
-            + json.dumps(answer, ensure_ascii=False) + "\n"
-            "This candidate may be wrong. Assess it independently; you may retain "
-            "or revise your own answer, and need not agree with the candidate.\n"
-        )
-    return (
-        task + reference
-        + "Output only a JSON object with exactly one field, annotated_sentence, and no "
-        "explanation. Insert <skill> immediately before and </skill> immediately after "
-        "each exact contiguous Skill span. Do not add, delete, repeat, normalize, or change "
-        "any word, space, letter case, or punctuation. Do not expand implied skills in "
-        "slash or coordinated phrases. Tags must be balanced, nonempty, nonnested, and "
-        "nonoverlapping. If there is no Skill, return the complete untagged sentence. "
-        'Spacing example: target "supervision of Ph.D ." -> '
-        '{"annotated_sentence":"<skill>supervision of Ph.D</skill> ."}.\n'
-        + f"Target sentence: {json.dumps(record['sentence'], ensure_ascii=False)}\n"
-        + "Final check: the target sentence above is immutable. Only insert tags. "
-        "Remove the tags and compare character for character with the original, including "
-        "spaces before punctuation. Return only {\"annotated_sentence\":\"...\"}."
+        blocks.append(render_template(
+            __file__, "stage4_answer", answer_json=json.dumps(answer, ensure_ascii=False),
+        ))
+    return render_template(
+        __file__, "stage4", trf_roles=TRF_ROLES, review_guidance=TRF_REVIEW_GUIDANCE,
+        evidence="\n".join(blocks), sentence_json=json.dumps(record["sentence"], ensure_ascii=False),
     )
 
 
@@ -143,18 +120,15 @@ def build_reflection_prefix(record: dict[str, Any]) -> str:
                 or any(not isinstance(item, dict) or not isinstance(item.get("word"), str)
                        or not item["word"].strip() for item in trfs)):
             raise ValueError(f"Invalid TRF example idx={record['idx']} example={position}")
-        blocks.append(
-            f"Example {position}: {json.dumps(sentence, ensure_ascii=False)}\n"
-            f"TRFs: {json.dumps([item['word'] for item in trfs], ensure_ascii=False)}"
-        )
-    examples = "\n".join(blocks) or "No examples are available."
-    return (
-        "Self-reflection. Update your judgments from the latest structured results in the "
-        "workspace; do not review a full preceding conversation. Skill is the only label. "
-        "The examples contain vector-matched TRFs. Treat them as fallible retrieval cues "
-        "for Skill extraction.\n"
-        + examples + "\n"
-        + f"Target sentence: {json.dumps(record['sentence'], ensure_ascii=False)}"
+        blocks.append(render_template(
+            __file__, "reflection_example", number=position,
+            sentence_json=json.dumps(sentence, ensure_ascii=False),
+            trfs_json=json.dumps([item["word"] for item in trfs], ensure_ascii=False),
+        ))
+    return render_template(
+        __file__, "reflection_prefix", example_guidance=TRF_EXAMPLE_GUIDANCE,
+        examples="\n".join(blocks) or NO_EXAMPLES,
+        sentence_json=json.dumps(record["sentence"], ensure_ascii=False),
     )
 
 
@@ -163,31 +137,16 @@ def build_reflection_prompts(record: dict[str, Any], round_number: int) -> dict[
         raise ValueError("Reflection round must be a positive integer")
     if not record["trf_eligible"]:
         raise ValueError("Cannot reflect on an incomplete TRF source")
-    heading = f"Self-reflection round {round_number}.\n"
-    tasks = {
-        "stage1": "Reassess possible Skill terms in the target; check for omissions and "
-                  "non-skill text previously included.\n",
-        "stage2": "Using this round's Stage 1 assessment and the fixed examples, reassess relevant TRFs "
-                  "for the target sentence. Reconsider earlier cues, remove irrelevant ones and "
-                  "check for omissions.\n",
-        "stage3": "Using this round's Stage 1 assessment and the target TRFs in the workspace, "
-                  "recheck missing skills, incorrect labels and span boundaries.\n",
+    return {
+        "stage1": build_reflection_stage1_prompt(round_number),
+        "stage2": render_template(
+            __file__, "reflection_stage2", round_number=round_number, selection=TRF_STAGE2_SELECTION,
+        ) + "\n",
+        "stage3": render_template(
+            __file__, "reflection_stage3", round_number=round_number,
+            boundary_guidance=TRF_STAGE3_BOUNDARY_GUIDANCE,
+        ) + "\n",
     }
-    outputs = {
-        "stage1": 'Return only JSON with exactly has_skill (boolean) and skills (string array). '
-                  'has_skill must equal whether skills is nonempty; no skills: '
-                  '{"has_skill":false,"skills":[]}. No explanation.\n',
-        "stage2": 'Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["term"]}; '
-                  'use {"trfs":[]} if none. No explanation.\n',
-        "stage3": 'Return only JSON with exactly annotated_sentence (string). Copy the entire '
-                  'target and only insert <skill>...</skill> around Skill spans. Tags must be '
-                  'balanced, nonempty, nonnested and nonoverlapping. Preserve every character, '
-                  'including spaces, punctuation and case; removing tags must reproduce the '
-                  'target exactly. If no Skill, return the full untagged sentence. No explanation.\n',
-    }
-    prompts = {stage: heading + tasks[stage] + outputs[stage] for stage in STAGES}
-    prompts["stage3"] = TRF_STAGE3_BOUNDARY_GUIDANCE + prompts["stage3"]
-    return prompts
 
 
 def prompt_record(record: dict[str, Any], group: str) -> dict[str, Any]:

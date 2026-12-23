@@ -1,35 +1,62 @@
 # 公共示例检索与快照
 
-`code/demo_retrieval/` 不依赖 TRF 词表、TRF 向量或聊天客户端。它读取 `idx`、`sentence` JSON 数组、`{idx: embedding}` PKL 和 `selected/decisions.jsonl`，只让 `accepted`、`negative` 进入示例池。查询集中的其他字段一律丢弃。`span_f1`、`span_jaccard` 还读取同一自标注运行的 `aggregated/uncertainty_audit.jsonl`。
+[公共检索模块](../code/demo_retrieval/) 为每条目标句选择一组有序示例。TRF 读取示例原文并另配关联词，Helpfulness 读取示例原文和伪标注。两路复用同一份快照时，入选示例及其顺序相同。
 
-原始输入模式只需 `--example-set` 与 `--test-set` 两个文件路径。向量从 `output/context_embeddings/<JSON 文件名>.pkl` 自动查找。决策从 `output/self_annotator/*/selected/decisions.jsonl` 中选择：只考虑当前格式的自标注运行，状态须为 `completed`，全部决策 idx 和句子须与示例集一致，然后选完成时间最新者；同一时间按运行目录名确定顺序。没有匹配运行时报错。可用 `--decisions`、`--demo-embeddings`、`--query-embeddings` 显式指定路径。自动选择和显式指定的决策都要通过文件摘要、数据集标识及记录编号校验。跨度规则默认使用同一运行中的审计文件。通过 `--uncertainty-audit` 指定副本时，文件内容必须与清单中记录的 SHA-256 一致。离线入口的 JSON 输出和快照 `manifest.json` 都记录实际路径。
+## 直接检索的输入与校验
 
-自动查找不会生成缺失产物。句子向量程序 `code/embedding/embed_sentences.py --input <JSON>` 默认写到上述目录，也支持 `--output <PKL>`。自标注脚本 `scripts/self_annotator/run.ps1 -InputPath <JSON> -RunId <ID>` 默认写入 `output/self_annotator/<ID>/`；改变其配置里的 `output.runs_root` 后，公共检索不会自动扫描新根目录，需显式指定 `--decisions`。PKL 不保存原句，无法识别同名 JSON 内容变化造成的旧向量；修改句子后应重新生成向量。
+在项目根目录运行。创建快照和两个分支直接检索都需要显式指定以下三项。
+
+| 参数 | 输入 | 校验要点 |
+| --- | --- | --- |
+| `--example-set` | 示例集 JSON 数组 | 每句有唯一的整数 `idx` 和原文 `sentence` |
+| `--test-set` | 查询集 JSON 数组 | 按 `idx` 升序处理，原文不能含保留的技能标签 |
+| `--decisions` | 自标注运行的 `selected/decisions.jsonl` | 运行状态为 `completed` 或 `completed_with_errors`，编号与示例集一一对应，原文逐字相同 |
+
+程序按两个 JSON 的文件名在 `output/context_embeddings/` 查找同名 PKL，也可用 `--demo-embeddings` 和 `--query-embeddings` 指定。向量键须覆盖各自数据集的全部编号且无多余项，向量维度须一致。PKL 不含原句，修改原文后应重新生成向量。参见[句子向量化](../README.md#句子向量化)。
+
+只让 `accepted` 和 `negative` 进入示例池。复用历史决策时，[输入校验](../code/demo_retrieval/core.py)检查原文、跨度和所选评分规则需要的字段。程序不会根据自标注文件摘要或模型配置判断决策与审计是否来自同一批采样。
 
 ## 排序与伪标注
 
-句子向量先校验、归一化，再以点积计算余弦。每条查询先按相似度降序、idx 升序取前 50 条；再按一致性分数降序、相似度降序、idx 升序取前 16 条。数量不足时使用实际数量。`exact_votes` 用正例已接受跨度的 `exact_votes` 均值、负例的 `no_skill_votes`；`span_f1` 和 `span_jaccard` 用自标注审计中的完整跨度集合，缺效回答计零。同一数据集排除同 idx；不同数据集仅在 idx 和句子都相同的情况下排除。
+1. **选近邻。** 同一数据集排除与查询同 `idx` 的示例，跨数据集排除 `idx` 和原句都相同的示例。按余弦相似度降序取前 50 条，同分时编号小的优先。
+2. **按一致性重排。** 按下表的分数降序取前 16 条，数量不足时全部保留。可用 `--neighbors`、`--examples` 和 `--ranking-rule` 调整。
 
-每条近邻及入选示例保存 `idx`、`sentence`、`decision_status`、`similarity`、含规则、公式和分数的 `consistency`，以及 `pseudo_annotation`。跨度只取自决策中的 `accepted_span_details`，`has_skill` 由示例状态确定，不核对决策文件中同名字段。格式为 `{"has_skill":true,"spans":[{"start":0,"end":3,"text":"SQL"}]}`；`end` 是零基半开字符偏移。程序校验跨度与原句对应，保留同一词在不同位置的独立跨度。它不会把伪标注视为人工真值。
+| 规则 | 一致性分数 | 同分时依次比较 |
+| --- | --- | --- |
+| `exact_votes`（默认） | 正例取保留跨度的精确票数均值，负例取无技能票数 | 相似度高、编号小 |
+| `span_f1` | 每次有效回答与最终跨度集合的 F1 均值 | 有效回答多、相似度高、编号小 |
+| `span_jaccard` | 每次有效回答与最终跨度集合的 Jaccard 均值 | 有效回答多、相似度高、编号小 |
+
+两种集合规则在选近邻前排除有效回答不足 3 次的示例。两边均为空集时记 1 分，无效回答不计入平均。默认读取决策所属运行的 `aggregated/uncertainty_audit.jsonl`，可用 `--uncertainty-audit` 指定同一批次的审计文件。审计与决策按 `idx` 一一对应。`exact_votes` 不接受该参数。详见[评分实现](../code/demo_retrieval/ranking.py)。
+
+每条示例的 `pseudo_annotation` 来自第一层自标注。正例取 `accepted_span_details` 中互不重叠的连续跨度，满足 `sentence[start:end] == text`。负例的 `spans` 为空列表。
 
 ## 一次生成，两分支读取
 
-在项目根目录执行以下完全离线的命令。默认 `--neighbors 50 --examples 16 --ranking-rule exact_votes`；需要跨度集合评分时加 `--ranking-rule span_f1` 或 `span_jaccard`，审计文件可用 `--uncertainty-audit` 显式覆盖。
+以下离线示例假设已经生成 `skill-annotations` 的自标注结果和[句向量、TRF 词表及词向量](trf_inference.md)。本例的示例集和查询集共用同一份句向量。创建快照时使用尚未占用的检索 ID。
 
 ```powershell
 python .\code\demo_retrieval\runner.py --retrieval-id skill-shared `
   --example-set data/raw/skill_sentences.json `
-  --test-set data/raw/synthetic_jd_sentences_100.json `
+  --test-set data/raw/skill_sentences.json `
   --decisions output/self_annotator/skill-annotations/selected/decisions.jsonl
 
 $shared = @("--retrieval-input", "output/demo_retrieval/skill-shared", `
-  "--test-set", "data/raw/synthetic_jd_sentences_100.json")
+  "--test-set", "data/raw/skill_sentences.json")
 python .\code\helpfulness_inference\preview.py --run-id helpfulness-preview @shared --limit 1
 python .\code\trf_inference\preview.py --run-id trf-preview @shared `
   --trf-input output/TRF/skill-annotations/trf.json `
   --trf-embeddings output/context_embeddings/skill-annotations_trf.pkl --limit 1
 ```
 
-快照目录含 `manifest.json`（数据结构与排序规则、参数、输入来源、查询数、向量维度）、`records.json`（完整查询集和两层检索结果）、`selected_vectors.json`（每个入选示例的一份归一化向量）。创建时须指定新检索 ID。当前格式的快照通过 `--retrieval-input` 复用。旧结构的快照保留归档，请用新检索 ID 从当前格式的自标注决策重新生成。入选示例的句子、伪标注和向量都随快照固定。快照模式不重新加载决策或句子向量，也不混传原始检索输入参数；仍须提供 `--test-set`，程序逐条比较全部查询的 idx 和句子。省略的检索参数继承快照值，显式冲突、结构错误、示例关系不一致或向量异常都会报错。`--limit` 在完整查询校验后用于分支预览或推理。
+## 复用快照时的校验
 
-Python 接口：`demo_retrieval.core.load_inputs(paths, ranking_rule=...)`、`retrieve(query, inputs, neighbors=50, examples=16)`、`demo_retrieval.snapshot.save_snapshot(...)`、`load_snapshot(snapshot_dir, test_set, ...)`。`demo_retrieval.runtime.resolve_retrieval(project_root, args)` 为两个运行器提供统一的原始/快照视图。TRF 只在公共结果的副本上匹配 TRF 词；Helpfulness 使用其中的伪标注构造示例答案。
+[快照加载器](../code/demo_retrieval/snapshot.py)读取 `output/demo_retrieval/<retrieval-id>/` 下的三个文件。
+
+| 文件 | 复用时检查的内容 |
+| --- | --- |
+| `manifest.json` | 快照格式、运行类型、检索参数和向量维度 |
+| `records.json` | 完整查询集的数量、编号及原文，入选示例是否重复、包含自身或有非法伪标注 |
+| `selected_vectors.json` | 向量键与入选示例编号的并集一致，每个向量维度正确、数值有限且已归一化 |
+
+使用 `--retrieval-input` 时仍需提供 `--test-set`，不能混传示例集、决策、句向量或审计文件。省略的检索参数沿用快照值，显式传入冲突值会报错。程序先核对完整查询集，再应用 `--limit`。复用时直接沿用入选顺序，若要重新评分或更换示例，请新建快照。

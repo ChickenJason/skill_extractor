@@ -3,8 +3,8 @@
 from pathlib import Path
 
 from common.qwen_runtime import validate_settings
-from common.io_utils import indexed, require, required_jsonl
-from common.run_contract import STAGES, published_result, baseline_prompts, check_published_prompt, read_baseline
+from common.io_utils import indexed, require, required_jsonl, sha256_json
+from common.run_contract import STAGES, published_result, baseline_prompts, read_baseline
 from common.skill_spans import canonical_prediction
 from bidirectional_interaction.prompts import BRANCHES, build_task
 
@@ -18,14 +18,14 @@ def _load_source(root, branch):
     predictions = published_result(root, manifest, "predictions.jsonl")
     statuses = published_result(root, manifest, "statuses.jsonl")
     process = published_result(root, manifest, "process.jsonl")
-    # Helpfulness's actual Stage 3 prompt includes runtime ratings.
+    # Replay the actual Helpfulness prompt, including older runs with inline ratings.
     prompts = (indexed(baseline_prompts(root, manifest), "TRF prompt snapshot")
                if branch == "trf" else required_jsonl(root, "prompts.jsonl"))
     require(bool(predictions) and predictions.keys() == statuses.keys() == process.keys() == prompts.keys(),
             f"{branch}: source query sets differ or are empty")
     return {
         "predictions": predictions, "statuses": statuses, "process": process, "prompts": prompts,
-        "manifest": manifest, "settings": settings, "provider": manifest["provider"]["resolved"],
+        "settings": settings, "provider": manifest["provider"]["resolved"],
         "metadata": {"path": str(root.resolve()), "run_id": manifest.get("run_id"),
                      "parser_version": manifest.get("parser_version")},
     }
@@ -43,9 +43,7 @@ def _freeze_branch(source, branch, idx, sentence):
 
     require(result["error"] is None, f"Completed {branch} source contains an error idx={idx}")
     prompts = source["prompts"][idx]
-    if branch == "helpfulness":
-        check_published_prompt(source["manifest"], idx, prompts["prompts"])
-    else:
+    if branch == "trf":
         require(prompts["sentence"] == sentence, f"Prompt sentence differs idx={idx}")
     result["prediction"] = canonical_prediction(sentence, source["predictions"][idx].get("prediction"))
     responses = source["process"][idx]["responses"]
@@ -58,6 +56,27 @@ def _freeze_branch(source, branch, idx, sentence):
                                  {"role": "assistant", "content": response}])
     result["task"] = build_task(branch, sentence)
     return result
+
+
+def input_digest(records):
+    """Bind each sentence to its source predictions and original assistant replies."""
+    inputs = []
+    for record in records:
+        branches = {}
+        for name in BRANCHES:
+            source = record["branches"][name]
+            prefix = source.get("prefix")
+            require(isinstance(prefix, list) and isinstance(source.get("task"), str),
+                    f"Missing {name} conversation idx={record['idx']}")
+            if source["status"] == "complete":
+                require(len(prefix) == 2 * len(STAGES) and all(
+                    isinstance(msg, dict) and msg.get("role") == ("user", "assistant")[i % 2]
+                    and isinstance(msg.get("content"), str) for i, msg in enumerate(prefix)
+                ), f"Invalid {name} conversation idx={record['idx']}")
+            fields = {key: value for key, value in source.items() if key not in ("prefix", "task")}
+            branches[name] = {**fields, "responses": prefix[1::2]}
+        inputs.append({**record, "branches": branches})
+    return sha256_json(inputs)
 
 
 def freeze_sources(trf_root: Path, helpfulness_root: Path, limit=None):

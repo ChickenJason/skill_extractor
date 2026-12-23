@@ -10,6 +10,7 @@ if str(PROJECT_ROOT / "code") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
 from helpfulness_interaction import sampling_runner  # noqa: E402
+from trf_interaction.voting import DEFAULT_IOU_THRESHOLD  # noqa: E402
 from common.io_utils import load_json, require, validate_run_id  # noqa: E402
 
 
@@ -37,7 +38,8 @@ def parse_args(argv=None):
     parser.add_argument("--reflection-rounds", type=int,
                         help="Additional three-stage reflection rounds (default: 1; 0 keeps baseline)")
     parser.add_argument("--temperature", type=float, help="Sampling temperature (default: 0.7)")
-    parser.add_argument("--iou-threshold", type=float, help="Family character IoU in (0, 1] (default: 0.5)")
+    parser.add_argument("--iou-threshold", type=float,
+                        help=f"Family character IoU in (0, 1] (multi_sample only, default {DEFAULT_IOU_THRESHOLD})")
     parser.add_argument("--limit", type=int, help="First N queries in idx order")
     parser.add_argument("--model")
     parser.add_argument("--max-tokens", type=int)

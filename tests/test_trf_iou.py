@@ -1,21 +1,12 @@
-"""TRF-only boundary policy: symmetric character IoU and deterministic family choice."""
+"""Self-annotation and both inference branches share the same boundary decisions."""
 
 import pytest
 
 from tests.test_trf_consensus_voting import prediction, samples, consensus_for
-from tests.self_annotator.test_hard_span_matcher import member, CONFIG
-from self_annotator.hard_span_matcher import character_iou, hard_match_family
+from tests.self_annotator.test_hard_span_matcher import CONFIG
+from self_annotator.hard_span_matcher import character_iou
 from self_annotator.consensus import aggregate_sentence
 from trf_interaction.voting import vote_samples, voting_configuration
-
-
-def match(members, threshold=0.5, total=5, **kwargs):
-    indexes = sorted({i for m in members for i in m["sample_indexes"]})
-    return hard_match_family(
-        members, sample_indexes=indexes, valid_sample_count=len(indexes),
-        exact_accept_votes=(total + 1) // 2, min_family_support=(total + 1) // 2,
-        total_samples=total, config=voting_configuration(total, threshold)["aggregation"]["hard_match"],
-        **kwargs)
 
 
 @pytest.mark.parametrize("left,right,expected", [
@@ -42,108 +33,81 @@ def test_iou_rejects_empty_or_reversed_intervals(bad):
         character_iou({"start": bad[0], "end": bad[1]}, {"start": 0, "end": 3})
 
 
-def test_exact_votes_precede_iou_and_rejected_winner_is_not_replaced():
-    members = [member("modal", "a" * 10, 0, 10, [0, 1]),
-               member("middle", "b" * 8, 1, 9, [2]),
-               member("small", "c" * 6, 2, 8, [3])]
-    result = match(members, threshold=0.7)
-    assert result["proposed_winner_label_id"] == "modal"
-    assert result["minimum_iou"] == 0.6 and not result["accepted"]
-    assert next(m for m in result["candidate_rankings"] if m["label_id"] == "middle")["minimum_iou"] == 0.75
-    assert result["winner_label_id"] is None  # No second attempt with the eligible middle boundary.
+def audited(sentence, values, threshold=0.4):
+    records = [
+        {"sample_index": i, "parse_status": "ok", "annotation": {
+            "has_skill": int(p["has_skill"]), "spans": p["spans"],
+        }} if p else {"sample_index": i, "parse_status": "failed"}
+        for i, p in enumerate(values)
+    ]
+    config = voting_configuration(len(values), threshold)["aggregation"]
+    return aggregate_sentence(1, sentence, records, config, total_samples=len(values))[:2]
 
 
-def test_minimum_iou_precedes_sample_order():
-    members = [member("wide", "x" * 10, 0, 10, [0]),
-               member("narrow", "x" * 6, 2, 8, [1]),
-               member("middle", "x" * 8, 1, 9, [2])]
-    result = match(members)
-    assert result["accepted"] and result["winner_label_id"] == "middle"
-    assert result["minimum_iou"] == 0.75
+def test_symmetric_iou_can_choose_a_less_frequent_middle_boundary():
+    sentence = "Contribute to insights communication to stakeholders"
+    wide = prediction(sentence, sentence)
+    middle = prediction(sentence, "insights communication to stakeholders")
+    short = prediction(sentence, "insights communication")
+    values = [wide, short, short, wide, middle]
+    assert CONFIG == voting_configuration(5)["aggregation"]["hard_match"]
+    for ordered in (values, values[::-1]):
+        decision, audit = audited(sentence, ordered)
+        assert decision["spans"] == ["insights communication to stakeholders"]
+        assert audit["families"][0]["hard_match"]["candidate_rankings"][0]["overlap_votes"] == 5
+        assert vote_samples(samples(*ordered), 5, sentence=sentence) == middle
 
 
-def test_average_iou_breaks_minimum_tie_without_vote_weighting():
-    members = [member("early", "x" * 10, 1, 11, [0, 1]),
-               member("best", "x" * 10, 0, 10, [2, 3]),
-               member("small", "x" * 5, 3, 8, [4]),
-               member("near_best", "x" * 9, 0, 9, [5])]
-    result = match(members, total=7)
-    assert result["winner_label_id"] == "best" and result["minimum_iou"] == 0.5
-    assert result["average_iou"] == pytest.approx((9/11 + 0.5 + 0.9) / 3, abs=1e-6)
-    # Changing the number of supporters of another boundary does not weight its IoU.
-    members[-1]["sample_indexes"].append(6)
-    members[-1]["exact_votes"] = 2
-    changed = match(members, total=7)
-    best = next(row for row in changed["candidate_rankings"] if row["label_id"] == "best")
-    assert best["average_iou"] == result["average_iou"]
+def test_family_threshold_uses_valid_count_and_sparse_indexes():
+    sentence = "project planning"
+    wide, narrow = prediction(sentence, sentence), prediction(sentence, "planning")
+    values = [None, None, None, None, wide, narrow, prediction(sentence)]
+    decision, audit = audited(sentence, values)
+    family = audit["families"][0]
+    assert family["support"] == 2 and family["sample_indexes"] == [4, 5]
+    assert family["hard_match"]["required_overlap_votes"] == 2
+    assert family["reason"] == "family_boundary_tie" and decision["status"] == "unsolved"
+    assert vote_samples(samples(*values), 7, sentence=sentence) == wide
 
 
-@pytest.mark.parametrize("first", ["wide", "narrow"])
-def test_equal_iou_uses_earliest_support_not_length(first):
-    members = [member("wide", "project planning", 0, 16, [0, 1] if first == "wide" else [2, 3]),
-               member("narrow", "planning", 8, 16, [0, 1] if first == "narrow" else [2, 3])]
-    result = match(list(reversed(members)))
-    assert result["accepted"] and result["winner_label_id"] == first
-    assert result["minimum_iou"] == result["average_iou"] == result["required_threshold"] == 0.5
-    assert match(members, include_audit=False, validated=True) == {
-        k: result[k] for k in ("accepted", "reason", "winner_label_id")}
+def test_split_merge_conflict_only_for_supported_families():
+    sentence = "alpha beta gamma SQL"
+    split, full = prediction(sentence, "alpha", "gamma"), prediction(sentence, "alpha beta gamma")
+    sql, empty = prediction(sentence, "SQL"), prediction(sentence)
+    values = [split, full, sql, empty, empty]
+    decision, audit = audited(sentence, values)
+    family = next(f for f in audit["families"] if len(f["members"]) == 3)
+    assert family["support"] == 2 and family["sample_indexes"] == [0, 1]
+    assert family["outcome"] == "audit_noise" and family["hard_match"] is None
+    assert decision["status"] == "unsolved"
+    values[2] = split
+    decision, audit = audited(sentence, values)
+    assert audit["families"][0]["reason"] == "family_split_merge_conflict"
+    assert consensus_for(sentence, values)["status"] == decision["status"] == "unsolved"
+    assert vote_samples(samples(*values), 5, sentence=sentence) == split
 
 
-def test_identical_support_order_uses_start_end_as_last_tiebreak():
-    members = [member("right", "x" * 10, 1, 11, [0, 1]),
-               member("left", "x" * 10, 0, 10, [0, 1]),
-               member("outer", "x" * 11, 0, 11, [2])]
-    assert match(members)["winner_label_id"] == "left"
-
-
-@pytest.mark.parametrize("threshold,accepted", [(0.5, True), (0.5 + 5e-13, True),
-                                                (0.5 + 1e-9, False), (0.6, False)])
-def test_fixed_threshold_keeps_float_tolerance(threshold, accepted):
-    members = [member("wide", "project planning", 0, 16, [0, 1]),
-               member("narrow", "planning", 8, 16, [2, 3])]
-    assert match(members, threshold)["accepted"] is accepted
-
-
-def test_overlap_chain_fails_on_zero_iou_and_keeps_full_answer_fallback():
+def test_overlap_chain_fails_and_falls_back_to_most_frequent_answer():
     sentence = "alpha beta gamma delta"
-    members = [member("modal", "alpha beta", 0, 10, [0, 1]),
-               member("bridge", "beta gamma", 6, 16, [2]),
-               member("tail", "gamma delta", 11, 22, [3])]
-    result = match(members)
-    assert result["minimum_iou"] == 0 and result["reason"] == "family_iou_overlap_failed"
     modal = prediction(sentence, "alpha beta")
     values = [modal, modal, prediction(sentence, "beta gamma"), prediction(sentence, "gamma delta"),
-              {"has_skill": False, "spans": []}]
-    assert consensus_for(sentence, values)["status"] == "unsolved"
+              prediction(sentence)]
+    decision, audit = audited(sentence, values)
+    assert audit["families"][0]["reason"] == "family_insufficient_overlap_votes"
+    assert consensus_for(sentence, values)["status"] == decision["status"] == "unsolved"
     assert vote_samples(samples(*values), 5, sentence=sentence) == modal
 
 
-def test_one_sample_cannot_inflate_family_support_with_two_disjoint_spans():
-    sentence = "alpha beta gamma SQL"
-    values = [prediction(sentence, "alpha", "gamma"), prediction(sentence, "alpha beta gamma"),
+@pytest.mark.parametrize("threshold,accepted", [(0.4, True), (0.400001, False), (1, False)])
+def test_custom_threshold_changes_consensus_but_keeps_complete_answer_fallback(threshold, accepted):
+    sentence = "abcde SQL"
+    broad = prediction(sentence, "abcde")
+    values = [broad, broad, prediction(sentence, "ab", "SQL"), prediction(sentence, "SQL"),
               prediction(sentence, "SQL")]
-    adapted = [{"sample_index": i, "parse_status": "ok", "annotation": {
-        "has_skill": 1, "spans": p["spans"]}} for i, p in enumerate(values)]
-    consensus, audit, _ = aggregate_sentence(0, sentence, adapted, voting_configuration(5)["aggregation"])
-    family = next(f for f in audit["families"] if len(f["members"]) == 3)
-    assert family["support"] == 2 and family["sample_indexes"] == [0, 1]
-    assert family["outcome"] == "audit_noise" and consensus["status"] == "unsolved"
-
-
-def test_trf_policy_does_not_change_self_annotator_choice():
-    members = [member("wide", "project planning", 0, 16, [0, 1]),
-               member("narrow", "planning", 8, 16, [2, 3])]
-    legacy = hard_match_family(members, sample_indexes=[0, 1, 2, 3], valid_sample_count=4,
-                              exact_accept_votes=3, min_family_support=3, config=CONFIG)
-    assert legacy["winner_label_id"] == "narrow"
-    assert match(members)["winner_label_id"] == "wide"
-
-
-def test_custom_iou_threshold_changes_family_acceptance_not_complete_answer_voting():
-    sentence = "project planning SQL"
-    wide, narrow = "project planning", "planning"
-    values = [prediction(sentence, wide), prediction(sentence, narrow, "SQL"),
-              prediction(sentence, wide, "SQL"), prediction(sentence, narrow), prediction(sentence, "SQL")]
-    assert vote_samples(samples(*values), 5, sentence=sentence) == prediction(sentence, wide, "SQL")
+    decision, audit = audited(sentence, values, threshold)
+    assert audit["families"][0]["hard_match"]["accepted"] is accepted
+    assert decision["status"] == ("accepted" if accepted else "unsolved")
+    # SQL alone and abcde alone each have two votes. SQL has higher mean set Jaccard.
+    expected = prediction(sentence, "abcde", "SQL") if accepted else prediction(sentence, "SQL")
     assert vote_samples(samples(*values), 5, sentence=sentence,
-                        configuration=voting_configuration(5, 0.6)) == prediction(sentence, narrow, "SQL")
+                        configuration=voting_configuration(5, threshold)) == expected

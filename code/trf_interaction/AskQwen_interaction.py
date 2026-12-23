@@ -7,6 +7,7 @@ from math import isfinite
 import time
 from typing import Any
 
+from common.failed_responses import format_failure, request_failure
 from common.io_utils import redact_secrets, utc_now
 from common.reflection_render import empty_usage, normalized_usage, valid_usage_counts
 from common.skill_spans import parse_response_with_reconstruction, parse_stage3_with_annotation
@@ -19,8 +20,8 @@ def run_reflection_step(client: Any, prompt: dict[str, Any], generation: dict[st
         raw = client.chat(deepcopy(prompt["messages"]), temperature=float(generation["temperature"]),
                           max_tokens=int(generation["max_tokens"]))
     except Exception as error:
-        return {"status": "request_error", "error": {"stage": stage, "type": type(error).__name__,
-                "message": redact_secrets(str(error), secrets or [])}}
+        return request_failure(stage, error, secrets)
+    content = None
     try:
         content = raw["content"]
         usage = normalized_usage(raw.get("usage"))
@@ -30,8 +31,7 @@ def run_reflection_step(client: Any, prompt: dict[str, Any], generation: dict[st
         if stage == "stage3":
             prediction, _, workspace_payload = parse_stage3_with_annotation(content, prompt["sentence"])
     except (ValueError, TypeError, KeyError) as error:
-        return {"status": "format_error", "error": {"stage": stage, "type": type(error).__name__,
-                "message": redact_secrets(str(error), secrets or [])}}
+        return format_failure(stage, error, content, secrets)
     return {"status": "complete", "content": content, "prediction": prediction, "error": None,
             "workspace_payload": workspace_payload,
             "usage": usage}

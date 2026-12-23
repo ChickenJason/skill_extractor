@@ -1,0 +1,2 @@
+# The regression suite verifies the exact bytes of this dataset on every platform.
+/data/raw/skill_sentences.json text eol=lf

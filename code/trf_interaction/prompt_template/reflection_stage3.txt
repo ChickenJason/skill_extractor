@@ -1,0 +1,3 @@
+<boundary_guidance>Self-reflection round <round_number>.
+Using this round's Stage 1 assessment and the target TRFs in the workspace, recheck missing skills, incorrect labels and span boundaries.
+Return only JSON with exactly annotated_sentence (string). Copy the entire target and only insert <skill>...</skill> around Skill spans. Tags must be balanced, nonempty, nonnested and nonoverlapping. Preserve every character, including spaces, punctuation and case; removing tags must reproduce the target exactly. If no Skill, return the full untagged sentence. No explanation.

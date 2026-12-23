@@ -13,7 +13,7 @@ from common.run_contract import (
 )
 from common.io_utils import indexed, require, utc_now
 from common.skill_spans import PARSER_VERSION, canonical_prediction
-from demo_retrieval.ranking import RANKING_RULES, RANKING_VERSION
+from demo_retrieval.ranking import RANKING_RULES, V2_METADATA, ranking_metadata
 from trf_interaction.core import span_keys
 
 SOURCE_BRANCHES = ("trf", "helpfulness")
@@ -37,10 +37,11 @@ def validate_parameters(value: Any) -> dict[str, Any]:
     require(isinstance(value, dict) and all(k in value for k in RETRIEVAL_FIELDS),
             "Missing retrieval parameters")
     result = {k: value[k] for k in RETRIEVAL_FIELDS}
+    # Frozen v2 baselines retain their original ordering for all three rules.
+    metadata = {k: result[k] for k in ("ranking_version", "tie_break")}
     require(all(type(result[k]) is int and result[k] > 0 for k in ("neighbors", "examples"))
             and result["ranking_rule"] in RANKING_RULES
-            and result["ranking_version"] == RANKING_VERSION
-            and result["tie_break"] == "score_desc, similarity_desc, idx_asc",
+            and metadata in (V2_METADATA, ranking_metadata(result["ranking_rule"])),
             "Invalid or unsupported retrieval parameters")
     return result
 
@@ -250,6 +251,22 @@ def freeze_sources(trf_root: Path, helpfulness_root: Path | None = None, *, limi
             "records": deepcopy(records[:limit] if limit is not None else records)}
 
 
+def validate_history(history, expected, *, stage4=False):
+    """Keep the role sequence and assistant answers aligned, independent of user wording."""
+    require(isinstance(history, list) and len(history) == len(expected) + int(stage4),
+            "Invalid conversation length")
+    for message, original in zip(history, expected):
+        require(isinstance(message, dict) and message.get("role") == original["role"]
+                and isinstance(message.get("content"), str)
+                and (original["role"] == "user" or message["content"] == original["content"]),
+                "Invalid conversation role or response")
+    if stage4:
+        last = history[-1]
+        require(isinstance(last, dict) and last.get("role") == "user"
+                and isinstance(last.get("content"), str) and last["content"].strip(),
+                "Missing Stage 4 task")
+
+
 def validate_snapshot(snapshot: Any) -> None:
     require(isinstance(snapshot, dict) and snapshot.get("schema_version") == RUN_SCHEMA
             and snapshot.get("parser_version") == PARSER_VERSION, "Unsupported interaction snapshot version")
@@ -275,4 +292,7 @@ def validate_snapshot(snapshot: Any) -> None:
     for row in rows:
         require((row.get("helpfulness") is not None) == ("helpfulness" in snapshot["sources"]),
                 "Frozen source availability differs")
-        require(derive_record(row, params) == row, f"Frozen eligibility/history differs idx={row['idx']}")
+        derived = derive_record(row, params)
+        validate_history(row.get("trf_history"), derived["trf_history"])
+        for key in ("eligible", "trf_eligible", "ineligibility_reasons", "disagrees"):
+            require(row.get(key) == derived[key], f"Frozen eligibility differs idx={row['idx']}")

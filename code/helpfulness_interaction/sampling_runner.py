@@ -2,7 +2,6 @@
 
 from common.qwen_runtime import require_credentials
 from helpfulness_inference.AskQwen_helpfulness import run_conversation
-from helpfulness_inference.core import template_material
 from helpfulness_interaction.sources import source_inputs, validate_records
 from trf_interaction.sampling import SamplingBranch, run as run_sampling
 from trf_interaction.voting import vote_samples
@@ -16,7 +15,7 @@ REAGGREGATION_FORBIDDEN = (
 
 def run(args, **kwargs):
     branch = SamplingBranch(
-        "helpfulness", SAMPLING_LABEL, template_material,
+        "helpfulness", SAMPLING_LABEL,
         source_inputs, validate_records, run_conversation, require_credentials, vote_samples,
     )
     return run_sampling(branch, args, **kwargs)

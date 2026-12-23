@@ -11,6 +11,7 @@ from tests import test_trf_sampling as ts, test_helpfulness_sampling as hs
 from tests import test_trf_reflection as tr, test_helpfulness_reflection as hr
 from tests.test_trf_interaction import fixture, args as mixed_args, Client
 from common import checkpoint_log, io_utils
+from common.qwen_client import QwenRequestError
 from common.run_contract import bind_checkpoint, checkpoint_identity
 from common.io_utils import load_json, read_jsonl
 
@@ -48,6 +49,75 @@ def run_case(request, fixture, monkeypatch):
     return run, group, reflect
 
 
+def test_failed_response_keeps_raw_text_and_retry_history(run_case):
+    run, group, reflect = run_case
+    path = group.parent / "failed_responses.jsonl"
+    raw = '  {\n  "annotated_sentence": "Use<skill>SQL</skill> ."}\n '
+    result, _ = run(actions={6: raw})
+    assert result["has_errors"]
+    entry, = read_jsonl(path)
+    manifest = load_json(group.parent / "manifest.json")
+    source = load_json(group.parent / "input_snapshot.json")["records"][0]
+    assert entry["run_id"] == manifest["run_id"] and entry["branch"] == manifest["branch"]
+    assert entry["group"] == group.name and entry["idx"] == source["idx"]
+    assert entry["sentence"] == source["sentence"] and entry["raw_response"] == raw
+    assert entry["round" if reflect else "sample_id"] == 2
+    assert entry["stage"] == "stage3" and entry["status"] == "format_error"
+    assert entry["error"]["message"] == "Stage 3 reconstruction has an insertion or deletion"
+    for name in ("predictions.jsonl", "statuses.jsonl", "checkpoints.jsonl"):
+        text = (group / name).read_text(encoding="utf-8")
+        assert "raw_response" not in text and "Use<skill>SQL" not in text
+
+    with path.open("ab") as stream:
+        stream.write(b'{"broken":')
+    result, _ = run(resume=True, actions={1 if reflect else 3: "again fake-secret"})
+    assert result["has_errors"]
+    first, second = read_jsonl(path)
+    assert first == entry and second["round" if reflect else "sample_id"] == 2
+    assert "fake" not in second["raw_response"] and "<redacted>" in second["raw_response"]
+    history = path.read_bytes()
+    assert not run(resume=True)[0]["has_errors"]
+    assert path.read_bytes() == history
+
+
+def test_only_rejected_stage2_responses_are_logged(run_case):
+    run, group, reflect = run_case
+    path = group.parent / "failed_responses.jsonl"
+    result, _ = run(actions={2: "invalid stage two"})
+    if not reflect and group.parent.parent.name == "trf_interaction":
+        # TRF sampling passes Stage 2 through without validation.
+        assert not result["has_errors"] and not path.exists()
+        return
+    assert result["has_errors"]
+    entry, = read_jsonl(path)
+    assert entry["stage"] == "stage2" and entry["raw_response"] == "invalid stage two"
+
+
+def test_request_without_reply_creates_no_response_log(run_case):
+    run, group, _ = run_case
+    assert run(actions={3: RuntimeError("timeout")})[0]["has_errors"]
+    assert not (group.parent / "failed_responses.jsonl").exists()
+
+
+def test_request_error_after_reply_preserves_response(run_case):
+    run, group, _ = run_case
+    error = QwenRequestError("bad usage", attempts=1, retriable=False, response_content="model reply")
+    assert run(actions={1: error})[0]["has_errors"]
+    entry, = read_jsonl(group.parent / "failed_responses.jsonl")
+    assert entry["status"] == "request_error" and entry["stage"] == "stage1"
+    assert entry["raw_response"] == "model reply" and entry["error"]["message"] == "bad usage"
+
+
+def test_mixed_trf_reflection_logs_rejected_response(fixture):
+    _, roots = fixture
+    opts = mixed_args(roots, "--scope", "all", "--limit", "1", "--variant", "all")
+    result = tr.runner.run(opts, client_factory=lambda **_: Client({5: "bad reflection"}))
+    assert result["has_errors"]
+    entry, = read_jsonl(Path(result["run_root"]) / "failed_responses.jsonl")
+    assert entry["group"] == "self_reflection_all" and entry["round"] == 1
+    assert entry["stage"] == "stage3" and entry["raw_response"] == "bad reflection"
+
+
 def test_only_boundary_snapshots_and_one_append_per_result(run_case, monkeypatch):
     run, group, reflect = run_case
     writes = Counter()
@@ -74,6 +144,7 @@ def test_only_boundary_snapshots_and_one_append_per_result(run_case, monkeypatch
     assert len(events) == (6 if reflect else 3)
     assert all("responses" not in row and "stage3_prompts" not in row for row in events)
     assert not (group.parent / checkpoint_log.UPDATES).exists()
+    assert not (group.parent / "failed_responses.jsonl").exists()
     stats = load_json(group.parent / "manifest.json")["performance"]
     assert stats["checkpoint_writes"] == len(events) and stats["checkpoint_seconds"] >= 0
 
@@ -111,6 +182,16 @@ def crash_after_sync(run, monkeypatch, *, actions=None, at=2):
         mp.setattr(checkpoint_log, "append_jsonl", crash)
         with pytest.raises(OSError, match="stop after fsync"):
             run(actions=actions)
+
+
+def test_replay_does_not_duplicate_failed_responses(run_case, monkeypatch):
+    run, group, reflect = run_case
+    crash_after_sync(run, monkeypatch, actions={3: "invalid reply"}, at=3 if reflect else 1)
+    path = group.parent / "failed_responses.jsonl"
+    entry, = read_jsonl(path)
+    assert entry["raw_response"] == "invalid reply"
+    assert not run(resume=True)[0]["has_errors"]
+    assert read_jsonl(path) == [entry]
 
 
 def test_torn_tail_resumes_frozen_stage_or_original_slot(run_case, monkeypatch):

@@ -49,8 +49,7 @@ def config_fixture() -> dict:
         "schema_version": 1,
         "module": "self_annotator",
         "annotation_schema": "skill-inline-span-v1",
-        "consensus_schema": "span-xmlc-majority-anchor-overlap-v2",
-        "input": "unused.json",
+        "consensus_schema": "span-xmlc-majority-iou-v3",
         "prompt": {"template": "template.txt"},
         "provider": {
             "name": "openai", "api_key": "test-key",
@@ -66,9 +65,8 @@ def config_fixture() -> dict:
             "min_exact_candidate_votes": 3, "min_exact_accept_votes": 3,
             "min_family_candidate_votes": 3, "hard_match_family_votes": 3,
             "hard_match": {
-                "overlap_metric": "anchor_character_coverage", "length_unit": "word_units",
-                "threshold_base": 0.5, "threshold_step": 0.1, "threshold_cap": 0.9,
-                "comparison_epsilon": 1e-8,
+                "overlap_metric": "character_iou", "selection_rule": "overlap_votes",
+                "iou_threshold": 0.4,
             },
         },
         "output": {"runs_root": "unused-runs"},
@@ -277,7 +275,7 @@ class ManifestSchemaTests(unittest.TestCase):
 
     def settings(self, config=None):
         return ASK.settings_payload(
-            input_path=self.input_path, records=[], template="<sentence_json>",
+            source_input_path=self.input_path, prompt_input_path=self.paths.prompts / "records.json", records=[],
             config=self.config if config is None else config, limit=None,
         )
 

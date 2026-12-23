@@ -13,8 +13,7 @@ if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
 from tests.run_fixtures import header, publish_results
-from common.run_contract import published_prompt_hashes
-from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, sha256_json
+from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from common.qwen_client import QwenRequestError
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction
 from helpfulness_inference.core import build_prompts as helpful_prompts
@@ -106,8 +105,6 @@ def source_fixture(root):
                     "generation": {"temperature": 0., "max_tokens": 1024, "timeout_seconds": 120., "max_retries": 5}}
         manifest = {**header(branch=branch, records=snapshots), "run_id": branch, "status": "completed_with_errors", "settings": settings,
                     "summary": {"expected_queries": 7, "statuses": {"complete": 6, "format_error": 1}}}
-        if branch == "helpfulness":
-            manifest["published_prompt_hashes"] = published_prompt_hashes(prompt_rows)
         atomic_write_json(directory / "manifest.json", manifest)
         atomic_write_json(directory / "prompts/records.json", snapshots)
         for name, rows in (("predictions", predictions), ("statuses", statuses), ("process", processes), ("prompts", prompt_rows)):
@@ -315,7 +312,6 @@ def test_trf_history_uses_snapshot_without_source_prompts_jsonl(fixture, prompt_
     for stage in sources.STAGES:
         saved[0]["prompts"][stage] += "\nSnapshot-only wording."
     atomic_write_json(snapshot_path, saved)
-    mutate_json(roots["trf"] / "manifest.json", lambda m: m.update(prompts_sha256=sha256_json(saved)))
     publish_results(roots["trf"])
     prompt_path = roots["trf"] / "prompts.jsonl"
     if prompt_file == "missing":
@@ -755,7 +751,7 @@ def test_new_id_overwrite_refused_and_tampered_snapshot_rejected(fixture):
         runner.run(args(roots))
     path = Path(result["run_root"]) / "input_snapshot.json"
     mutate_json(path, lambda snapshot: snapshot["records"][0].update(disagrees=True))
-    with pytest.raises(ValueError, match="eligibility/history"):
+    with pytest.raises(ValueError, match="Frozen eligibility differs"):
         runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]))
 
 
@@ -958,23 +954,23 @@ def test_interaction_snapshot_versions_are_still_checked(fixture, field):
         sources.validate_snapshot(frozen)
 
 
-def test_frozen_prompt_tampering_is_rejected(fixture):
+def test_extra_conversation_turn_is_rejected(fixture):
     _, roots = fixture
     result = runner.run(args(roots), client_factory=lambda **_: Client())
     path = Path(result["run_root"]) / "evidence_all/prompts/records.json"
     mutate_json(path, lambda rows: rows[0]["messages"].append({"role": "user", "content": "new history"}))
-    with pytest.raises(ValueError, match="Frozen prompts differ"):
+    with pytest.raises(ValueError, match="Invalid conversation length"):
         runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]))
 
 
 @pytest.mark.parametrize("variant", ["self_reflection", "evidence"])
-def test_changed_baseline_snapshot_refused_before_preview(fixture, variant):
-    project, roots = fixture
+def test_preview_reads_changed_baseline_prompt(fixture, variant):
+    _, roots = fixture
     mutate_json(roots["trf"] / "prompts/records.json",
                 lambda rows: rows[0]["prompts"].update(stage1="foreign text"))
-    with pytest.raises(ValueError, match="Frozen prompts changed"):
-        runner.run(args(roots, "--variant", variant, "--scope", "all"), preview=True)
-    assert not (project / "output/trf_interaction/.previews/experiment").exists()
+    result = runner.run(args(roots, "--variant", variant, "--scope", "all"), preview=True)
+    record = load_json(Path(result["preview_root"]) / "input_snapshot.json")["records"][0]
+    assert record["trf_history"][0]["content"] == "foreign text"
 
 
 def test_evidence_commits_individually_and_publishes_in_batches(fixture, monkeypatch):

@@ -1,0 +1,15 @@
+{
+  "defaults": "annotation_defaults.json",
+  "prompt": {
+    "template": "code/self_annotator/prompt_template/skill_annotation_qwen.txt"
+  },
+  "provider": {
+    "name": "aliyun-model-studio",
+    "api_key": "${DASHSCOPE_API_KEY}",
+    "base_url": "${DASHSCOPE_BASE_URL}"
+  },
+  "model": {
+    "name": "qwen3.7-plus-2026-05-26",
+    "strict_schema": false
+  }
+}

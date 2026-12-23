@@ -7,13 +7,10 @@ import json
 import re
 from typing import Any
 
-from self_annotator.config import ANNOTATION_SCHEMA
-from common.io_utils import utc_now
-
 OPEN_TAG = "<skill>"
 CLOSE_TAG = "</skill>"
 JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
-PARSER_VERSION = "inline-parser-v5.0"
+PARSER_VERSION = "inline-parser-v5.1"
 
 
 def _json_object(value: str) -> dict[str, Any] | None:
@@ -334,6 +331,7 @@ def parse_raw_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "sentence": sentence,
                     "model": record.get("model"),
                     "sample_index": sample_index,
+                    "request_status": sample["status"],
                     "parse_status": parse_status,
                     "parse_error": parse_error,
                     "parser_version": PARSER_VERSION,
@@ -345,37 +343,3 @@ def parse_raw_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 }
             )
     return parsed_records
-
-
-def build_parse_summary(parsed_records: list[dict[str, Any]]) -> dict[str, Any]:
-    methods = sorted(
-        {
-            method
-            for record in parsed_records
-            for method in record.get("recovery_methods", [])
-        }
-    )
-    errors: dict[str, int] = {}
-    for record in parsed_records:
-        if record.get("parse_status") != "failed":
-            continue
-        error = str(record.get("parse_error") or "unknown")
-        errors[error] = errors.get(error, 0) + 1
-    return {
-        "updated_at": utc_now(),
-        "annotation_schema": ANNOTATION_SCHEMA,
-        "parser_version": PARSER_VERSION,
-        "records": len(parsed_records),
-        "statuses": {
-            status: sum(record["parse_status"] == status for record in parsed_records)
-            for status in ("ok", "recovered", "failed")
-        },
-        "recovery_methods": {
-            method: sum(
-                method in record.get("recovery_methods", [])
-                for record in parsed_records
-            )
-            for method in methods
-        },
-        "failure_reasons": errors,
-    }

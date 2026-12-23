@@ -25,8 +25,8 @@ if (-not $Resume) {
     if (-not $TestSet) {
         throw "New runs require -TestSet"
     }
-    if (-not $RetrievalInput -and -not $ExampleSet) {
-        throw "Raw retrieval requires -ExampleSet"
+    if (-not $RetrievalInput -and (-not $ExampleSet -or -not $Decisions)) {
+        throw "Raw retrieval requires -ExampleSet and -Decisions"
     }
 }
 $ProjectRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))

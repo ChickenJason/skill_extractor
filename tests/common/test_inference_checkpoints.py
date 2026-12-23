@@ -11,7 +11,7 @@ from common import io_utils
 from self_annotator.config import load_config
 from common.inference_outputs import RESULT_FILE_NAMES
 from common.io_utils import load_json, read_jsonl
-from common.run_contract import bind_checkpoint
+from common.run_contract import bind_checkpoint, checkpoint_identity
 from helpfulness_inference import runner as helpfulness
 from trf_inference import runner as trf
 
@@ -210,17 +210,20 @@ def test_last_append_survives_partial_output_failure_without_online_retry(baseli
     assert load_json(root / "manifest.json")["summary"] == load_json(root / "summary.json")
 
 
-def test_resume_checks_content_before_repairing_interrupted_log(baseline, monkeypatch):
-    runner, root, run, calls = baseline
+def test_resume_checks_input_before_repairing_interrupted_log(baseline):
+    _, root, run, calls = baseline
     run()
     log = root / "attempts.jsonl"
     with log.open("ab") as stream:
         stream.write(b'{"idx":')
+    path = root / "prompts/records.json"
+    rows = load_json(path)
+    rows[0]["sentence"] += " changed"
+    io_utils.atomic_write_json(path, rows)
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     calls.clear()
     with pytest.raises(FileExistsError):
         run()
-    monkeypatch.setattr(runner, "template_material", lambda records: ["changed"])
     with pytest.raises(ValueError, match="new run-id"):
         run("--resume")
     assert not calls
@@ -232,6 +235,9 @@ def test_baseline_records_have_explicit_branch_and_no_prompt_labels(baseline):
     run()
     manifest = load_json(root / "manifest.json")
     assert manifest["mode"] == "inference"
+    assert not {"template_sha256", "prompts_sha256", "published_prompt_hashes"} & manifest.keys()
+    assert "prompts.jsonl" not in manifest["results_sha256"]
+    assert all("prompt_sha256" not in row for row in read_jsonl(root / "attempts.jsonl"))
     assert manifest["branch"] == runner.__package__.removesuffix("_inference")
     assert manifest["provider"]["resolved"] == "qwen"
     for name in ("manifest.json", "prompts/records.json", *RESULT_FILE_NAMES):
@@ -239,7 +245,7 @@ def test_baseline_records_have_explicit_branch_and_no_prompt_labels(baseline):
     assert not (root / "results.jsonl").exists()
 
 
-@pytest.mark.parametrize("damage", ["missing", "branch", "run_id", "prompt_sha256", "spans", "parsed", "manifest", "prompt_version"])
+@pytest.mark.parametrize("damage", ["missing", "branch", "run_id", "checkpoint_sha256", "spans", "parsed", "manifest", "prompt_version"])
 def test_foreign_attempts_refused_before_repair(baseline, damage):
     _, root, run, calls = baseline
     run()
@@ -249,7 +255,7 @@ def test_foreign_attempts_refused_before_repair(baseline, damage):
         path = root / "manifest.json"
         io_utils.atomic_write_json(path, {**load_json(path), "prompt_version": "obsolete"})
     elif damage == "missing":
-        for key in ("branch", "run_id", "prompt_sha256"):
+        for key in ("branch", "run_id", "checkpoint_sha256"):
             rows[0].pop(key, None)
     elif damage == "parsed":
         rows[0]["parsed"]["stage3"]["spans"][0]["start"] = 100
@@ -267,32 +273,90 @@ def test_foreign_attempts_refused_before_repair(baseline, damage):
     assert len(calls) == 12
 
 
-def test_dynamic_layout_uses_only_actual_examples(baseline, monkeypatch):
+def test_resume_reuses_all_three_saved_prompts(baseline, monkeypatch):
     from helpfulness_inference import core
     module, root, run, calls = baseline
     run(fail=(1, 3))
-    if module is trf:
-        from trf_inference import core as trf_core
-        render_trf = trf_core.build_prompts
-        monkeypatch.setattr(trf_core, "build_prompts",
-                            lambda q, e: {**render_trf(q, e), "stage3": "changed"})
-        with pytest.raises(ValueError, match="new run-id"):
-            run("--resume")
-        assert len(calls) == 12
-        return
-    render = core.build_stage3_prompt
-    def changed(q, e, stage2=None):
-        text = render(q, e, stage2)
-        if stage2 and len(e["demonstrations"]) > 1:
-            return text + " additional dynamic guidance"
-        return text
-    monkeypatch.setattr(core, "build_stage3_prompt", changed)
-    with pytest.raises(ValueError, match="new run-id"):
-        run("--resume")
-    assert len(calls) == 12
-    monkeypatch.setattr(core, "build_stage3_prompt",
-                        lambda q, e, stage2=None: render(q, e, stage2) if e["demonstrations"] else "unused")
+    path = root / "prompts/records.json"
+    records = load_json(path)
+    records[0]["prompts"]["stage2"] += " updated"
+    records[0]["prompts"]["stage3"] += " frozen guidance"
+    io_utils.atomic_write_json(path, records)
+    monkeypatch.setattr(module, "build_prompts", lambda *_: pytest.fail("Unexpected re-render"))
+    monkeypatch.setattr(core, "build_stage3_prompt", lambda *_: pytest.fail("Unexpected re-render"))
     assert run("--resume")["statuses"] == {"complete": 4}
+    assert calls[12:] == [(1, 1), (1, 2), (1, 3)]
+    published = read_jsonl(root / "prompts.jsonl")
+    assert published[0]["prompts"] == records[0]["prompts"]
+    assert published[1]["prompts"] == records[1]["prompts"]
+
+
+def test_pending_helpfulness_legacy_slots_are_not_sent_on_resume(tmp_path, monkeypatch):
+    _, root, run, calls = make_baseline(helpfulness, tmp_path, monkeypatch)
+    run(fail=(1, 3))
+    path = root / "prompts/records.json"
+    records = load_json(path)
+    expected = records[0]["prompts"]["stage3"]
+    records[0]["prompts"]["stage3"] = (
+        "Old task\nExample 1 (helpfulness=<score from Stage 2>):\n"
+        'Pseudo-label: ["SQL"]\nReason: "<reason from Stage 2>"'
+    )
+    io_utils.atomic_write_json(path, records)
+    before = path.read_bytes()
+    assert run("--resume")["statuses"] == {"complete": 4}
+    assert calls[12:] == [(1, 1), (1, 2), (1, 3)]
+    assert read_jsonl(root / "prompts.jsonl")[0]["prompts"]["stage3"] == expected
+    assert path.read_bytes() == before
+
+
+def test_saved_reason_limit_applies_only_to_runs_that_recorded_it(tmp_path, monkeypatch):
+    from common.inference_outputs import _validate_attempt
+    _, root, run, calls = make_baseline(helpfulness, tmp_path, monkeypatch)
+    run()
+    path = root / "prompts/records.json"
+    records = load_json(path)
+    assert records[0]["max_reason_words"] == 16
+    manifest = load_json(root / "manifest.json")
+    attempt = read_jsonl(root / "attempts.jsonl")[0]
+    attempt.pop("checkpoint_sha256")
+    ratings = attempt["parsed"]["stage2"]
+    ratings["helpfulness"][0]["reason"] = "word " * 17
+    attempt["responses"]["stage2"]["content"] = json.dumps(ratings)
+    with pytest.raises(ValueError, match="exceeds 16 words"):
+        _validate_attempt(bind_checkpoint(attempt, manifest["config_sha256"]), records[0], manifest)
+    records[0].pop("max_reason_words")
+    _validate_attempt(bind_checkpoint(attempt, manifest["config_sha256"]), records[0], manifest)
+    ratings["helpfulness"][0]["reason"] = "  "
+    attempt["responses"]["stage2"]["content"] = json.dumps(ratings)
+    with pytest.raises(ValueError, match="non-empty"):
+        _validate_attempt(bind_checkpoint(attempt, manifest["config_sha256"]), records[0], manifest)
+    assert len(calls) == 12
+
+
+def test_legacy_prompt_hashes_do_not_require_rebuilding_old_logs(baseline):
+    _, root, run, calls = baseline
+    run(fail=(1, 3))
+    manifest = load_json(root / "manifest.json")
+    manifest.pop("input_sha256")
+    manifest.update(template_sha256="a" * 64, prompts_sha256="b" * 64)
+    manifest["results_sha256"]["prompts.jsonl"] = "c" * 64
+    manifest["config_sha256"] = checkpoint_identity(manifest)
+    io_utils.atomic_write_json(root / "manifest.json", manifest)
+    path = root / "attempts.jsonl"
+    attempts = read_jsonl(path)
+    for row in attempts:
+        row.pop("checkpoint_sha256")
+        row["prompt_sha256"] = "d" * 64
+    io_utils.atomic_write_jsonl(path, [bind_checkpoint(row, manifest["config_sha256"]) for row in attempts])
+    committed = path.read_bytes()
+
+    assert run("--resume")["statuses"] == {"complete": 4}
+    assert calls[12:] == [(1, 1), (1, 2), (1, 3)]
+    assert path.read_bytes().startswith(committed)
+    assert "prompt_sha256" not in read_jsonl(path)[-1]
+    assert "prompts.jsonl" not in load_json(root / "manifest.json")["results_sha256"]
+    assert run("--resume")["statuses"] == {"complete": 4}
+    assert len(calls) == 15
 
 
 def test_rejects_retired_metadata_inside_settings(baseline):
@@ -309,7 +373,7 @@ def test_rejects_retired_metadata_inside_settings(baseline):
 
 @pytest.mark.parametrize("baseline", [helpfulness], indirect=True)
 @pytest.mark.parametrize("damage", ["missing", "ratings", "failed_call"])
-def test_actual_dynamic_stage_must_match_ratings(baseline, damage):
+def test_stage3_requires_prompt_and_valid_ratings(baseline, damage):
     _, root, run, calls = baseline
     run(fail=(1, 3) if damage == "failed_call" else None)
     log = root / "attempts.jsonl"
@@ -318,7 +382,7 @@ def test_actual_dynamic_stage_must_match_ratings(baseline, damage):
         rows[0]["responses"]["stage2"]["content"] = '{"helpfulness":[]}'
     else:
         rows[0]["stage3_prompt"] = None
-    # Keep the envelope valid so this exercises reconstruction of the dynamic prompt.
+    # Rebind the row to exercise the stage and rating checks.
     rows[0].pop("checkpoint_sha256")
     rows[0] = bind_checkpoint(rows[0], load_json(root / "manifest.json")["config_sha256"])
     io_utils.atomic_write_jsonl(log, rows)

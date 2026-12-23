@@ -32,8 +32,8 @@ FIXTURE_PATHS = {
     "demo_input": "data/raw/skill_sentences.json",
     "decisions": "output/self_annotator/annotation-fixture/selected/decisions.jsonl",
     "demo_embeddings": "output/context_embeddings/skill_sentences.pkl",
-    "query_input": "data/raw/synthetic_jd_sentences_100.json",
-    "query_embeddings": "output/context_embeddings/synthetic_jd_sentences_100.pkl",
+    "query_input": "data/raw/fixture_queries.json",
+    "query_embeddings": "output/context_embeddings/fixture_queries.pkl",
     "trf_input": "output/TRF/trf.json",
     "trf_embeddings": "output/context_embeddings/TRF_trf.pkl",
 }
@@ -347,6 +347,21 @@ class TrfCoreTests(unittest.TestCase):
 
 
 class RankingTests(unittest.TestCase):
+    def test_exact_ranking_only_requires_votes_used_for_this_decision(self) -> None:
+        positive = decision(1, "SQL", "hash", exact_votes=3)
+        positive.pop("existence_consensus")
+        negative = decision(2, "none", "hash", status="negative")
+        negative["existence_consensus"] = {"no_skill_votes": 4}
+        self.assertEqual(ranking.score_decision(positive)["score"], 3)
+        self.assertEqual(ranking.score_decision(negative)["score"], 4)
+        for value in (-1, True, None):
+            positive["accepted_span_details"][0]["exact_votes"] = value
+            negative["existence_consensus"]["no_skill_votes"] = value
+            with self.assertRaisesRegex(ValueError, "exact_votes"):
+                ranking.score_decision(positive)
+            with self.assertRaisesRegex(ValueError, "no_skill_votes"):
+                ranking.score_decision(negative)
+
     def test_exact_votes_averages_all_accepted_spans(self) -> None:
         positive = decision(1, "SQL and Python", "hash", exact_votes=5)
         positive["accepted_span_details"].append({"exact_votes": 3, "accepted_by": "exact_vote"})
@@ -372,13 +387,22 @@ class RankingTests(unittest.TestCase):
         self.assertEqual(len(f1["per_sample"]), 5)
         self.assertEqual(f1["ranking_rule"], "span_f1")
         positive["existence_consensus"]["invalid_votes"] = 1
+        for original in (f1, jaccard):
+            rule = original["ranking_rule"]
+            measured = ranking.score_span_sets(positive, audit, rule)
+            self.assertEqual(measured, {**original, "invalid_votes": 1})
+            self.assertEqual(measured["formula"], f"sum(valid_sample_to_final_{rule}) / valid_votes")
+        audit["sample_label_ids"]["0"] = []
         self.assertAlmostEqual(
             ranking.score_span_sets(positive, audit, "span_f1")["score"],
-            (3 + 2 * 2 / 3) / 6,
+            (2 + 2 * 2 / 3) / 5,
         )
-        audit["sample_label_ids"]["0"] = []
-        with self.assertRaisesRegex(ValueError, "votes disagree"):
+        audit["sample_label_ids"]["0"] = ["duplicate", "duplicate"]
+        with self.assertRaisesRegex(ValueError, "invalid labels"):
             ranking.score_span_sets(positive, audit, "span_f1")
+        audit["sample_label_ids"].pop("0")
+        with self.assertRaisesRegex(ValueError, "sample indexes"):
+            ranking.score_span_sets(positive, audit, "span_jaccard")
 
     def test_negative_empty_sets_and_audit_alignment(self) -> None:
         negative = decision(2, "none", "hash", status="negative", existence_votes=4)
@@ -403,6 +427,38 @@ class RankingTests(unittest.TestCase):
             path.write_text("", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "cover every"):
                 ranking.load_span_scores(path, {2: negative}, "span_f1")
+
+    def test_span_ties_use_valid_count_before_similarity_only_in_reranking(self) -> None:
+        query = {"idx": 99, "sentence": "query"}
+        # The highest-scoring candidate outside the nearest five must stay out.
+        rows = [(1, .99, .8, 5), (2, .95, 1., 3), (3, .80, 1., 4),
+                (4, .85, 1., 4), (5, .85, 1., 4), (6, .75, 1., 5)]
+        for rule in ("span_f1", "span_jaccard", "exact_votes"):
+            inputs = {
+                "demos": [
+                    {"idx": i, "sentence": str(i), "status": "accepted",
+                     "score_source": {"ranking_rule": rule, "score": score, "valid_votes": valid}}
+                    for i, _, score, valid in reversed(rows)
+                ],
+                "demo_vectors": {i: (sim, (1 - sim ** 2) ** .5) for i, sim, _, _ in rows},
+                "query_vectors": {99: (1., 0.)},
+                "same_dataset": False,
+            }
+            nearest, selected = ranking.rank_examples(query, inputs, neighbors=5, examples=5)
+            self.assertEqual([item["idx"] for item in nearest], [1, 2, 4, 5, 3])
+            expected = [2, 4, 5, 3, 1] if rule == "exact_votes" else [4, 5, 3, 2, 1]
+            self.assertEqual([item["idx"] for item in selected], expected)
+
+    def test_equal_span_means_tie_across_different_sample_counts(self) -> None:
+        for rule, labels in (("span_f1", ["a", "b", "c"]), ("span_jaccard", list("abcde"))):
+            final = labels[:-1]
+            for valid in (3, 5):
+                row = {"idx": 1, "status": "accepted",
+                       "existence_consensus": {"valid_votes": valid, "invalid_votes": 5 - valid},
+                       "accepted_span_details": [{"label_id": key} for key in final]}
+                audit = {"idx": 1, "valid_sample_indexes": list(range(valid)),
+                         "sample_label_ids": {str(i): labels for i in range(valid)}}
+                self.assertEqual(ranking.score_span_sets(row, audit, rule)["score"], .8)
 
     def test_nearest_then_score_similarity_and_idx(self) -> None:
         inputs = {
@@ -751,7 +807,7 @@ class TrfRunTests(unittest.TestCase):
                     runner.run(self.args("--run-id", "repeat", "--resume"))
                 self.assertEqual(before, {p: p.read_bytes() for p in run_root.rglob("*") if p.is_file()})
 
-    def test_resume_compares_prompt_content_independent_of_input_path(self) -> None:
+    def test_resume_compares_query_content_independent_of_input_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.make_fixture(root)
@@ -769,7 +825,7 @@ class TrfRunTests(unittest.TestCase):
                 result = runner.run(moved, client_factory=lambda **_: FakeClient())
                 self.assertEqual(result["statuses"], {"complete": 1})
                 write_json(alternate, [{"idx": 1, "sentence": "SQL!"}])
-                with self.assertRaisesRegex(ValueError, "Resume prompts differ"):
+                with self.assertRaisesRegex(ValueError, "Resume queries or retrieval evidence differ"):
                     runner.run(moved)
 
     def test_historical_preview_artifacts_are_untouched(self) -> None:
