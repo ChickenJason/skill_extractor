@@ -1,36 +1,24 @@
-Independently review the original target sentence
-and the available expert predictions.
+Independently review the original target sentence and the available expert predictions.
 
 Check the following:
 
 1. Has either expert missed a valid Skill?
-2. Has either expert incorrectly identified
-   a non-Skill expression as a Skill?
-3. Where the experts disagree on boundaries,
-   which span best captures the complete
-   Skill concept?
-4. Where the experts agree, could their shared
-   prediction still contain an omission,
-   an incorrect label, or a boundary error?
-5. Are there any additional Skills that neither
-   expert identified?
+2. Has either expert incorrectly identified a non-Skill expression as a Skill?
+3. Where the experts disagree on boundaries, which span best captures the complete Skill concept?
+4. Where the experts agree, could their shared prediction still contain an omission, an incorrect label, or a boundary error?
+5. Are there any additional Skills that neither expert identified?
 
 Base your final judgment on the original sentence.
 Do not automatically favor either expert.
 
-You may retain, combine, revise, reject, or add
-Skill spans.
+You may retain, combine, revise, reject, or add Skill spans.
 
 Return only a JSON object with exactly one field:
 {"annotated_sentence":"..."}
 
 Copy the original sentence character for character.
-Insert <skill>...</skill> around each valid,
-contiguous Skill span.
+Insert <skill>...</skill> around each valid, contiguous Skill span.
 
-Preserve all original words, spaces, punctuation,
-and capitalization. Tags must be balanced,
-nonempty, nonnested, and nonoverlapping.
+Preserve all original words, spaces, punctuation, and capitalization. Tags must be balanced, nonempty, nonnested, and nonoverlapping.
 
-If no Skill exists, return the original sentence
-unchanged.
+If no Skill exists, return the original sentence unchanged.
