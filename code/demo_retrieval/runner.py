@@ -12,6 +12,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from common.consensus.config import consensus_scope  # noqa: E402
 from common.io_utils import validate_run_id  # noqa: E402
 from demo_retrieval.cli import raw_paths  # noqa: E402
 from demo_retrieval.core import load_inputs  # noqa: E402
@@ -36,6 +37,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+@consensus_scope()
 def run(args: argparse.Namespace) -> dict[str, object]:
     validate_run_id(args.retrieval_id)
     params = effective_parameters(neighbors=args.neighbors, examples=args.examples,

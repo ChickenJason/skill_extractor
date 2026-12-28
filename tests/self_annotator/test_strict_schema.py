@@ -43,13 +43,21 @@ QUERY = {
 }
 
 
+from common.consensus import load_consensus_config
+from self_annotator.config import load_config
+
+
+def model_only(config):
+    return {k: v for k, v in config.items() if k not in ("aggregation", "consensus_schema")}
+
+
 def config_fixture() -> dict:
     """A standalone fixture, independent of project configs, prompts, and datasets."""
     return {
         "schema_version": 1,
         "module": "self_annotator",
         "annotation_schema": "skill-inline-span-v1",
-        "consensus_schema": "span-xmlc-majority-iou-v3",
+        **load_consensus_config(),
         "prompt": {"template": "template.txt"},
         "provider": {
             "name": "openai", "api_key": "test-key",
@@ -59,15 +67,6 @@ def config_fixture() -> dict:
         "generation": {
             "samples": 5, "max_tokens": 128, "max_retries": 4,
             "temperature": 0.7, "timeout_seconds": 30,
-        },
-        "aggregation": {
-            "min_valid_samples": 3, "min_has_skill_votes": 3, "min_no_skill_votes": 4,
-            "min_exact_candidate_votes": 3, "min_exact_accept_votes": 3,
-            "min_family_candidate_votes": 3, "hard_match_family_votes": 3,
-            "hard_match": {
-                "overlap_metric": "character_iou", "selection_rule": "overlap_votes",
-                "iou_threshold": 0.4,
-            },
         },
         "output": {"runs_root": "unused-runs"},
     }
@@ -184,9 +183,9 @@ class AnnotationSchemaTests(unittest.TestCase):
                     ASK.build_client(config)
                 with tempfile.TemporaryDirectory() as directory:
                     path = Path(directory) / "config.json"
-                    path.write_text(json.dumps(config), encoding="utf-8")
+                    path.write_text(json.dumps(model_only(config)), encoding="utf-8")
                     with self.assertRaisesRegex(error_type, message):
-                        ASK.RuntimeConfig(ASK.load_config(path))
+                        ASK.RuntimeConfig(load_config(path))
 
     def test_sdk_serializes_exact_strict_schema_and_raw_records_keep_it(self) -> None:
         requests = []
@@ -200,13 +199,12 @@ class AnnotationSchemaTests(unittest.TestCase):
             os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True,
         ):
             config_path = Path(directory) / "config.json"
-            config_path.write_text(json.dumps(config_fixture()), encoding="utf-8")
-            config = ASK.RuntimeConfig(ASK.load_config(config_path))
+            config_path.write_text(json.dumps(model_only(config_fixture())), encoding="utf-8")
+            config = ASK.RuntimeConfig(load_config(config_path))
             with mock_sdk(respond) as sdk:
                 client = ASK.build_client(config, client=sdk)
-                record = ASK.generate_responses_per_query_multiquery(client, QUERY, config["generation"])
-            self.assertEqual(record["status"], "complete")
-            samples = record["samples"]
+                samples = [ASK.generate_response_per_query(client, QUERY, config["generation"], sample_index=i)
+                           for i in range(5)]
             self.assertEqual(len(samples), 5)
             self.assertTrue(all(sample["response_format"] == EXPECTED_FORMAT for sample in samples))
         self.assertEqual(len(requests), 5)
@@ -229,15 +227,15 @@ class AnnotationSchemaTests(unittest.TestCase):
 
         config = config_fixture()
         with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True), mock_sdk(respond) as sdk:
-            result = ASK.generate_response_per_query(
-                ASK.build_client(config, client=sdk), QUERY, config["generation"],
-            )
+            with self.assertRaises(ASK.QwenRequestError) as caught:
+                ASK.generate_response_per_query(
+                    ASK.build_client(config, client=sdk), QUERY, config["generation"],
+                )
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0]["response_format"], EXPECTED_FORMAT)
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["attempts"], 1)
-        self.assertFalse(result["error"]["retriable"])
-        self.assertEqual(result["response_format"], EXPECTED_FORMAT)
+        self.assertTrue(caught.exception.fatal)
+        self.assertFalse(caught.exception.retriable)
+        self.assertEqual(caught.exception.attempts, 1)
 
     def test_sdk_refusal_is_a_nonretryable_failure_even_with_content(self) -> None:
         for content in (None, '{"annotated_sentence":"Synthetic."}'):
@@ -282,7 +280,7 @@ class ManifestSchemaTests(unittest.TestCase):
     def manifest(self, settings, *, resume=False):
         if resume:
             previous = ASK.load_resume_manifest(self.paths, settings, self.config)
-            return ASK._mark_resumed(self.paths, previous)
+            return previous
         return ASK.create_manifest(self.paths, settings=settings,
                                    config=self.config, base_url="https://example.invalid/v1")
 
@@ -296,7 +294,7 @@ class ManifestSchemaTests(unittest.TestCase):
         manifest = self.manifest(settings)
         self.assertEqual(manifest["settings"], settings)
         resumed = self.manifest(self.settings(), resume=True)
-        self.assertIn("resumed_at", resumed)
+        self.assertEqual(manifest, resumed)
 
     def test_qwen_manifest_records_non_strict_mode_and_resumes(self) -> None:
         self.config["provider"]["name"] = "qwen"
@@ -307,9 +305,9 @@ class ManifestSchemaTests(unittest.TestCase):
             "strict_schema": False, "response_schema_name": None,
             "response_schema_sha256": None,
         })
-        self.manifest(settings)
+        manifest = self.manifest(settings)
         resumed = self.manifest(self.settings(), resume=True)
-        self.assertIn("resumed_at", resumed)
+        self.assertEqual(manifest, resumed)
 
     def test_manifest_without_mode_metadata_cannot_resume_or_be_rewritten(self) -> None:
         self.config["provider"]["name"] = "qwen"

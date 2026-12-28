@@ -15,7 +15,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT / "code") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
-from trf_interaction.voting import DEFAULT_IOU_THRESHOLD  # noqa: E402
 from common.io_utils import (  # noqa: E402
     append_jsonl, atomic_write_json, atomic_write_jsonl, load_json, read_recoverable_jsonl, require,
     resolve_project_path, utc_now, validate_run_id,
@@ -60,8 +59,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--workers", type=int,
                         help="Maximum simultaneous conversations (multi_sample or self_reflection, default: 1)")
     parser.add_argument("--temperature", type=float, help="Sampling temperature (multi_sample only; default: 0.7)")
-    parser.add_argument("--iou-threshold", type=float,
-                        help=f"Family character IoU in (0, 1] (multi_sample only, default {DEFAULT_IOU_THRESHOLD})")
     parser.add_argument("--reaggregate-from", help="Offline re-vote an existing multi_sample directory into a new run-id")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
@@ -80,7 +77,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--workers requires --variant multi_sample or self_reflection")
     if args.reaggregate_from:
         if args.resume or args.variant not in (None, "multi_sample") or any(getattr(args, key) is not None for key in (
-                "trf_run", "helpfulness_run", "scope", "limit", "model", "max_tokens", "reflection_rounds", "samples", "temperature", "iou_threshold")):
+                "trf_run", "helpfulness_run", "scope", "limit", "model", "max_tokens", "reflection_rounds", "samples", "temperature")):
             parser.error("--reaggregate-from accepts only a new --run-id, optional multi_sample variant and --no-progress")
         return args
     if not args.resume:
@@ -91,8 +88,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             if args.scope not in (None, "all") or args.helpfulness_run or args.reflection_rounds is not None:
                 parser.error("multi_sample supports scope=all and no Helpfulness/reflection options")
             return args
-        if args.samples is not None or args.temperature is not None or args.iou_threshold is not None:
-            parser.error("--samples, --temperature and --iou-threshold require --variant multi_sample")
+        if args.samples is not None or args.temperature is not None:
+            parser.error("--samples and --temperature require --variant multi_sample")
         scope = args.scope or ("all" if variant == "self_reflection" else "both")
         if not args.trf_run:
             parser.error("New runs require --trf-run")
@@ -379,11 +376,11 @@ def run(args: argparse.Namespace, *, client_factory: Callable[..., Any] | None =
     if sampling:
         from trf_interaction.sampling_runner import run as run_sampling
         return run_sampling(args, project_root=PROJECT_ROOT, client_factory=client_factory,
-                            progress=progress, preview=preview, saved_manifest=saved)
+                            progress=progress, preview=preview)
     require(args.workers is None or variant == "self_reflection",
             "--workers requires a multi_sample or self_reflection run")
-    require(args.samples is None and args.temperature is None and args.iou_threshold is None,
-            "--samples, --temperature and --iou-threshold require a multi_sample run")
+    require(args.samples is None and args.temperature is None,
+            "--samples and --temperature require a multi_sample run")
     if variant == "self_reflection":
         from trf_interaction.reflection_runner import run as run_reflection
         return run_reflection(args, project_root=PROJECT_ROOT, credentials=require_credentials,

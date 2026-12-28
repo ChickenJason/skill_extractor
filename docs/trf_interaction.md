@@ -56,7 +56,6 @@ TRF 基线目录 → 读取目标句、基线预测和状态
 | 额外反思轮数 | `-ReflectionRounds` | `--reflection-rounds` | `R` 默认为 1，允许 0，仅适用于包含反思的运行 |
 | 采样数 | `-Samples` | `--samples` | `N` 默认为 5，任意正整数，仅独立采样可用 |
 | 采样温度 | `-Temperature` | `--temperature` | 仅独立采样可指定，默认 0.7，允许有限非负数，包括 0 |
-| 字符区间 IoU 门槛 | `-IouThreshold` | `--iou-threshold` | 仅独立采样可指定，默认 0.4，范围 `(0, 1]` |
 | 查询数 | `-Limit` | `--limit` | 正整数。按 `idx` 升序取前若干句，再按组筛选。省略时使用全部查询 |
 | 模型与每阶段输出上限 | `-Model`、`-MaxTokens` | `--model`、`--max-tokens` | 默认继承 TRF 基线，输出上限须为正整数 |
 | 并发数 | `-Workers` | `--workers` | 默认 1，正整数。用于独立反思或采样，恢复时可以调整 |
@@ -321,7 +320,7 @@ Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["t
 
 ### 3.1 从空对话执行三阶段采样
 
-**[sampling_runner.py](../code/trf_interaction/sampling_runner.py)**、**[sampling.py](../code/trf_interaction/sampling.py)**、**[AskQwen_trf.py](../code/trf_inference/AskQwen_trf.py)**
+**[sampling_runner.py](../code/trf_interaction/sampling_runner.py)**、**[sampling.py](../code/common/sampling.py)**、**[AskQwen_trf.py](../code/trf_inference/AskQwen_trf.py)**
 
 #### Input
 
@@ -365,7 +364,7 @@ Work in a way that is <skill>patient-centred</skill> and <skill>inclusive</skill
 | Stage 2 推断目标 TRF | `[U1, A1, U2]` | 把 A2 加入本次对话，供第三步参考。没有合适的线索时可以返回 `{"trfs":[]}` |
 | Stage 3 标注 | `[U1, A1, U2, A2, U3]` | [技能跨度解析器](../code/common/skill_spans.py)检查 `annotated_sentence`。标签必须成对出现，标签内须有文字，各处标注不能嵌套或重叠。去掉标签后逐字符核对原句，仅允许在标签外修复[限定的等长乱码替换](trf_inference.md#18-校验技能标签与字符跨度) |
 
-独立采样不单独校验 Stage 2 的 `trfs`，[自我反思](#23-逐阶段复核与发布最终预测)会校验。任一请求失败记为 `request_error`，Stage 3 标注未通过校验记为 `format_error`。失败只会结束当前这一次采样，其他采样继续。
+独立采样不单独校验 Stage 2 的 `trfs`，[自我反思](#23-逐阶段复核与发布最终预测)会校验。可归因到本位置的超时、连接中断或限流记为 `request_error`，Stage 3 标注未通过校验记为 `format_error`。失败只会结束当前这一次采样，其他采样继续。
 
 没有技能时，模型返回未加标签的完整原句，程序解析为 `{"has_skill":false,"spans":[]}`。这是一次有效采样。独立采样和自我反思都不另存 `reconstruction` 审计记录。
 
@@ -446,219 +445,24 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 
 ### 3.2 按跨度计算共识
 
-**[voting.py](../code/trf_interaction/voting.py)**、**[consensus.py](../code/self_annotator/consensus.py)**、**[hard_span_matcher.py](../code/self_annotator/hard_span_matcher.py)**
+[公共采样模块](../code/common/sampling.py)先验证基线的发布文件与上游共识身份。完整提示词、预测、状态三组索引必须唯一且一致，原句和已完成预测必须合法。检查通过后才按编号升序应用 `-Limit`，保存来源条数、入选条数、入选索引摘要和冻结输入。基线状态可为 `pending` 或明确的请求、格式失败，此时预测必须为 `null`。
 
-#### Input
+[投影函数](../code/common/sampling_lifecycle.py)保留原始 `sample_id=1..N`。与[自标注](self_annotator.md#16-存在性投票与跨度共识)共用 `skill-span-exact-first-v1` 和 [consensus.json](../config/consensus.json)。有效票数 V 含合法空答。V 少于 3 时弃权，负例需 `ceil(0.8V)` 票。正票、精确跨度锁定、簇支持和候选直接支持都需要 `ceil(0.6V)` 人。
 
-程序把同一句话的多次标注放在一起比较。每次标注在原句里圈出的一段连续文字，就是一个**跨度**。例如，`planning` 和 `project planning` 都包含 `planning`，但起点不同，算作两个跨度。
-
-[上一节](#31-从空对话执行三阶段采样)的例子里，5 次采样都在相同位置标出了 `patient-centred` 和 `inclusive`，所以两处各得 5 票。要是大家圈出的范围不一样，程序会怎么选？
-
-换一句话，看看边界有分歧的情况。下面是为演示计票规则构造的 5 份有效回答。
-
-> Strong project planning skills and SQL experience are required.
-
-| 采样次序 | 在原句里圈出的文字 |
-| --- | --- |
-| 第 1 次 | `project planning` |
-| 第 2 次 | `project planning` |
-| 第 3 次 | `planning`、`SQL` |
-| 第 4 次 | `planning`、`SQL` |
-| 第 5 次 | `project planning skills`、`SQL` |
-
-#### Process
-
-**程序先判断句子里有没有技能，再逐处比较大家圈出的文字。** 一句话里可以有多个技能，每一处都单独计票。
-
-1. **这句话里有技能吗？** 5 份有效回答中，至少 3 份标出技能，就继续比较具体位置。至少 4 份明确回答无技能，就直接判为无技能。两边都没达标时，改用[完整答案投票](#33-完整答案投票与基线回退)。本例 5 份回答都标出了技能。
-2. **哪些地方圈得完全一样？** 第 3、4、5 次都圈出了同一个位置的 `SQL`。它拿到 3 张**精确票**，可以直接保留。再看句子前半段，三种圈法分别得了 2 票、2 票和 1 票，谁都没拿到 3 票。
-3. **大家圈的是同一处吗？** `planning`、`project planning` 和 `project planning skills` 都覆盖了原句里的 `planning`。程序把这些互相重叠的标注放在一组，称为一个**跨度家族**。本例至少要有 3 次采样标到同一处，程序才会比较边界。这里 5 次都标到了，分歧在于要不要把前面的 `project` 和后面的 `skills` 一起圈进来。
-4. **哪种圈法得到的支持最多？** 程序把每种圈法与这一组里的 5 次标注逐一比较。把两段标注重合的字符数除以它们合起来覆盖的字符数，就能算出重合比例。按默认规则，比例达到 40% 就给这种圈法记 1 张**边界支持票**。完全相同也算支持。
-
-例如，`planning` 有 8 个字符，`project planning` 连空格有 16 个字符。两者重合的 8 个字符占 50%，因此标出 `planning` 的两次采样也支持 `project planning` 这个边界。
-
-| 候选范围 | 完全相同的标注 | 达到 40% 重合要求的采样 | 边界支持票 |
-| --- | ---: | --- | ---: |
-| `project planning` | 2 次 | 第 1、2、3、4、5 次 | **5** |
-| `planning` | 2 次 | 第 1、2、3、4 次 | 4 |
-| `project planning skills` | 1 次 | 第 1、2、5 次 | 3 |
-
-本例中，候选范围至少要拿到 3 张边界支持票才有资格入选。`project planning` 同时得到较短和较长两种标注的支持，凭 5 票胜出。表中每一行都是一次独立比较，同一次采样可以支持多个候选范围，但对每个候选最多贡献 1 张边界支持票。
-
-**如果还是选不出来怎么办？** 当一处标注获得足够支持，边界却仍然无法确定时，程序会改用[完整答案投票](#33-完整答案投票与基线回退)。这时要从实际出现过的答案里选一份作为**整句**的结果，之前暂时保留的 `SQL` 也要以那份答案为准。
-
-<details>
-<summary>采样失败、回答无技能或补跑时，票数怎么算？</summary>
-
-同一句话计划采样 `N` 次。只要还有 `pending`，就先等候，`prediction` 保持为 `null`。全部位置都尝试过后，程序按 `sample_id` 读取最新结果，同一编号补跑多次也只计一次。
-
-- **有效回答**包括标出了技能的回答和明确判断无技能的回答，两者的状态都是 `complete`。
-- **失败**包括 `request_error` 和 `format_error`。它们既不计入有效回答数 `V`，也不给无技能投票。
-
-TRF、Helpfulness 和[自我标注器](self_annotator.md#16-存在性投票与跨度共识)共用共识规则。至少有 3 份有效回答才判断共识。按当前配置，有技能、精确跨度、家族支持和边界支持都需要有效回答的 60%，无技能需要 80%。票数向上取整，即 `M = ceil(0.6V)`、`K = ceil(0.8V)`。
-
-| 有效回答数 V | 有技能、精确跨度、家族及边界支持门槛 M | 无技能门槛 K |
-| ---: | ---: | ---: |
-| 0 | 检查基线 | — |
-| 1～2 | 直接对有效完整答案投票 | — |
-| 3 | 2 | 3 |
-| 4 | 3 | 4 |
-| 5 | 3 | 4 |
-| 6 | 4 | 5 |
-
-例如，前两次回答无技能，第 3、4 次只标出 `SQL`，第 5 次失败。此时有效回答有 4 份，有技能和无技能各 2 票，都没达标。完整答案的票数和平均集合 Jaccard 也相同，最早出现的无技能答案胜出。若第 5 次补跑成功并标出 `SQL`，就有 5 份有效回答，`SQL` 获得 3 张精确票，结果随之改变。
-
-</details>
-
-<details>
-<summary>40% 的重合要求怎样计算？边界支持票相同时怎么选？</summary>
-
-重合比例用字符区间的交并比（IoU）计算。两个区间的交集长度除以并集长度，就是 IoU。位置从 0 开始，包含起点、不包含终点，区间内的空格计入长度。新建采样可用 `-IouThreshold` 调整默认门槛 0.4。
-
-| 比较的两个范围 | 共同覆盖 / 合计覆盖 | 是否互相支持 |
-| --- | ---: | --- |
-| `planning` 与 `project planning` | 8 / 16 = 0.500 | 是 |
-| `project planning` 与 `project planning skills` | 16 / 23 ≈ 0.696 | 是 |
-| `planning` 与 `project planning skills` | 8 / 23 ≈ 0.348 | 否 |
-
-先排除边界支持票不足有效回答数 60% 的候选。其余候选先比**边界支持票数**，并列时比**平均 IoU**，仍并列时比**精确票数**。第一名在三项上仍然并列或无人达标时，该处边界无法确定。程序不会根据文字长短或出现顺序决定边界。
-
-| 候选范围 | 字符区间 | 边界支持票 | 平均 IoU | 精确票 |
-| --- | --- | ---: | ---: | ---: |
-| `project planning` | `[7, 23)` | 5 | 0.7391 | 2 |
-| `planning` | `[15, 23)` | 4 | 0.6696 | 2 |
-| `project planning skills` | `[7, 30)` | 3 | 0.6174 | 1 |
-
-平均 IoU 只对标到这个家族的采样求平均。相同边界按 1 计，低于门槛的比较也保留原值。例如 `planning` 的平均 IoU 为 `(0.5 + 0.5 + 1 + 1 + 8/23) ÷ 5 ≈ 0.6696`。本例第一项就分出了胜负，程序以 `family_hard_match` 接受 `project planning`。
-
-</details>
-
-<details>
-<summary>同一段文字，有人拆成两个技能、有人合成一个，怎么处理？</summary>
-
-已获得足够精确票的跨度优先保留。与它们重叠的低票变体退出比较。其余跨度只要直接或间接重叠，就归入同一个家族。仅首尾相接不算重叠。程序按不同的采样编号统计家族支持数，忽略支持数低于有效回答数 60% 的家族，对其余家族再做[家族硬匹配](self_annotator.md#17-跨度家族硬匹配)。
-
-以 `Experience with Python and SQL is required.` 为例，方括号表示圈出的范围。
-
-| 采样次序 | 标注结果 |
-| --- | --- |
-| 第 1、2 次 | `[Python] and [SQL]` |
-| 第 3、4 次 | `[Python and SQL]` |
-| 第 5 次 | 无技能 |
-
-`Python` 和 `SQL` 各自都和 `Python and SQL` 重叠，因此三种范围属于同一家族。这个家族有 4 次采样支持，达到 3 票门槛。但第 1、2 次采样都在这个家族内圈了两段，程序判为拆分与合并冲突（`family_split_merge_conflict`），不再计算这个家族的 IoU，整句转入完整答案投票。
-
-</details>
-
-<details>
-<summary>查看从有效回答到最终预测的完整流程图</summary>
-
-当句子被判为有技能时，至少要保留一个跨度，所有达到支持门槛的家族都要能选出边界，最终各跨度之间也不能重叠。任一条件不满足，整句转入完整答案投票。
-
-```mermaid
-flowchart TD
-    A["读取同一句的 N 个采样位置"] --> B{"还有 pending？"}
-    B -->|有| C["等待，prediction = null"]
-    B -->|无| D{"有效回答数 V 为 0？"}
-    D -->|是| E{"有已完成且合法的基线？"}
-    E -->|有| F["沿用基线预测"]
-    E -->|无| G["technical_error，prediction = null"]
-    D -->|否| T{"有效回答数 V 至少为 3？"}
-    T -->|否| W["对有效样本的完整答案投票"]
-    T -->|是| H["按当前 V 计算门槛 M 和 K"]
-    H --> I{"无技能票数达到 K？"}
-    I -->|是| J["输出无技能"]
-    I -->|否| L{"有技能票数达到 M？"}
-    L -->|否| W
-    L -->|是| O["接受精确跨度，再处理剩余重叠家族"]
-    O --> Q{"有保留跨度、无冲突且无未解决家族？"}
-    Q -->|是| R["输出共识跨度"]
-    Q -->|否| W
-```
-
-</details>
-
-#### Output
-
-本例最终保留 **`project planning` 和 `SQL`**。前者靠边界支持票胜出，后者靠精确票直接入选。回看最初的 5 份回答，没有一份同时给出这两个准确范围。按跨度计算共识，可以把不同回答中各自得到足够支持的部分合在一起。
-
-```text
-Strong <skill>project planning</skill> skills and <skill>SQL</skill> experience are required.
-```
-
-`predictions.jsonl` 中对应的 `prediction` 如下。
-
-```json
-{
-  "has_skill": true,
-  "spans": [
-    {"start": 7, "end": 23, "text": "project planning"},
-    {"start": 35, "end": 38, "text": "SQL"}
-  ]
-}
-```
-
-<details>
-<summary>归档示例 idx=265，两个边界完全平票时如何选出完整答案？</summary>
-
-下面按当前规则复算文档中记录的 5 份回答。原句保留数据中的拼写和空格。
-
-```text
-It would be a plus ( but not requried ) if: You speak additional languages to Danish & English
-```
-
-| `sample_id` | 有效预测中的技能文本 |
-| ---: | --- |
-| 1 | `Danish`、`English` |
-| 2 | `speak additional languages` |
-| 3 | `additional languages`、`Danish`、`English` |
-| 4 | `speak additional languages` |
-| 5 | `additional languages`、`Danish`、`English` |
-
-- 5 次采样均有效，`V=5`、`M=3`。`Danish` 和 `English` 都在第 1、3、5 次出现，各获 3 票，直接保留。
-- `speak additional languages` 对应 `[48, 74)`，`additional languages` 对应 `[54, 74)`。各有 2 张精确票，均未达到 3 票。合并为家族后，第 2、3、4、5 次共提供 4 份支持。
-- 两个边界的 IoU 为 `20/26 ≈ 0.7692`。它们各有 4 张边界支持票，平均 IoU 均为 `(2 + 2 × 20/26) / 4 ≈ 0.8846`，精确票数均为 2。家族完全平票，整句转入完整答案投票。
-- 第 2、4 次和第 3、5 次的两种完整答案各有 2 票。前者平均集合 Jaccard 为 0.4，后者约为 0.5333，最终采用第 3、5 次的完整答案。
-
-```json
-{
-  "has_skill": true,
-  "spans": [
-    {"start": 54, "end": 74, "text": "additional languages"},
-    {"start": 78, "end": 84, "text": "Danish"},
-    {"start": 87, "end": 94, "text": "English"}
-  ]
-}
-```
-
-</details>
+先锁定精确区间，移除与它们重叠的变体。剩余候选按 IoU 至少 0.10 成簇，按 IoU 至少 0.40 统计直接支持人数。噪声不阻断稳定跨度。仅当有可裁决的簇时，对全句完整正回答赋权一次。簇和直接支持权重均须达到 0.34，取精确权重唯一最高的合格候选。重要冲突或平票使原始共识未决。
 
 ### 3.3 完整答案投票与基线回退
 
-**[voting.py](../code/trf_interaction/voting.py)**、**[sampling_lifecycle.py](../code/common/sampling_lifecycle.py)**
+所有位置都已提交后，[兜底模块](../code/common/sampling_fallback.py)才选择最终答案。
 
-#### Input
-
-共识为 `accepted` 或 `negative` 时直接使用结果。若共识为 `unsolved` 或 `abstained` 且至少有 1 份有效回答，转入完整答案投票。唯一的有效回答会直接胜出。仅当 `V=0` 时检查基线。
-
-#### Process
-
-1. **按完整答案计票。** 将每个预测的 `(start, end, text)` 排序。顺序不同但内容相同的跨度集合算同一答案。同名词在不同位置算不同跨度。合法的无技能答案是空集合。
-2. **只在最高票并列时比较集合 Jaccard。** 每个并列候选与所有有效采样逐一计算 `J(A,B) = |A ∩ B| / |A ∪ B|`，求平均后取最高者。重复答案按实际出现次数计权，空集对空集为 1，空集对非空集为 0。这里比较完整跨度是否相同，部分重叠不会折算成半票。
-3. **若平均值仍相同**，选择最早支持该答案的 `sample_id`。失败位置跳过，后续采样保留原编号。
-4. **若没有任何有效采样**，仅当来源状态为 `complete` 且其预测通过跨度校验时沿用基线。否则返回 `prediction=null`，状态为 `technical_error`。
-
-#### Output
-
-| 归档句子 | 实际投票情况 | 最终结果 |
+| 当前证据 | `final_source` | 结果 |
 | --- | --- | --- |
-| `idx=2` | 第 1、2、4 次为空集，第 3、5 次只标出 `treatment`。无技能 3 票未达 K=4，有技能 2 票未达 M=3 | 转入完整答案投票，空集以 3 比 2 获胜 |
-| `idx=309` | 五份完整答案各 1 票，按采样编号的平均 Jaccard 依次约为 0.4874、0.5897、0.6439、0.5752、0.5424 | 第 3 次的完整答案获胜 |
-| `idx=223` | 5 次都在 Stage 3 因原文增删字符而失败，TRF 基线也没有有效结果 | `technical_error`，预测为 `null` |
+| 共识通过 | `consensus` | 发布正式跨度或无技能预测 |
+| 未决或弃权且 V 大于零 | `answer_vote` | 选最高票完整区间集合，再按平均集合 Jaccard 和最早 `sample_id` 决胜 |
+| V 为零且基线完成 | `baseline` | 使用同句合法基线，允许空集合 |
+| V 为零且没有可用基线 | `null` | 预测为 `null`，状态为 `technical_error`，原因是 `no_valid_sample_or_baseline` |
 
-票数和相似度用于决策，程序不导出逐跨度票数、候选排名或两两 Jaccard 明细。上表根据归档断点离线计算。
-
-<a id="7-powershell-运行示例"></a>
+完整答案可以丢失共识中已锁定的跨度，也可以是空集合。投票审计保留原始共识、候选接受方式、精确票、赋权标记、最终来源、胜出票数、决胜步骤、正转负与锁定项丢失数。合法空答计入覆盖率。仍有请求或格式失败位置即保留 `has_errors=true`，运行以非零状态退出。认证、配置、内部异常及非法完成对象会中止执行，不能充当失败票。
 
 ## 4. 离线预览与在线运行
 
@@ -681,7 +485,7 @@ python -B .\code\trf_interaction\preview.py --run-id trf-reflect-preview `
 
 python -B .\code\trf_interaction\preview.py --run-id trf-sample-preview `
   --trf-run output/trf_inference/trf-demo `
-  --variant multi_sample --samples 5 --temperature 0.7 --iou-threshold 0.4 --limit 1
+  --variant multi_sample --samples 5 --temperature 0.7 --limit 1
 ```
 
 #### Output
@@ -718,7 +522,7 @@ python -B .\code\trf_interaction\preview.py --run-id trf-sample-preview `
 ```powershell
 .\scripts\trf_interaction\run.ps1 -RunId trf-sample-n5 `
   -TrfRun output/trf_inference/trf-demo `
-  -Variant multi_sample -Samples 5 -Temperature 0.7 -IouThreshold 0.4 -Limit 10 -Workers 4
+  -Variant multi_sample -Samples 5 -Temperature 0.7 -Limit 10 -Workers 4
 ```
 
 **同时运行全量和分歧反思。** 若只需分歧组，使用 `-Scope disagree`。
@@ -795,10 +599,11 @@ output/trf_interaction/trf-reflect-both/
 
 | 文件 | 反思 | 采样 |
 | --- | --- | --- |
-| `checkpoints.jsonl` | 每句一行，含 `idx`、`responses`、`stage3_prompts`、`status`、`error`、`prediction`、`checkpoint_sha256` | 每个 `(idx, sample_id)` 一行，保存当前 `status`、`prediction`、`error` 和 `checkpoint_sha256` |
+| `checkpoints.jsonl` | 每句一行，含 `idx`、`responses`、`stage3_prompts`、`status`、`error`、`prediction`、`checkpoint_sha256` | 每个 `(idx, sample_id)` 一行，保存 `round_id`、当前 `status`、`prediction`、`error` 和 `checkpoint_sha256` |
 | `predictions.jsonl` | 每句的 `idx`、`sentence` 和最终 `prediction` | 同样的三个字段，内容为聚合后的预测 |
 | `statuses.jsonl` | `idx`、`status`、`error`，可区分跳过、待处理、失败和完成 | `idx`、`status`、`has_errors`，单次错误详情见采样断点 |
-| `manifest.json` | `usage_requests` 按提交顺序记录成功阶段，`usage_all_attempts` 跨次累计其用量 | `settings.voting` 保存投票参数，`performance` 记录最近一次有任务的在线执行 |
+| `voting_audit.jsonl` | 不适用 | 与预测和状态按相同索引排序，三份投影均受 `results_sha256` 保护 |
+| `manifest.json` | `usage_requests` 和 `usage_all_attempts` 记录阶段用量 | `settings.aggregation` 保存公共参数，`summary` 记录来源、覆盖率、未覆盖索引、失败位置、权重与兜底统计 |
 
 **如何看懂状态？** 按 `idx` 对照组内的 `predictions.jsonl` 和 `statuses.jsonl`。`{"has_skill":false,"spans":[]}` 是有效的无技能判断，`prediction=null` 表示当前没有可用预测。
 
@@ -825,7 +630,7 @@ output/trf_interaction/trf-reflect-both/
 
 ### 5.2 从中断或失败处续跑
 
-**[reflection_state.py](../code/common/reflection_state.py)**、**[reflection_checkpoints.py](../code/common/reflection_checkpoints.py)**、**[sampling.py](../code/trf_interaction/sampling.py)**
+**[reflection_state.py](../code/common/reflection_state.py)**、**[reflection_checkpoints.py](../code/common/reflection_checkpoints.py)**、**[sampling.py](../code/common/sampling.py)**
 
 #### Input
 
@@ -838,7 +643,7 @@ output/trf_interaction/trf-reflect-both/
 
 #### Process
 
-1. **核对运行。** 按清单识别模式，检查分支、配置、输入数据和显式传入的参数。如果原始来源清单仍在，还会检查服务商。若需修改轮数、采样数、IoU 门槛、温度、模型或查询范围，应另建运行。
+1. **核对运行。** 按清单识别模式，检查分支、配置、输入数据和显式传入的参数。如果原始来源清单仍在，还会检查服务商。若需修改轮数、采样数、温度、模型或查询范围，应另建运行。
 2. **重放日志。** 校验完整断点与增量记录的 `checkpoint_sha256`、分组、位置和进度。反思把成功阶段的回复与用量写在同一条记录中，恢复时分别核对各组进度和用量序号，避免重复累计。增量日志只重放以换行结束的完整记录，忽略末尾未换行的残片。已换行的损坏记录会报错。混合实验须先通过所有反思组和证据组的校验。
 3. **恢复任务。** 反思仅为有待办阶段的句子重建工作区。逐阶段从后向前查找最近有效回复，缺少时回到基线。采样则保留成功位置，只补失败或未执行的位置。按 Ctrl+C 中断并发运行时，程序停止分派新任务，等待在途请求结束并保存可提交的结果。
 
@@ -863,17 +668,21 @@ output/trf_interaction/trf-reflect-both/
 
 #### Output
 
-反思按已提交的成功回复数确定轮次和下一阶段，校验末轮 Stage 3 与最终预测是否一致。采样在补跑期间将该句的预测暂置为 `null`，待本次重试全部返回后重新聚合。每个位置只计最新结果，成功样本不会重复投票。
+反思按已提交的成功回复数确定轮次和下一阶段，校验末轮 Stage 3 与最终预测是否一致。
+
+对已发布的独立采样，`-Resume` 从断点逐句复算一次，核对汇总、预测、状态和投票审计。文件齐全、没有补采任务或待合并日志时，只读返回。仅缺结果文件时按原摘要重建缺失文件。已有文件校验失败时停止，不覆盖原文件。
+
+补采期间，该句预测暂置为 `null`。等本轮该句的重试全部提交后，只重新聚合变化句，再汇总整批结果。每个位置只计最新结果。
 
 <a id="对已有采样离线重新聚合"></a>
 
 ### 5.3 对已有采样离线重新聚合
 
-**[sampling.py](../code/trf_interaction/sampling.py)**、**[sampling_lifecycle.py](../code/common/sampling_lifecycle.py)**、**[voting.py](../code/trf_interaction/voting.py)**
+**[sampling.py](../code/common/sampling.py)**、**[sampling_lifecycle.py](../code/common/sampling_lifecycle.py)**、**[sampling_fallback.py](../code/common/sampling_fallback.py)**
 
 #### Input
 
-以当前格式的采样运行目录为来源。所有位置均须至少尝试过一次，允许有失败。若仍有 `pending` 位置，先恢复原采样运行。反思结果和预览目录不能作为聚合来源。
+请选择同版本的本分支采样来源。反思和预览目录不可用。
 
 #### Process
 
@@ -882,15 +691,17 @@ output/trf_interaction/trf-reflect-both/
   -ReaggregateFrom output/trf_interaction/trf-sample-n5
 ```
 
-读取来源的完整断点和未合并日志，逐句统计 `V` 并重新计算门槛，不调用模型、不改写源目录。使用新的 `-RunId`，不能同时指定 `-Resume`、`-Workers` 或修改采样数、IoU 门槛、温度、模型和查询范围。
+重聚合只读同分支 `skill-span-exact-first-fallback-v1` 运行。清单需为 `completed`、`completed_with_errors`，或满足下列要求的 `running` 在线运行。用新 Run ID，不传采样覆盖参数，不读取在线凭据。
 
-恢复与离线重聚合均校验 `voting_version`。当前版本为 `skill-span-consensus-fallback-v6-iou`，`settings.voting.aggregation` 保存与自我标注器共用的配置。使用旧投票版本的采样运行不能直接续跑或重聚合。
+程序先取得与在线写入互斥的锁，再验证来源、配置、快照、断点和增量日志。逐位置核对轮次与进度。中断来源必须已停写，且本轮目标全部提交。上轮失败不能代替未完成的重试。未换行的增量尾片段不计入提交。新清单在发布前复核源文件摘要，并用 `reaggregation_source` 记录来源 ID、状态、恢复标识和文件摘要。
 
 #### Output
 
-新目录 `output/trf_interaction/trf-sample-revote/` 包含清单、输入快照和 `multi_sample_all/` 下的三个文件。清单写入 `offline_reaggregation=true` 和 `reaggregation_source`。此目录不能用 `-Resume` 补采样。需要补跑时恢复原采样运行，再另建聚合目录。来源仍有失败位置时，重聚合也会保留相应的错误状态。
+新目录 `output/trf_interaction/trf-sample-revote/` 包含清单、输入快照和 `multi_sample_all/` 下的断点、预测、状态和投票审计。清单写入 `offline_reaggregation=true` 和 `reaggregation_source`。此目录不能用 `-Resume` 补采样。需要补跑时恢复原采样运行，再另建聚合目录。来源仍有失败位置时，重聚合也会保留相应的错误状态。
 
 ## 6. 历史运行示例
+
+> 以下数字仅描述归档时的协议。当前版本不读取这些历史运行作为重聚合来源。
 
 以下统计沿用项目记录的 `TRF-f1-1215` 基线，示例集与测试集均为 `skill_sentences.json`。反思归档为 `output/trf_interaction/TRF-reflection-r2-1215/`，采样归档为 `output/trf_interaction/TRF-sampling-n5-1215/`。**这些归档使用旧版文件格式，不能直接用于当前命令的恢复或重聚合。** 处理成功数和预测数量用于核对运行过程，不能直接衡量抽取准确率。
 
@@ -907,7 +718,7 @@ output/trf_interaction/trf-reflect-both/
 
 **同一个失败句在两种模式里发生了什么？** `idx=223` 的 TRF 基线未通过[原文校验](trf_inference.md#18-校验技能标签与字符跨度)，反思直接跳过。采样仍有三段可用提示词，因此独立执行了 5 次，但都在 Stage 3 出现原文增删字符错误。`V=0` 且没有可用基线，最终记为 `technical_error`。其余两次采样错误分别来自 `idx=76` 和 `idx=147`，两句各有 4 份有效回答。按当前规则复核，两句的 `M=3`、`K=4`，各自的 4 份有效回答完全一致。
 
-按当前默认 IoU 门槛 0.4 复算 326 句，283 句通过正例跨度共识，30 句通过无技能共识，12 句由完整答案投票决定，另 1 句无有效预测。与归档预测相比，只有 [idx=265](#32-按跨度计算共识) 的边界发生变化，`speak additional languages` 变为 `additional languages`。
+按当时的 IoU 门槛 0.4 复算 326 句，283 句通过正例跨度共识，30 句通过无技能共识，12 句由完整答案投票决定，另 1 句无有效预测。与归档预测相比，只有 [idx=265](#32-按跨度计算共识) 的边界发生变化，`speak additional languages` 变为 `additional languages`。
 
 <details>
 <summary>历史离线验证记录（20 句固定模拟回复，单独统计断点写入次数）</summary>

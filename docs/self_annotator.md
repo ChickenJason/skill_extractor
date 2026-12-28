@@ -12,13 +12,13 @@ scripts/self_annotator/run.ps1 → runner.py     加载配置，建立或恢复�
 generate_prompts.py → prompts/records.json     每句一份固定提示词
         │
         ▼
-ask_qwen.py → raw/responses.jsonl              句间可并发，句内依次请求 5 次
+ask_qwen.py → raw/sample_attempts.jsonl → raw/responses.jsonl    逐位置提交，按句生成快照
         │
         ▼
 parse_answers.py → parsed/samples.jsonl        逐次还原原句上的字符区间
         │
         ▼
-consensus.py + hard_span_matcher.py            存在性投票 → 精确跨度投票 → 家族硬匹配
+consensus.py → common/consensus                等权判断存在性 → 精确锁定 → 剩余边界裁决
         │
         ▼
 aggregated/consensus.jsonl                     每句一条共识
@@ -63,6 +63,7 @@ Qwen 读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。GPT 读取 `OPENAI_AP
 #### Process
 
 - PowerShell 根据脚本位置确定项目根目录，默认调用 `code/self_annotator/runner.py`。
+- `-RepairDerived` 只用已发布派生运行内的解析样本重建缺失文件，校验原始摘要，保留原清单。不能与在线续跑或新建重聚合混用。
 - 指定 `-ReaggregateFrom` 时改为调用 `code/self_annotator/reaggregate.py`，仅传入配置、来源目录和新 Run ID。`-InputPath`、`-Limit`、`-Workers`、`-Resume`、`-FailFast` 不参与此分支。
 
   ```powershell
@@ -102,7 +103,7 @@ Qwen 读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。GPT 读取 `OPENAI_AP
 - `sentence` 必须是非空字符串，不能全为空白。
 - 原始句子不能包含保留标签 `<skill>` 或 `</skill>`。
 
-续跑时还需保留原运行目录中的 `manifest.json`、`prompts/records.json` 和已保存的 `raw/responses.jsonl`。
+续跑时保留整个运行目录，包括冻结提示词、清单、尝试日志、快照和已生成的派生结果。
 
 #### Process
 
@@ -110,8 +111,11 @@ Qwen 读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。GPT 读取 `OPENAI_AP
 - 按 `--limit` 截取数据。若目标目录已经存在则拒绝覆盖。有待采样句子时先检查凭据，再创建目录并写入 Prompt 快照。
 - 续跑时直接读取 `prompts/records.json`，不加载当前模板。程序仍检查输入内容摘要、选中索引、条数限制、服务商、模型、响应格式、采样及聚合配置。迁移数据文件后，请通过 `--input` 指定新路径，文件内容须与原运行一致。省略 `--limit` 时沿用原值。
 - 主流程在同一进程内依次调用 `ask_qwen.py`、`parse_answers.py`、`consensus.py` 和 `selection.py` 的处理函数。
-- 续跑时，`postprocessing` 保存的逐句响应摘要决定哪些句子需要重新解析、聚合和筛选。缓存完整时只更新有变化的句子，按 `idx` 合并并替换各输出文件。若某阶段文件缺失或内容变化，则从上游重建该阶段。
-- 若状态为 `completed`，解析器版本、投票依据、聚合输出版本、缓存文件记录和五项发布摘要均匹配，则直接返回上次验证结果。JSONL 和正式标注按内容摘要核对，`selected/summary.json` 按文件大小与修改时间核对。在配置兼容的前提下，若 `postprocessing.vote_basis` 和 `postprocessing.aggregation_output_version` 与当前值（`valid_votes`、`3`）不一致，程序会复用有效解析结果，重新聚合和筛选全部句子。
+- `raw/sample_attempts.jsonl` 按每次请求结果追加，记录运行、轮次、原始位置 `sample_index=0..4` 和尝试序号。持久化后才更新内存。成功位置固定，请求成功但解析失败时也保留原记录。恢复只补请求失败和未提交的位置。
+- `collecting` 阶段按本轮目标回放。若全部提交后才中断，恢复时直接后处理，即使最后一条是失败记录。未换行的完整末条通过校验后保留，未写完的片段只能在验证可信前缀后处理。已换行坏记录、回退或重复提交会终止恢复。
+- `postprocessing` 阶段将每句五个位置按编号合并成 `raw/responses.jsonl`。增量处理只重算变化的句子。后处理若中断，通过原始证据重建，无需模型。最后提交 `published` 清单及文件摘要。
+- 已发布运行先核对身份、日志、快照、缓存和各文件摘要。派生文件缺失时按依赖重建并比对原摘要。已存在但内容损坏、缓存缺失或版本不符时拒绝恢复。完整且没有待补位置时直接返回。
+- 对已有运行执行 `--validate-only`（可与 `--resume` 合用）时只读回放一次日志，不修复断尾、不补文件、不请求模型。对已发布运行还会从解析样本独立复算共识，核对两份审计、决策、正式标注与汇总。
 
 #### Output
 
@@ -120,11 +124,12 @@ output/self_annotator/<run-id>/
 ├── prompts/
 │   └── records.json                -- 生成326条完整提示词
 ├── raw/
-│   └── responses.jsonl             -- 保存326组原始回答，每组5次采样
+│   ├── sample_attempts.jsonl       -- 每个位置的历次尝试
+│   └── responses.jsonl             -- 每句五个位置的最新快照
 ├── parsed/
 │   └── samples.jsonl               -- 每次采样一条解析记录，326句共1630条
 ├── aggregated/
-│   ├── consensus.jsonl             -- 保存每个句子经过存在性投票、精确跨度投票和跨度家族匹配后的最终共识结果
+│   ├── consensus.jsonl             -- 每句的原始共识结果
 │   ├── aggregation_audit.jsonl     -- 保存从五次独立采样到最终共识结果的详细决策过程。
 │   └── uncertainty_audit.jsonl     -- 有效采样编号及每次采样的跨度集合，供示例检索排序使用
 ├── selected/
@@ -171,19 +176,19 @@ generation.timeout_seconds=120
 generation.max_retries=5（每次采样最多尝试 5 次，含首次）
 model.enable_thinking=false
 model.structured_output=true
-model.strict_schema=false（两份 Qwen 配置均为 false，GPT-6 Luna 和 Sol 均为 true）
+model.strict_schema=false（Qwen 配置均为 false，GPT-6 Luna 和 Sol 均为 true）
 ```
 
 #### Process
 
 - 对完整输入文件计算 `input_sha256`，用 `sentence-dataset-` 加摘要前 16 位生成 `dataset_id`。对实际选中的 `idx` 序列另算 `selected_indexes_sha256`，同时保存 `selected_count` 和 `limit`。
-- `--workers` 限制同时处理的句子数。每句按 `sample_index=0..4` 顺序独立发送 5 条请求，每次只含一条用户消息。主线程按整句完成顺序追加到原始响应文件。
+- `--workers` 限制并发句数，句内按 0 到 4 的原始位置依次请求。主线程按返回顺序逐位置提交。若服务端已处理但本地尚未提交，中断后可能重发该位置。
 - 遇到可重试的错误时，客户端使用同一份 Prompt 重试。`max_retries` 限制单次采样的总尝试次数，重试不增加投票数。
 - Qwen 发送 `max_tokens=1024`、`enable_thinking=false` 和 `response_format.type=json_object`。
 - GPT-6 Luna 和 Sol 发送 `max_completion_tokens=1024`、`reasoning_effort="none"` 和严格的 `json_schema`。`skill_inline_annotation` 只允许必填字符串 `annotated_sentence`。接口拒绝该格式时不会退回 JSON 对象模式，模型拒答记为不可重试的失败样本。
 - 每次请求记为 `ok` 或 `failed`。整句 5 次成功记为 `complete`，1～4 次成功记为 `partial_failed`，0 次成功记为 `failed`。请求成功与否和后续解析是否有效分别记录。
 - 默认处理完全部句子后，有未完整采样的句子时清单状态为 `completed_with_errors`，否则为 `completed`。前者仍会执行后处理。启用 `-FailFast` 时遇到采样不完整的句子会在保存已分派的结果后报错，清单状态为 `failed`。
-- `-Resume` 按每句最新记录跳过 `complete`。缺失、`partial_failed` 或 `failed` 的句子整句重新采样 5 次。重新采样后，只按最新一组的有效回答数计算该句的投票门槛，前后两组不合并。已经 `complete` 的句子即使解析失败，也不会自动重新请求模型。
+- 例如首轮位置 1、3 请求失败，位置 2 只解析失败。次轮仅请求 1、3，若 3 再失败，第三轮只请求 3。三轮合计 8 条尝试，快照仍为五个位置，最终有效票数为 4。
 
 #### Output
 
@@ -195,7 +200,7 @@ model.strict_schema=false（两份 Qwen 配置均为 false，GPT-6 Luna 和 Sol 
 
 - 每行包含 `run_id`、`idx`、`sentence`、`prompt`、`model`、`status`、`created_at` 和 `samples`。
 - `samples` 中每个采样位置包含请求状态、响应格式、正文、token 用量、延迟、尝试次数和错误信息。
-- `manifest.json` 的 `summary` 按每个 `idx` 的最新一组响应汇总请求状态、采样次数和 Token 用量。`total_calls` 统计采样位置数，含失败样本。`attempts` 记录该次采样的实际尝试次数，含首次。最近一次在线采样的重试、耗时和用量见 `manifest.json` 的 `performance`，请求进度见 `run.log`。
+- 清单 `summary.total_calls` 统计快照中的最新位置数，包括失败。`committed_calls`、`retry_calls` 和 `committed_tokens` 分别统计已提交总次数、补采次数和累计用量。客户端内部重试另记在单条响应的 `attempts`。
 
 ### 1.5 解析回答并还原字符跨度
 
@@ -239,156 +244,27 @@ model.strict_schema=false（两份 Qwen 配置均为 false，GPT-6 Luna 和 Sol 
 
 ### 1.6 存在性投票与跨度共识
 
-**[code/self_annotator/consensus.py](../code/self_annotator/consensus.py)**、**[config/annotation_defaults.json](../config/annotation_defaults.json)**
+[自标注适配器](../code/self_annotator/consensus.py)和两条多次采样分支调用同一个[聚合函数](../code/common/consensus/aggregation.py)。协议 `skill-span-exact-first-v1` 与全部参数来自 [consensus.json](../config/consensus.json)。模型配置及命令行均不能覆盖门槛。
 
-#### Input
+1. **按有效人数判定存在性。** 五个原始位置中，请求或解析失败的不计票，合法空回答计入 `V`。若 `V < 3` 则弃权。无技能票达到 `ceil(0.8V)` 时判负。正票达到 `q = ceil(0.6V)` 时继续筛选，其余未决。四份有效回答需要三票支持，六份需要四票。
+2. **锁定精确区间。** 按原文半开区间 `[start,end)` 统计精确票。达到 q 票的跨度以 `exact_vote` 锁定。同名异位独立计票。与锁定区间有正长度交集的变体只记入 `explained_variants`，不会连接两个技能。保留所有正回答原貌用于后续赋权。
+3. **筛选和裁决剩余簇。** [边界模块](../code/common/consensus/boundaries.py)用 `cluster_iou ≥ 0.10` 的边连接区间。簇总支持人数低于 q 时只记噪声。达标簇中同一份回答给出多个成员时记拆分合并冲突。逐候选在原簇中统计 IoU 至少 0.40 的不同支持者，包括自身。直接支持人数不足 q 的候选退出竞争，仍能支持其他候选。
 
-- `parsed/samples.jsonl`（采样解析结果）
-- `manifest.json`（`settings.aggregation` 聚合配置）
+存在可裁决的簇时，[赋权模块](../code/common/consensus/sample_weighting.py)对全部完整正回答计算一次一致性权重。按 `pair_iou ≥ 0.10` 匹配区间，用两两 Soft Span F1 的均值归一化。全部一致性为零时等权。各簇共用权重，簇支持权重和直接支持权重均须达到 0.34。只在精确权重大于零的合格候选中选唯一最高者，标记 `weighted_cluster`。比较使用精确分数，展示保留六位小数。
 
-#### Process
+没有稳定跨度、重要簇未解决、精确权重平票或胜者重叠都会令整句 `unsolved`。此时不发布部分跨度。合法正负例分别为 `accepted` 和 `negative`。自标注不使用基线或完整答案投票。
 
-- 按照idx分组聚合，计算出有效回答次数V（请求成功且1.5部分解析成功）
-
-- 复核：
-  - 技能存在性与跨度一致
-  - 字符位置正确
-  - 字符位置未越界
-  - 跨度没有重复和重叠
-
-- 确定投票的门槛
-  | 参数 | 基准票数 | 实际计算方式 |
-  |---|---:|---|
-  | 最少有效回答数 | 3 | 固定为 3 |
-  | 有技能票数 | 3 | V × 60% |
-  | 无技能票数 | 4 | V × 80% |
-  | 精确跨度候选票数 | 3 | V × 60% |
-  | 精确跨度接受票数 | 3 | V × 60% |
-  | 跨度家族候选票数 | 3 | V × 60% |
-  | 家族硬匹配支持票数 | 3 | V × 60% |
-
-
-**第一层判断句中是否有技能。**
-
-  按下表从上到下判断，命中第一项后停止本层判断。
-
-  | 条件 | `existence_consensus.outcome` | 处理结果 |
-  | --- | --- | --- |
-  | `V < 3` | `abstained` | 有效回答不足，直接弃权。即使仅有的 2 份回答完全一致也不例外 |
-  | 无技能票达到门槛 | `negative` | 判为正式负例，`has_skill=0`，`spans=[]` |
-  | 有技能票未达到门槛 | `unsolved` | 存在性未达成共识，原因是 `has_skill_no_consensus` |
-  | 有技能票达到门槛 | `positive` | 进入跨度聚合，整句最终可能为 `accepted` 或 `unsolved` |
-
-**第二层确定每个技能的字符边界。**
-
-1. **按精确区间计票。** 每个 `(start, end)` 单独计票。同名技能出现在不同位置时分别统计。`exact_labels` 记录每个区间的票数。达到 `V × 60%` 时，`is_candidate` 和 `is_accepted` 均为 `true`，该区间以 `exact_vote` 通过。
-2. **排除已解释的边界变体。** 与已通过区间重叠的低票跨度记入 `explained_variants`，不再参与家族匹配。例如，`Python` 已通过时，与它重叠的低票跨度 `Python programming` 只记录其 `label_id` 和解释它的 `explained_by_label_ids`。
-3. **合并其余低票跨度。** 直接或间接重叠的区间组成一个家族，首尾相接不算重叠。`families[].members` 保存家族成员的跨度标识。`sample_indexes` 是对家族内所有支持票去重后的采样编号，数量即 `support`。支持度低于 `V × 60%` 时记为 `audit_noise`，达到门槛时进行[硬匹配](#17-跨度家族硬匹配)。
-4. **检查整句。** 至少接受一个跨度、没有未解决家族且接受的跨度互不重叠时，整句为 `accepted`。否则记为 `unsolved`，`has_skill=null`、`spans=[]`。
-
-#### Output
-
-同一运行的三个文件均按句保存，每句各有一条记录，**通过 `idx` 关联**。原句和最终状态只在 `consensus.jsonl` 中保存。
-
-| 文件 | 核心内容 |
-| -------------------------------------- | ------------------------------------------------------------------ |
-| `aggregated/consensus.jsonl` | 最终标注、最终状态、投票摘要和决策原因。`sentence` 为原句，`has_skill`、`spans` 和 `accepted_span_details` 给出最终标注，`status` 和 `reasons` 说明整句结论，`existence_consensus` 汇总票数与存在性判断 |
-| `aggregated/aggregation_audit.jsonl` | 投票门槛、跨度过滤、家族匹配、候选排序和冲突检查。`min_valid_samples` 是有效回答数下限，`vote_thresholds` 记录六项投票门槛，`invalid_samples` 记录无效采样及原因，`accepted_span_conflicts` 列出冲突的跨度标识对 |
-| `aggregated/uncertainty_audit.jsonl` | 每次有效采样的跨度集合和有效采样编号。仅保存 `idx`、`valid_sample_indexes` 和 `sample_label_ids` |
-
-### 1.7 跨度家族硬匹配
-
-**[code/self_annotator/hard_span_matcher.py](../code/self_annotator/hard_span_matcher.py)**
-
-#### Input
-
-- `parsed/samples.jsonl`（采样解析结果，第 1.6 节据此构建跨度家族并统计票数）
-- `manifest.json`（`settings.aggregation` 中的投票门槛和 `settings.aggregation.hard_match` 中的硬匹配参数）
-
-#### Process
-
-**1. 检查家族内是否存在拆分与合并冲突。** 只处理第 1.6 节中支持度达标的家族。设整句有效回答数为 `V`，支持该家族的采样次数为 `N_F`。如果同一次采样在该家族中标出多个独立跨度，记为 `family_split_merge_conflict`，停止匹配该家族。不同家族中的技能可以来自同一次采样。
-
-**示例。** 对原句 `Experience with Python and SQL is required.` 采样 5 次，方括号表示技能边界。
-
-| 采样次序 | 标注结果 |
+| 文件 | 核验内容 |
 | --- | --- |
-| 第 1、2 次 | `[Python] and [SQL]` |
-| 第 3、4 次 | `[Python and SQL]` |
-| 第 5 次 | 无技能 |
+| `aggregated/consensus.jsonl` | 每句状态、投票数、原因、正式坐标、真实 `exact_votes` 和 `accepted_by` |
+| `aggregated/aggregation_audit.jsonl` | 对应 `aggregation_audit_sha256`，含精确锁定、变体、直接支持者、冲突、赋权或跳过原因 |
+| `aggregated/uncertainty_audit.jsonl` | 对应 `audit_sha256`，含原始有效位置及每份回答的标签集合，供两种跨度集合评分使用 |
 
-`Python` 和 `SQL` 都与 `Python and SQL` 重叠，因此三个跨度属于同一家族。该家族获得 4 次采样支持，达到 3 票门槛。但第 1、2 次采样各自在家族内标出了两个跨度，触发 `family_split_merge_conflict`，该家族不再计算 IoU。
+### 1.7 边界裁决示例
 
-**2. 计算字符区间交并比（IoU）。** 将家族内每种实际出现的边界依次作为候选。按原句的半开字符区间计算重叠长度，包括区间中的空格。交换两个区间，IoU 保持不变。
+五份有效回答中，三份依次给出 `[0,4)`、`[1,5)`、`[2,6)`，其余两份为空。此时 q 为 3。两端区间的 IoU 为 1/3，各自只获两人直接支持。中间区间与两端的 IoU 均为 3/5，保留三个支持者。全句赋权一次，中间项以 `weighted_cluster` 胜出，精确票仍为 1。
 
-```text
-交集长度 = max(0, min(end₁, end₂) − max(start₁, start₂))
-并集长度 = 区间长度₁ + 区间长度₂ − 交集长度
-IoU = 交集长度 ÷ 并集长度
-```
-
-**示例。** 换用原句 `Strong project planning skills.`。`project planning` 的区间为 `[7, 23)`，含空格共 16 个字符。`planning` 的区间为 `[15, 23)`，共 8 个字符。两者交集长 8，并集长 16，因此 `IoU = 8 ÷ 16 = 0.5`，达到 0.4 的门槛。
-
-**3. 按采样计算边界支持票数和平均 IoU。** 对每个候选，逐一比较该家族的 `N_F` 次标注。IoU 达到 **0.4** 就记 1 张边界支持票，每次采样最多贡献 1 票。完全相同的边界每次都计 1 票，IoU 为 1。低于 0.4 的比较仍计入平均值。
-
-```text
-边界支持票数 = IoU 达到门槛的采样次数
-平均 IoU     = 与各次标注的 IoU 之和 ÷ N_F
-最低支持票数 = ceil(V × 60%)
-```
-
-**示例。** 对第 2 步的原句采样 5 次，以 `planning` 为候选，逐一与每次标注比较。
-
-| 采样次序 | 标注结果 | 与 `planning` 的 IoU | 边界支持票数 |
-| --- | --- | ---: | ---: |
-| 第 1 次 | `project planning` | 0.500 | 1 |
-| 第 2 次 | `project planning` | 0.500 | 1 |
-| 第 3 次 | `planning` | 1.000 | 1 |
-| 第 4 次 | `planning` | 1.000 | 1 |
-| 第 5 次 | `project planning skills` | 0.348 | 0 |
-
-`planning` 获得 4 张边界支持票。第 5 次标注的 IoU 为 `8/23 ≈ 0.348`，低于 0.4，仍计入平均值。平均 IoU 为 `(0.5 + 0.5 + 1 + 1 + 8/23) ÷ 5 ≈ 0.6696`。
-
-**4. 选择代表边界。** 候选至少要获得 `ceil(V × 60%)` 张边界支持票。按以下顺序比较，上一项相同才比较下一项。
-
-1. 边界支持票数（`overlap_votes`）更高。
-2. 平均 IoU（`average_iou`）更高。
-3. 精确票数（`exact_votes`）更高。
-
-只有唯一胜出的候选才以 `family_hard_match` 接受。三项完全相同时保留分歧，长度、起止位置和采样顺序都不参与决胜。比较使用精确分数。
-
-**示例。** 沿用第 3 步的 5 次采样，分别计算三个候选的指标。
-
-| 候选跨度 | 边界支持票数 | 平均 IoU | 精确票数 |
-| --- | ---: | ---: | ---: |
-| `project planning` | 5 | 0.7391 | 2 |
-| `planning` | 4 | 0.6696 | 2 |
-| `project planning skills` | 3 | 0.6174 | 1 |
-
-最低支持票数为 `ceil(5 × 60%) = 3`，三个候选均达标。`project planning` 以 5 张边界支持票单独排名第一，无需再比较平均 IoU 和精确票数，最终以 `family_hard_match` 接受。
-
-#### Output
-
-硬匹配在第 1.6 节的聚合过程中完成。每个家族的匹配结果先返回给 [consensus.py](../code/self_annotator/consensus.py)，整句检查完成后再按 `idx` 写入以下文件。硬匹配不单独生成文件。
-
-| 文件 | 写入内容 |
-| --- | --- |
-| `aggregated/aggregation_audit.jsonl` | 在该句的 `families[]` 中记录每个家族的 `outcome` 和 `winner_label_id`。达到支持门槛的家族将匹配过程写入 `hard_match`，其中 `comparisons` 记录不同边界的交集、并集和 IoU，`candidate_rankings` 记录候选的票数、平均 IoU 和是否达标。按 `label_id` 可在同句的 `exact_labels` 中查到原文和位置 |
-| `aggregated/consensus.jsonl` | 写入整句的 `status`、`reasons` 和最终标注。整句通过时，将获选跨度的文本写入 `spans`，在对应的 `accepted_span_details[]` 中标记 `accepted_by="family_hard_match"`。若仍有未解决家族或跨度冲突，则写入 `status="unsolved"`、`has_skill=null`、`spans=[]` 和 `accepted_span_details=[]` |
-| `aggregated/uncertainty_audit.jsonl` | 随聚合一起写入，仅保留 `idx`、有效采样编号和每次采样原有的跨度标识集合。获选边界不会替换各次采样的原始标注 |
-
-**示例。** 第 4 步的 `project planning` 通过整句检查后，审计文件中该家族的 `outcome="accepted"`，`winner_label_id` 指向 `project planning`。共识文件中同一 `idx` 的 `status="accepted"`、`spans=["project planning"]`。`uncertainty_audit.jsonl` 中第 3、4 次采样的跨度标识仍指向 `planning`。
-
-**匹配原因。** 在 `aggregated/aggregation_audit.jsonl` 中查看 `families[].hard_match.reason`。
-
-| `reason` | 判定与处理 |
-| --- | --- |
-| `family_hard_match` | 唯一候选胜出，`winner_label_id` 记录获选边界，继续整句检查 |
-| `family_split_merge_conflict` | 同一次采样贡献多个家族成员，`conflicting_sample_indexes` 记录冲突编号 |
-| `family_insufficient_overlap_votes` | 没有候选达到 `required_overlap_votes`，即最低支持票数 |
-| `family_boundary_tie` | 达标候选在三项指标上并列第一，`tied_label_ids` 记录并列边界 |
-
-后三种情况均将该家族记为 `unresolved`，整句记为 `unsolved`，自我标注器不发布部分技能。
+若三份不同正回答都包含 A，另有两份空回答，A 可以先锁定。其他达标簇若出现拆分合并冲突，自标注仍然未决。多次采样会另行选完整答案，空答可凭两票胜出。审计保留正转负和丢失的锁定项数量。
 
 ### 1.8 生成正式标注与完整决策
 
@@ -433,5 +309,10 @@ IoU = 交集长度 ÷ 并集长度
 1. 对照 `manifest.json` 中的文件摘要，核对采样解析结果、共识、不确定性审计、完整决策和正式标注的完整性。
 2. 核对决策数和正式标注数，检查每条决策的句子编号、数据集标识和数据来源。
 3. 根据共识重建完整决策，再从 `accepted` 和 `negative` 决策重建正式标注，逐条核对内容和顺序。
+4. 独立验证重新解析、复算共识并比对两份审计。在线运行核对位置日志和快照，派生运行核对只读来源与引用摘要。
 
 验证通过时返回 `status=valid`，失败时报告具体原因。验证只检查文件完整性和数据一致性，不评价技能抽取的准确性。
+
+## 离线重聚合和历史数据
+
+按[运行说明](../code/self_annotator/README.md#离线重聚合)选择同协议、已发布的在线运行，指定新的 Run ID。派生目录记录来源，不能用于在线续跑。[历史消融结果](self_annotator_weighted_ablation.md)只说明当时两批实验的差异。

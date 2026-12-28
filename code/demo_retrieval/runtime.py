@@ -23,6 +23,7 @@ def resolve_retrieval(project_root: Path, args: Any) -> dict[str, Any]:
         )
         manifest = snapshot["manifest"]
         return {
+            "upstream": {"annotation": manifest["annotation"], "snapshot": manifest["identity"]},
             "queries": snapshot["queries"], "by_idx": snapshot["by_idx"],
             "demo_vectors": snapshot["demo_vectors"], "dimension": snapshot["dimension"],
             "parameters": snapshot["parameters"],
@@ -44,6 +45,7 @@ def resolve_retrieval(project_root: Path, args: Any) -> dict[str, Any]:
         for query in limited
     }
     return {
+        "upstream": {"annotation": inputs["annotation"]},
         "queries": inputs["queries"], "by_idx": by_idx,
         "demo_vectors": inputs["demo_vectors"], "dimension": inputs["dimension"],
         "parameters": params, "paths": paths,

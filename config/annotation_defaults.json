@@ -2,7 +2,6 @@
   "schema_version": 1,
   "module": "self_annotator",
   "annotation_schema": "skill-inline-span-v1",
-  "consensus_schema": "span-xmlc-majority-iou-v3",
   "model": {
     "enable_thinking": false,
     "structured_output": true
@@ -13,20 +12,6 @@
     "max_tokens": 1024,
     "timeout_seconds": 120,
     "max_retries": 5
-  },
-  "aggregation": {
-    "min_valid_samples": 3,
-    "min_has_skill_votes": 3,
-    "min_no_skill_votes": 4,
-    "min_exact_candidate_votes": 3,
-    "min_exact_accept_votes": 3,
-    "min_family_candidate_votes": 3,
-    "hard_match_family_votes": 3,
-    "hard_match": {
-      "overlap_metric": "character_iou",
-      "selection_rule": "overlap_votes",
-      "iou_threshold": 0.4
-    }
   },
   "output": {
     "runs_root": "output/self_annotator"

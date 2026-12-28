@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from common.io_utils import require
-from self_annotator.parse_answers import (
+from common.consensus.samples import canonical_prediction
+from common.inline_spans import (
     inline_annotation_text,
     project_tagged_spans,
     scan_inline_tags,
@@ -25,27 +25,6 @@ for code in (0x93, 0x94):
     _MOJIBAKE_REPLACEMENTS[chr(code)].add('"')
 for code in (0x96, 0x97):
     _MOJIBAKE_REPLACEMENTS[chr(code)].add("-")
-
-
-def canonical_prediction(sentence, prediction):
-    require(isinstance(prediction, dict) and type(prediction.get("has_skill")) is bool,
-            "Prediction must have boolean has_skill")
-    spans = prediction.get("spans")
-    require(isinstance(spans, list) and prediction["has_skill"] == bool(spans),
-            "Prediction has_skill/spans mismatch")
-    cleaned = []
-    for span in spans:
-        require(isinstance(span, dict), "Invalid span")
-        start, end = span.get("start"), span.get("end")
-        require(type(start) is int and type(end) is int and 0 <= start < end <= len(sentence),
-                "Invalid span offsets")
-        require(span.get("text") == sentence[start:end] and bool(span["text"].strip()),
-                "Span text differs from the original sentence")
-        cleaned.append({"start": start, "end": end, "text": span["text"]})
-    cleaned.sort(key=lambda s: (s["start"], s["end"]))
-    require(all(a["end"] <= b["start"] for a, b in zip(cleaned, cleaned[1:])),
-            "Overlapping spans")
-    return {"has_skill": bool(cleaned), "spans": cleaned}
 
 
 def _allowed_mojibake_repairs(source: str, reconstructed: str) -> list[dict[str, Any]]:

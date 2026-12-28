@@ -12,7 +12,7 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header, publish_results
+from tests.run_fixtures import header, publish_results, inference_source
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from common.qwen_client import QwenRequestError
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction
@@ -101,7 +101,7 @@ def source_fixture(root):
                               "responses": responses, "parsed": parsed, "example_id_map": mapping})
             snapshots.append({**query, "retrieval": evidence, "prompts": prompts})
             prompt_rows.append({"idx": idx, "prompts": prompts})
-        settings = {"retrieval": parameters, "model": {"name": "fixture-qwen", "enable_thinking": False, "structured_output": True},
+        settings = {**inference_source(branch), "retrieval": parameters, "model": {"name": "fixture-qwen", "enable_thinking": False, "structured_output": True},
                     "generation": {"temperature": 0., "max_tokens": 1024, "timeout_seconds": 120., "max_retries": 5}}
         manifest = {**header(branch=branch, records=snapshots), "run_id": branch, "status": "completed_with_errors", "settings": settings,
                     "summary": {"expected_queries": 7, "statuses": {"complete": 6, "format_error": 1}}}

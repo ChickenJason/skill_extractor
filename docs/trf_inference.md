@@ -36,6 +36,10 @@ inference_outputs.py     按 idx 导出预测、提示词、状态、过程和�
 
 初次使用先按第 1.2～1.3 节准备输入。已有兼容的词表、向量和检索快照时，可直接[离线预览](demo_retrieval.md#一次生成两分支读取)或[在线运行](../README.md#trf-辅助技能跨度抽取)。
 
+直接检索和快照检索保留相同的自标注来源字段，基线将其写入 `settings.upstream`。新建、预览和续跑均检查来源，续跑复用冻结提示词。当前模板的文字变动仅影响新运行。
+
+TRF 提取将上游自标注身份写入 `trf.json`。嵌入阶段与推理阶段均核对该身份。词向量 PKL 的配套 `.meta.json` 记录词集合、模型、维度、预处理及向量摘要。复用前验证这些证据，允许相同词集合与嵌入配置复用向量，排名以本次词表为准。运行身份还包括实际 TRF、向量及元数据摘要。缺少元数据的向量需要重建。
+
 ## 1. TRF 推理主流程
 
 ### 1.1 运行入口与全局参数
@@ -99,7 +103,7 @@ inference_outputs.py     按 idx 导出预测、提示词、状态、过程和�
 
 - [`data/raw/skill_sentences.json`](../data/raw/skill_sentences.json)（示例句子，`--input` 的默认路径，读取 326 句的 `idx` 和 `sentence`）
 - `output/self_annotator/skill-annotations/selected/decisions.jsonl`（完整自标注决策，由 `--run-id skill-annotations` 定位，读取 `idx`、`sentence`、`status` 和 `accepted_span_details`）
-- `output/self_annotator/skill-annotations/manifest.json`（自标注运行清单，从决策文件所属的运行目录自动读取，仅检查 `status`）
+- `output/self_annotator/skill-annotations/manifest.json`（发布状态、协议、配置与输入摘要、选中范围和决策摘要）
 
 提取词表时只做三类数据校验。
 
@@ -243,7 +247,7 @@ inference_outputs.py     按 idx 导出预测、提示词、状态、过程和�
 - `data/raw/skill_sentences.json`（本例示例集和测试集共用的句子文件）
 - `output/context_embeddings/skill_sentences.pkl`（本例示例句和目标句共用的句向量）
 - `output/self_annotator/skill-annotations/selected/decisions.jsonl`（自标注决策，用于筛选合格示例并计算一致性分数）
-- `output/self_annotator/skill-annotations/manifest.json`（自标注运行清单，读取 `status`）
+- `output/self_annotator/skill-annotations/manifest.json`（核对发布身份及所消费的决策和审计）
 - `output/self_annotator/skill-annotations/aggregated/uncertainty_audit.jsonl`（仅 `span_f1` 和 `span_jaccard` 需要，可用 `--uncertainty-audit` 指定同一批采样的审计文件）
 
 **`rank_examples()` 使用的内存变量**

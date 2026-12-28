@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import cached_property, partial
@@ -13,14 +14,14 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-from common.run_contract import RUN_SCHEMA, checkpoint_identity, require_run  # noqa: E402
+from common.run_contract import RUN_SCHEMA, SLOT_SCHEMA, annotation_identity_settings, checkpoint_identity  # noqa: E402
 from common.concurrent_executor import (  # noqa: E402
     MeasuredClient, Performance, run_ready_requests, thread_clients,
 )
 from common.io_utils import (  # noqa: E402
     MissingEnvironmentVariable,
     SelfAnnotationRunPaths,
-    append_jsonl,
+    atomic_write_jsonl,
     atomic_write_json,
     build_self_annotation_run_paths,
     expand_environment_references,
@@ -34,6 +35,7 @@ from common.qwen_client import (  # noqa: E402
     QwenClient,
     QwenRequestError,
     QwenSettings,
+    expected_request_error,
 )
 from common.qwen_runtime import (  # noqa: E402
     apply_resolved_provider,
@@ -41,10 +43,10 @@ from common.qwen_runtime import (  # noqa: E402
     require_resume_provider,
     resolve_provider,
 )
-from self_annotator.records import (  # noqa: E402
-    ARTIFACTS, load_latest_query_records, request_group_status, track_raw_progress,
-)
-from self_annotator.config import load_config, validate_aggregation, validate_structure  # noqa: E402
+from self_annotator.records import AttemptLog, check_resume_manifest  # noqa: E402
+from common.consensus import aggregation_digest
+from self_annotator.parse_answers import PARSER_VERSION
+from self_annotator.config import validate_structure  # noqa: E402
 
 
 logger = logging.getLogger("skill_sentence.ask_qwen")
@@ -114,7 +116,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any] | None:
     response_schema = annotation_response_schema(config)
 
     generation = config["generation"]
-    if generation.get("samples") != 5:
+    if type(generation.get("samples")) is not int or generation["samples"] != 5:
         raise ValueError("generation.samples must be exactly 5")
     if not isinstance(generation.get("max_tokens"), int) or generation["max_tokens"] < 1:
         raise ValueError("generation.max_tokens must be a positive integer")
@@ -126,8 +128,6 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any] | None:
         raise ValueError("generation.temperature must be non-negative")
     if not isinstance(generation.get("timeout_seconds"), (int, float)) or generation["timeout_seconds"] <= 0:
         raise ValueError("generation.timeout_seconds must be positive")
-
-    validate_aggregation(config["aggregation"])
 
     output = config["output"]
     if not isinstance(output.get("runs_root"), str) or not output["runs_root"].strip():
@@ -184,13 +184,6 @@ def build_run_paths(config: dict[str, Any], run_id: str) -> SelfAnnotationRunPat
     return build_self_annotation_run_paths(PROJECT_ROOT, config["output"], run_id)
 
 
-PORTABLE_LOCATION_KEYS = ("input_path", "prompt_input_path")
-
-
-def _comparable_settings(settings: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in settings.items() if k not in PORTABLE_LOCATION_KEYS}
-
-
 def settings_payload(
     *,
     prompt_input_path: Path,
@@ -205,6 +198,10 @@ def settings_payload(
     input_sha256 = source_input_sha256 if source_input_sha256 is not None else sha256_file(source_path)
     return {
         "annotation_schema": config["annotation_schema"],
+        "sampling_schema": SLOT_SCHEMA,
+        "parser": PARSER_VERSION,
+        "aggregation_sha256": aggregation_digest(config),
+        "selected_sentences_sha256": sha256_json(sorted((r["idx"], r["sentence"]) for r in records)),
         "consensus_schema": config["consensus_schema"],
         "input_path": str(source_path),
         "input_sha256": input_sha256,
@@ -226,7 +223,7 @@ def settings_payload(
             ),
         },
         "generation": config["generation"],
-        "aggregation": config["aggregation"],
+        "aggregation": dict(config["aggregation"]),
     }
 
 
@@ -255,38 +252,12 @@ def load_resume_manifest(paths, settings, config, *, raw_manifest=None):
         if not paths.manifest.is_file():
             raise FileNotFoundError(f"Cannot resume without manifest: {paths.manifest}")
         raw_manifest = load_json(paths.manifest)
-    manifest = require_run(raw_manifest, "self_annotation")
+    manifest = check_resume_manifest(raw_manifest)
     if manifest.get("run_id") != paths.root.name or manifest.get("run_kind") == "offline_reaggregation":
         raise ValueError("Expected the original self-annotation run. Use a new run-id.")
-    if "config_sha256" in manifest:
-        expected_identity = checkpoint_identity(
-            manifest, settings_override=_comparable_settings(manifest["settings"])
-        )
-        if manifest["config_sha256"] != expected_identity:
-            raise ValueError("Frozen configuration changed. Use a new run-id.")
-    # Older runs included prompt metadata in their configuration identity. Retire
-    # those fields on the next write, leaving completed read-only resumes untouched.
-    saved = manifest["settings"]
-    if "template_sha256" in manifest or "prompt_input_sha256" in saved:
-        manifest.pop("template_sha256", None)
-        manifest.pop("prompts_sha256", None)
-        saved.pop("template_sha256", None)
-        saved.pop("prompt_input_sha256", None)
-        manifest["config_sha256"] = checkpoint_identity(
-            manifest, settings_override=_comparable_settings(saved)
-        )
-    if _comparable_settings(saved) != _comparable_settings(settings):
+    if annotation_identity_settings(manifest["settings"]) != annotation_identity_settings(settings):
         raise ValueError("Resume configuration does not match the existing run manifest")
     require_resume_provider(manifest, config)
-    return manifest
-
-
-def _mark_resumed(paths, manifest):
-    manifest["status"] = "running"
-    manifest["resumed_at"] = utc_now()
-    for key in ARTIFACTS:
-        manifest.pop(key, None)
-    atomic_write_json(paths.manifest, manifest)
     return manifest
 
 
@@ -310,6 +281,8 @@ def create_manifest(
     manifest = {
         "schema_version": RUN_SCHEMA,
         "mode": "self_annotation",
+        "run_kind": "online",
+        "publication_status": "collecting",
         "run_id": paths.root.name,
         "status": status,
         "created_at": utc_now(),
@@ -321,10 +294,9 @@ def create_manifest(
         "settings": settings,
     }
     apply_resolved_provider(manifest, config, name=config["provider"]["name"])
-    manifest["config_sha256"] = checkpoint_identity(
-        manifest, settings_override=_comparable_settings(settings)
-    )
-    track_raw_progress(manifest, records, 0, {})
+    manifest["config_sha256"] = checkpoint_identity(manifest)
+    journal = AttemptLog(paths.root, manifest, records)
+    journal.begin()
     atomic_write_json(paths.manifest, manifest)
     return manifest
 
@@ -368,6 +340,8 @@ def generate_response_per_query(
             "error": None,
         }
     except QwenRequestError as error:
+        if not expected_request_error(error):
+            raise
         return {
             "sample_index": sample_index,
             "status": "failed",
@@ -376,7 +350,7 @@ def generate_response_per_query(
             "latency_ms": None,
             "attempts": error.attempts,
             "response_id": None,
-            "response_format": client.settings.response_format,
+            "response_format": client.client.settings.response_format if isinstance(client, MeasuredClient) else client.settings.response_format,
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             "error": {
                 "type": error.__class__.__name__,
@@ -384,26 +358,6 @@ def generate_response_per_query(
                 "retriable": error.retriable,
             },
         }
-
-
-def generate_responses_per_query_multiquery(
-    client: QwenClient,
-    query: dict[str, Any],
-    generation: dict[str, Any],
-) -> dict[str, Any]:
-    samples = [
-        generate_response_per_query(client, query, generation, sample_index=sample_index)
-        for sample_index in range(int(generation["samples"]))
-    ]
-    return {
-        "idx": query["idx"],
-        "sentence": query["sentence"],
-        "prompt": query["prompt"],
-        "model": client.settings.chat_model,
-        "status": request_group_status(samples),
-        "created_at": utc_now(),
-        "samples": samples,
-    }
 
 
 def summarize_responses(latest: dict[int, dict[str, Any]], expected_count: int) -> dict[str, Any]:
@@ -426,136 +380,109 @@ def summarize_responses(latest: dict[int, dict[str, Any]], expected_count: int) 
     }
 
 
-def _pending_queries(records, latest):
-    return [q for q in records if latest.get(q["idx"], {}).get("status") != "complete"]
-
-
-class _SentenceClient(MeasuredClient):
-    """Measure each sequential sample while preserving the sampler's model settings."""
-
-    @property
-    def settings(self):
-        return self.client.settings
-
-    def chat(self, *args, **kwargs):
-        self.stage = f"sample_{len(self.latencies)}"
-        return super().chat(*args, **kwargs)
-
-
-def _sample_pending(get_client, pending, generation, response_path, latest, fail_fast, performance, run_id,
-                    committed=None):
-    """Dispatch whole sentences. Only the calling thread writes or advances checkpoints."""
-    remaining = iter(pending)
-    failed_idx = None
+def _sample_pending(get_client, journal, generation, fail_fast, performance):
+    """Keep one live call per sentence. Only the main thread commits attempts."""
+    grouped = {}
+    for idx, pos in journal.targets:
+        grouped.setdefault(idx, deque()).append(pos)
+    waiting = iter(grouped)
+    ready = deque()
+    failed = set()
     clean = True
-    appended = 0
-    logger.info("Workers=%s pending=%s", performance.workers, len(pending))
 
     def prepare():
-        # On fail-fast, drain already dispatched sentences before raising.
-        if failed_idx is not None:
+        if ready:
+            idx = ready.popleft()
+        elif fail_fast and failed:
             return None
-        query = next(remaining, None)
-        if query is None:
+        else:
+            idx = next(waiting, None)
+        if idx is None:
             return None
-        logger.info("Query idx=%s requesting...", query["idx"])
-        return query["idx"], query
+        pos = grouped[idx].popleft()
+        return (idx, pos), (journal.prompts[idx], pos)
 
-    def request(query):
-        client = _SentenceClient(get_client())
-        return generate_responses_per_query_multiquery(client, query, generation), client
+    def request(payload):
+        prompt, pos = payload
+        client = MeasuredClient(get_client())
+        client.stage = f"sample_{pos}"
+        sample = generate_response_per_query(client, prompt, generation, sample_index=pos)
+        return sample, client
 
-    def publish(idx, outcome, active):
-        nonlocal failed_idx, clean, appended
-        if not clean:  # Never append past an interrupted write during shutdown.
+    def publish(ticket, outcome, active):
+        nonlocal clean
+        if not clean:
             return
-        record, client = outcome
+        idx, pos = ticket
+        sample, client = outcome
+        if sample["sample_index"] != pos:
+            raise ValueError("Unexpected sample position")
         clean = False
-        record["run_id"] = run_id
-        append_jsonl(response_path, record)
-        latest[idx] = record
-        appended += 1
-        if committed is not None:
-            committed[0] += 1
+        journal.commit(idx, sample)
         clean = True
-        complete = record["status"] == "complete"
-        performance.record("complete" if complete else "request_error", client)
-        if fail_fast and not complete and failed_idx is None:
-            failed_idx = idx
+        if sample["status"] == "failed":
+            failed.add(idx)
+        status = None
+        if grouped[idx]:
+            ready.append(idx)
+        else:
+            status = "request_error" if idx in failed else "complete"
+        performance.record(status, client)
         if active is not None:
-            logger.info("idx=%s status=%s %s", idx, record["status"],
-                        performance.progress(len(pending), active))
+            logger.info("idx=%s status=%s", idx, sample["status"])
 
     run_ready_requests(performance.workers, prepare, request, publish,
                        pool_factory=ThreadPoolExecutor, thread_name="self-annotator")
-    if failed_idx is not None:
-        raise RuntimeError(f"Qwen sampling failed for idx={failed_idx}")
-    return appended
+    if failed and fail_fast:
+        raise RuntimeError(f"Qwen sampling failed for idx={min(failed)}")
 
 
-def sample_run(paths: SelfAnnotationRunPaths, config: RuntimeConfig, records, settings,
-               *, previous, resumed=False, fail_fast, workers=1):
-    """Commit raw replies and pass the same latest-by-idx records to postprocessing."""
-    response_path = paths.raw / "responses.jsonl"
-    if previous is not None and resumed:
-        latest, raw_count = load_latest_query_records(response_path, previous, records, repair_tail=True)
-    else:
-        latest, raw_count = {}, 0
-    committed = [raw_count]
-    pending = _pending_queries(records, latest)
-    performance = Performance(workers)
+def sample_run(paths, config, records, *, previous, resumed=False,
+               fail_fast, workers=1, journal=None):
+    manifest = previous
+    if journal is None:
+        journal = AttemptLog(paths.root, manifest, records).replay(repair=True)
+    need_round = resumed and (manifest["publication_status"] == "published" or journal.targets)
+    pending = list(journal.pending()) if need_round else list(journal.targets)
     api_key, base_url = config.credentials if pending else ("", None)
-    if previous is None:
-        manifest = create_manifest(
-            paths, settings=settings, config=config, base_url=base_url, records=records
-        )
-    elif resumed:
-        manifest = _mark_resumed(paths, previous) if pending else previous
-    else:
-        manifest = previous
-        if pending and (manifest.get("status") != "running" or manifest["provider"].get("base_url") != base_url):
-            manifest["status"] = "running"
-            manifest["provider"]["base_url"] = base_url
-            atomic_write_json(paths.manifest, manifest)
-    try:
-        if pending:
+    if pending and need_round:
+        journal.begin()
+        manifest.update(status="running", publication_status="collecting", resumed_at=utc_now())
+        manifest["provider"]["base_url"] = base_url
+        atomic_write_json(paths.manifest, manifest)
+    if pending:
+        performance = Performance(workers)
+        try:
             configure_logging(paths.log)
-            try:
-                with thread_clients(partial(build_client, config)) as get_client:
-                    _sample_pending(get_client, pending, config["generation"], response_path,
-                                    latest, fail_fast, performance, manifest["run_id"], committed)
-            finally:
-                manifest["performance"] = performance.snapshot()
-        track_raw_progress(manifest, records, committed[0], latest)
-        summary = summarize_responses(latest, len(records))
-        manifest["status"] = "completed_with_errors" if any(
-            status != "complete" for status in summary["statuses"]
-        ) else "completed"
-        manifest["completed_at"] = utc_now()
-        manifest["summary"] = summary
-        manifest.pop("failed_at", None)
-        manifest.pop("error", None)
-        atomic_write_json(paths.manifest, manifest)
-        logger.info("Finished raw responses: %s", response_path)
-        return manifest, latest, {query["idx"] for query in pending}
-    except KeyboardInterrupt:
-        # The scheduler has drained any safely completed sentences. Resume from raw.
-        track_raw_progress(manifest, records, committed[0], latest)
-        atomic_write_json(paths.manifest, manifest)
-        raise
-    except Exception as error:
-        track_raw_progress(manifest, records, committed[0], latest)
-        manifest["status"] = "failed"
-        manifest["failed_at"] = utc_now()
-        manifest["error"] = {
-            "type": error.__class__.__name__,
-            "message": redact_secrets(str(error), [api_key]),
-        }
-        atomic_write_json(paths.manifest, manifest)
-        raise
-    finally:
-        if pending:
+            with thread_clients(partial(build_client, config)) as get_client:
+                _sample_pending(get_client, journal, config["generation"], fail_fast, performance)
+        except (Exception, KeyboardInterrupt) as error:
+            manifest["checkpoint_progress"] = journal.progress()
+            manifest["performance"] = performance.snapshot()
+            if isinstance(error, Exception):
+                manifest.update(status="failed", failed_at=utc_now(),
+                                error={"type": type(error).__name__,
+                                       "message": redact_secrets(str(error), [api_key])})
+            atomic_write_json(paths.manifest, manifest)
+            raise
+        finally:
             close_logging()
+        manifest["performance"] = performance.snapshot()
+    latest = journal.records()
+    if not journal.path.exists():
+        atomic_write_jsonl(journal.path, [])
+    atomic_write_jsonl(journal.snapshot, latest.values())
+    summary = summarize_responses(latest, len(records))
+    summary.update(committed_calls=len(journal.digests),
+                   retry_calls=len(journal.digests) - 5 * len(records),
+                   committed_tokens=journal.tokens)
+    manifest.update(checkpoint_progress=journal.progress(), summary=summary, status="running",
+                    publication_status="postprocessing", raw_sha256=sha256_file(journal.snapshot),
+                    attempts_sha256=sha256_file(journal.path))
+    for key in ("error", "failed_at", "completed_at"):
+        manifest.pop(key, None)
+    atomic_write_json(paths.manifest, manifest)
+    return manifest, latest
 
 
 def add_workers_argument(parser: argparse.ArgumentParser) -> None:

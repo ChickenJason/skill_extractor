@@ -95,7 +95,7 @@ def test_only_rejected_stage2_responses_are_logged(run_case):
 
 def test_request_without_reply_creates_no_response_log(run_case):
     run, group, _ = run_case
-    assert run(actions={3: RuntimeError("timeout")})[0]["has_errors"]
+    assert run(actions={3: TimeoutError("timeout")})[0]["has_errors"]
     assert not (group.parent / "failed_responses.jsonl").exists()
 
 
@@ -256,7 +256,7 @@ def test_snapshot_replaced_before_log_cleanup_does_not_repeat_failed_or_successf
     with monkeypatch.context() as patch:
         patch.setattr(Path, "unlink", fail_cleanup)
         with pytest.raises(OSError, match="log cleanup failed"):
-            run(actions={3 if reflect else 4: RuntimeError("retry")})
+            run(actions={3 if reflect else 4: TimeoutError("retry")})
     assert path.exists()
     result, calls = run(resume=True)
     assert not path.exists() and result["status"] == "completed"
@@ -460,7 +460,7 @@ def test_mixed_resume_validates_evidence_before_any_reflection_repair(fixture, m
 
 
 @pytest.mark.parametrize("mode", ["all", "evidence", "self_reflection", "multi_sample"])
-def test_auto_dispatch_reads_run_header_once(fixture, monkeypatch, mode):
+def test_auto_dispatch_rechecks_sampling_header_under_lock(fixture, monkeypatch, mode):
     _, roots = fixture
     monkeypatch.setattr(ts.sampling_runner, "require_credentials", lambda *_: ("fake", "offline"))
     if mode == "multi_sample":
@@ -476,11 +476,12 @@ def test_auto_dispatch_reads_run_header_once(fixture, monkeypatch, mode):
         if path == root / "manifest.json":
             reads.append(path)
         return load_json(path)
-    from trf_interaction import reflection_runner, sampling
+    from trf_interaction import reflection_runner
+    from common import sampling
     for module in (tr.runner, reflection_runner, sampling):
         monkeypatch.setattr(module, "load_json", observe)
     assert not tr.runner.run(resume)["has_errors"]
-    assert len(reads) == 1
+    assert len(reads) == (2 if mode == "multi_sample" else 1)
 
 
 @pytest.mark.parametrize("invalid", [None, [], {"file.jsonl": "bad"}])

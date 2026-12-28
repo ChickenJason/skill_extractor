@@ -70,11 +70,12 @@ class QwenSettings:
 
 class QwenRequestError(RuntimeError):
     def __init__(self, message: str, *, attempts: int, retriable: bool,
-                 response_content: str | None = None) -> None:
+                 response_content: str | None = None, fatal: bool = False) -> None:
         super().__init__(message)
         self.attempts = attempts
         self.retriable = retriable
         self.response_content = response_content
+        self.fatal = fatal
 
 
 def _object_value(value: Any, name: str, default: Any = None) -> Any:
@@ -99,6 +100,8 @@ def _safe_error_text(error: BaseException, api_key: str) -> str:
 
 
 def _is_retriable(error: BaseException) -> bool:
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return True
     status_code = getattr(error, "status_code", None)
     if status_code == 429 or (isinstance(status_code, int) and status_code >= 500):
         return True
@@ -112,9 +115,17 @@ def _is_retriable(error: BaseException) -> bool:
         "InternalServerError",
         "RateLimitError",
         "ServiceUnavailableError",
-        "TimeoutError",
-        "ConnectionError",
     }
+
+
+def expected_request_error(exc):
+    if isinstance(exc, QwenRequestError):
+        cause = exc.__cause__
+        if exc.fatal or (cause is not None and not _is_retriable(cause)
+                         and exc.response_content is None):
+            return False
+        return exc.retriable or exc.response_content is not None
+    return _is_retriable(exc)
 
 
 class QwenClient:
@@ -171,12 +182,14 @@ class QwenClient:
                 return operation(), attempt
             except Exception as error:
                 retriable = _is_retriable(error)
+                if not retriable and not isinstance(getattr(error, "status_code", None), int):
+                    raise
                 safe_text = _safe_error_text(error, self._api_key)
                 if not retriable or attempt == self.settings.max_retries:
                     raise QwenRequestError(
                         f"{operation_name} failed after {attempt} attempt(s): {safe_text}",
                         attempts=attempt,
-                        retriable=retriable,
+                        retriable=retriable, fatal=not retriable,
                     ) from error
                 logger.warning(
                     "%s failed on attempt %s/%s: %s",
@@ -218,8 +231,9 @@ class QwenClient:
             request["response_format"] = response_format
 
         started = time.perf_counter()
+        client = self.client
         response, attempts = self._retry(
-            lambda: self.client.chat.completions.create(**request),
+            lambda: client.chat.completions.create(**request),
             "Chat completion",
         )
         latency_ms = round((time.perf_counter() - started) * 1000)
@@ -229,7 +243,7 @@ class QwenClient:
             raise QwenRequestError(
                 "Chat completion returned no choices",
                 attempts=attempts,
-                retriable=False,
+                retriable=False, response_content="",
             )
         choice = choices[0]
         message = _object_value(choice, "message")
@@ -261,4 +275,3 @@ class QwenClient:
             "response_format": response_format,
             "usage": usage_value,
         }
-

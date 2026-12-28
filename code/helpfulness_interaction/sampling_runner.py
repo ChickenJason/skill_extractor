@@ -3,19 +3,18 @@
 from common.qwen_runtime import require_credentials
 from helpfulness_inference.AskQwen_helpfulness import run_conversation
 from helpfulness_interaction.sources import source_inputs, validate_records
-from trf_interaction.sampling import SamplingBranch, run as run_sampling
-from trf_interaction.voting import vote_samples
+from common.sampling import SamplingBranch, run as run_sampling
 
 SAMPLING_LABEL = "Helpfulness"
 REAGGREGATION_FORBIDDEN = (
     "helpfulness_run", "scope", "limit", "model", "max_tokens",
-    "samples", "temperature", "iou_threshold", "reflection_rounds", "workers",
+    "samples", "temperature", "reflection_rounds", "workers",
 )
 
 
 def run(args, **kwargs):
     branch = SamplingBranch(
         "helpfulness", SAMPLING_LABEL,
-        source_inputs, validate_records, run_conversation, require_credentials, vote_samples,
+        source_inputs, validate_records, run_conversation, require_credentials,
     )
     return run_sampling(branch, args, **kwargs)

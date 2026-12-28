@@ -15,13 +15,14 @@ sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
 from common.skill_spans import PARSER_VERSION
 from common import checkpoint_log
-from tests.run_fixtures import header, publish_results
+from tests.run_fixtures import header, publish_results, rebind_sampling_inputs
 from common.sampling_lifecycle import GROUP
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from helpfulness_inference import AskQwen_helpfulness, core as helpful_core
 from helpfulness_inference.core import build_prompts
 from helpfulness_interaction import runner, sampling_runner, sources
-from trf_interaction import voting
+from common import sampling_fallback as voting
+from tests.run_fixtures import inference_source
 
 POSITIVE = {"has_skill": True, "spans": [{"start": 4, "end": 7, "text": "SQL"}]}
 EMPTY = {"has_skill": False, "spans": []}
@@ -50,7 +51,7 @@ def save_source(source, *, sentence="Use SQL .", demos=None):
         evidence = {"demonstrations": deepcopy(demos)}
         records.append({**query, **build_prompts(query, evidence),
                         "retrieval": evidence})
-    atomic_write_json(source / "manifest.json", {**header(branch="helpfulness", records=records), "settings": {
+    atomic_write_json(source / "manifest.json", {**header(branch="helpfulness", records=records), "settings": {**inference_source("helpfulness"),
         "model": {"name": "qwen-fake", "enable_thinking": False, "structured_output": True},
         "generation": {"temperature": 0, "max_tokens": 4096,
                        "timeout_seconds": 2, "max_retries": 1},
@@ -152,11 +153,11 @@ def test_independent_ratings_in_history_and_minimal_outputs(setup, monkeypatch, 
         "manifest.json", "input_snapshot.json", "multi_sample_all",
     }
     assert {p.name for p in output.iterdir()} == {
-        "checkpoints.jsonl", "predictions.jsonl", "statuses.jsonl",
+        "checkpoints.jsonl", "predictions.jsonl", "statuses.jsonl", "voting_audit.jsonl",
     }
     rows = read_jsonl(output / "checkpoints.jsonl")
     assert len(rows) == count
-    assert all(set(row) == {"idx", "sample_id", "status", "prediction", "error", "checkpoint_sha256"} for row in rows)
+    assert all(set(row) == {"idx", "sample_id", "status", "prediction", "error", "round_id", "checkpoint_sha256"} for row in rows)
     assert all(row["prediction"] == POSITIVE for row in rows)
     assert read_jsonl(output / "predictions.jsonl") == [
         {"idx": 1, "sentence": "Use SQL .", "prediction": POSITIVE},
@@ -170,17 +171,16 @@ def test_defaults_and_overrides(setup):
     result = runner.run(args(source), preview=True)
     settings = load_json(group(result).parent / "manifest.json")["settings"]
     assert settings["samples"] == 5 and settings["generation"]["temperature"] == 0.7
-    assert settings["iou_threshold"] == 0.4
+    assert settings["aggregation"]["direct_iou"] == 0.4
     assert settings["model"]["name"] == "qwen-fake"
     assert settings["generation"]["max_tokens"] == 4096
     client = FakeClient()
     online = runner.run(args(source, "--samples", "1", "--temperature", "0",
-                             "--model", "overridden", "--max-tokens", "8192",
-                             "--iou-threshold", "0.65"), client_factory=lambda **_: client)
+                             "--model", "overridden", "--max-tokens", "8192"), client_factory=lambda **_: client)
     settings = load_json(group(online).parent / "manifest.json")["settings"]
     assert client.parameters == [{"temperature": 0.0, "max_tokens": 8192}] * 3
     assert settings["model"]["name"] == "overridden"
-    assert settings["voting"] == voting.voting_configuration(1, 0.65)
+    assert settings["aggregation"]["direct_iou"] == .4 and "voting" not in settings
 
 
 @pytest.mark.parametrize("stage1", ["not json", '{"has_skill":false,"skills":[]}', 42])
@@ -203,7 +203,7 @@ def test_sampling_keeps_stage1_history_without_parsing(setup, monkeypatch, stage
 ])
 def test_failed_sample_restarts_without_extra_votes(setup, stage, kind):
     _, source = setup
-    action = RuntimeError("fake-secret request failed") if kind == "request" else "bad json"
+    action = TimeoutError("fake-secret request failed") if kind == "request" else "bad json"
     client = FakeClient({stage: action})
     result = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: client)
     output = group(result)
@@ -223,7 +223,7 @@ def test_failed_sample_restarts_without_extra_votes(setup, stage, kind):
     assert len(read_jsonl(output / "checkpoints.jsonl")) == 2
 
 
-def test_new_sampling_from_legacy_baseline_enforces_limit_without_altering_source(setup):
+def test_sampling_rejects_legacy_before_request_and_checks_limit_for_current(setup):
     _, source = setup
     path = source / "prompts/records.json"
     records = load_json(path)
@@ -233,6 +233,12 @@ def test_new_sampling_from_legacy_baseline_enforces_limit_without_altering_sourc
     atomic_write_json(path, records)
     change_json(source / "manifest.json", lambda m: m.update(header(branch="helpfulness", records=records)))
     publish_results(source)
+    original = path.read_bytes()
+    for preview in (True, False):
+        with pytest.raises(ValueError, match="max_reason_words"):
+            runner.run(args(source, "--samples", "1"), preview=preview)
+    assert path.read_bytes() == original
+    save_source(source)
     original = path.read_bytes()
     ratings = {"helpfulness": [
         {"example_id": 1, "score": 5, "reason": "word " * 17},
@@ -286,24 +292,25 @@ def test_invalid_final_spans_cannot_cast_votes(setup, annotated):
 
 def test_one_valid_sample_uses_fallback_without_changing_slot_count(setup, monkeypatch):
     _, source = setup
-    original = sampling_runner.vote_samples
+    from common import sampling_lifecycle as lifecycle
+    original = lifecycle.aggregate_consensus
     counts = []
 
-    def tracked(rows, total_samples, **kwargs):
-        counts.append((total_samples, kwargs["configuration"]["aggregation"]["min_valid_samples"]))
-        return original(rows, total_samples, **kwargs)
+    def tracked(**kwargs):
+        counts.append((kwargs["total_samples"], kwargs["config"]["min_valid_samples"]))
+        return original(**kwargs)
 
-    monkeypatch.setattr(sampling_runner, "vote_samples", tracked)
-    original_winner = voting._winner
+    monkeypatch.setattr(lifecycle, "aggregate_consensus", tracked)
+    original_winner = voting.answer_vote
     fallbacks = []
 
     def winner(rows):
         fallbacks.append(len(rows))
         return original_winner(rows)
 
-    monkeypatch.setattr(voting, "_winner", winner)
+    monkeypatch.setattr(voting, "answer_vote", winner)
     result = runner.run(args(source), client_factory=lambda **_: FakeClient(
-        {i: RuntimeError("failed") for i in (4, 5, 6, 7)}, answers=["Use SQL ."],
+        {i: TimeoutError("failed") for i in (4, 5, 6, 7)}, answers=["Use SQL ."],
     ))
     assert counts == [(5, 3)] and fallbacks == [1]
     assert result["has_errors"]
@@ -314,7 +321,7 @@ def test_one_valid_sample_uses_fallback_without_changing_slot_count(setup, monke
 def test_partial_sampling_uses_valid_answers_for_initial_offline_and_resumed_votes(setup):
     _, source = setup
     negative, positive = "Use SQL .", "Use <skill>SQL</skill> ."
-    client = FakeClient({13: RuntimeError("failed")}, answers=[negative, negative, positive, positive])
+    client = FakeClient({13: TimeoutError("failed")}, answers=[negative, negative, positive, positive])
     result = runner.run(args(source), client_factory=lambda **_: client)
     assert result["has_errors"]
     assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == EMPTY
@@ -329,15 +336,13 @@ def test_partial_sampling_uses_valid_answers_for_initial_offline_and_resumed_vot
 @pytest.mark.parametrize("baseline", ["complete", "pending", "format_error", "invalid"])
 def test_all_failures_only_fall_back_to_legal_complete_baseline(setup, baseline):
     _, source = setup
+    update_baseline(source, baseline)
     if baseline == "invalid":
-        atomic_write_jsonl(source / "predictions.jsonl", [
-            {"idx": 1, "sentence": "Use SQL .", "prediction": {"has_skill": True, "spans": []}},
-        ])
-    else:
-        atomic_write_jsonl(source / "statuses.jsonl", [{"idx": 1, "status": baseline}])
-    publish_results(source)
+        with pytest.raises(ValueError):
+            runner.run(args(source, "--samples", "2"), client_factory=lambda **_: pytest.fail("online"))
+        return
     result = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: FakeClient({
-        1: RuntimeError("failed"), 2: RuntimeError("failed"),
+        1: TimeoutError("failed"), 2: TimeoutError("failed"),
     }))
     assert result["has_errors"]
     assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == (
@@ -350,8 +355,7 @@ def test_all_failures_only_fall_back_to_legal_complete_baseline(setup, baseline)
 
 def test_failed_baseline_does_not_block_new_sampling(setup):
     _, source = setup
-    atomic_write_jsonl(source / "statuses.jsonl", [{"idx": 1, "status": "format_error"}])
-    publish_results(source)
+    update_baseline(source, "format_error")
     result = runner.run(args(source, "--samples", "1"), client_factory=lambda **_: FakeClient())
     assert not result["has_errors"]
     assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == POSITIVE
@@ -372,7 +376,7 @@ def test_shared_voting_integration(setup, sets, expected):
                             for i, w in enumerate(words)) for chosen in sets]
     result = runner.run(args(source, "--samples", str(len(sets))),
                         client_factory=lambda **_: FakeClient(answers=answers))
-    assert sampling_runner.vote_samples is voting.vote_samples
+    assert not hasattr(sampling_runner, "vote_samples")
     prediction = read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"]
     assert {s["text"] for s in prediction["spans"]} == {words[i] for i in expected}
     assert prediction["has_skill"] == bool(expected)
@@ -441,15 +445,16 @@ def test_snapshot_ignores_unused_retrieval_metadata(setup):
 def test_retry_withholds_prediction_and_only_aggregates_finished_query(setup, monkeypatch):
     _, source = setup
     seen = []
-    vote = sampling_runner.vote_samples
+    from common import sampling_lifecycle as lifecycle
+    vote = lifecycle.project
 
-    def tracked(rows, *a, **kw):
-        seen.append((kw["idx"], [s["status"] for s in rows]))
-        return vote(rows, *a, **kw)
+    def tracked(record, rows, manifest):
+        seen.append((record["idx"], [s["status"] for s in rows]))
+        return vote(record, rows, manifest)
 
-    monkeypatch.setattr(sampling_runner, "vote_samples", tracked)
+    monkeypatch.setattr(lifecycle, "project", tracked)
     result = runner.run(args(source, "--samples", "2", "--limit", "2"),
-                        client_factory=lambda **_: FakeClient({1: RuntimeError("retry")}))
+                        client_factory=lambda **_: FakeClient({1: TimeoutError("retry")}))
     assert seen == [(1, ["request_error", "complete"]), (3, ["complete"] * 2)]
     output = group(result)
 
@@ -467,8 +472,8 @@ def test_retry_withholds_prediction_and_only_aggregates_finished_query(setup, mo
 
 def test_parse_once_no_audit_and_offline_reaggregate(setup, monkeypatch):
     _, source = setup
-    from self_annotator import consensus
-    monkeypatch.setattr(consensus, "_uncertainty_record", lambda *a: pytest.fail("Audit"))
+    from common.consensus import aggregation as consensus
+    monkeypatch.setattr(consensus, "uncertainty_record", lambda *a: pytest.fail("Audit"))
     original = AskQwen_helpfulness.parse_response_with_reconstruction
     calls = []
 
@@ -477,7 +482,7 @@ def test_parse_once_no_audit_and_offline_reaggregate(setup, monkeypatch):
         return original(*a)
 
     monkeypatch.setattr(AskQwen_helpfulness, "parse_response_with_reconstruction", tracked)
-    result = runner.run(args(source, "--samples", "2", "--iou-threshold", "0.65"),
+    result = runner.run(args(source, "--samples", "2"),
                         client_factory=lambda **_: FakeClient())
     assert len(calls) == 2
     monkeypatch.setattr(AskQwen_helpfulness, "parse_response_with_reconstruction",
@@ -489,7 +494,7 @@ def test_parse_once_no_audit_and_offline_reaggregate(setup, monkeypatch):
     ]))
     assert not revoted["has_errors"]
     assert read_jsonl(group(revoted) / "predictions.jsonl") == read_jsonl(group(result) / "predictions.jsonl")
-    assert load_json(group(revoted).parent / "manifest.json")["settings"]["iou_threshold"] == 0.65
+    assert load_json(group(revoted).parent / "manifest.json")["settings"]["aggregation"]["direct_iou"] == .4
     with pytest.raises(ValueError, match="cannot resume"):
         runner.run(runner.parse_args(["--run-id", "revoted", "--resume"]))
 
@@ -525,7 +530,7 @@ def test_preview_and_prepared_resume_without_source(setup, monkeypatch):
 
 @pytest.mark.parametrize("extra", [
     ["--samples", "4"], ["--temperature", "0"], ["--limit", "2"], ["--model", "changed"],
-    ["--max-tokens", "1"], ["--helpfulness-run", "changed"], ["--iou-threshold", "0.6"],
+    ["--max-tokens", "1"], ["--helpfulness-run", "changed"],
 ])
 def test_resume_rejects_parameter_conflicts(setup, extra):
     _, source = setup
@@ -563,7 +568,7 @@ def test_checkpoint_integrity_before_credentials(setup, monkeypatch, damage):
 def test_resume_rejects_invalid_checkpoint_error(setup, old_error):
     _, source = setup
     result = runner.run(args(source, "--samples", "2"),
-                        client_factory=lambda **_: FakeClient({1: RuntimeError("failed")}))
+                        client_factory=lambda **_: FakeClient({1: TimeoutError("failed")}))
     path = group(result) / "checkpoints.jsonl"
     rows = read_jsonl(path)
     if old_error == "missing":
@@ -579,7 +584,7 @@ def test_resume_rejects_invalid_checkpoint_error(setup, old_error):
 
 def test_sampling_reuses_frozen_stage3_after_template_change(setup, monkeypatch):
     _, source = setup
-    client = FakeClient({4: RuntimeError("retry")})
+    client = FakeClient({4: TimeoutError("retry")})
     result = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: client)
     assert result["has_errors"]
     root = group(result).parent
@@ -633,7 +638,7 @@ def test_resume_rejects_incompatible_manifest(setup, monkeypatch, field):
 
 @pytest.mark.parametrize("option,value", [
     ("temperature", "-1"), ("temperature", "nan"), ("temperature", "inf"),
-    ("iou-threshold", "0"), ("iou-threshold", "1.1"), ("iou-threshold", "nan"),
+
 ])
 def test_invalid_generation_creates_no_run(setup, option, value):
     project, source = setup
@@ -643,7 +648,7 @@ def test_invalid_generation_creates_no_run(setup, option, value):
 
 
 @pytest.mark.parametrize("extra", [
-    ["--samples", "0"], ["--samples", "1.5"], ["--limit", "0"], ["--max-tokens", "0"],
+    ["--iou-threshold", "0.4"], ["--samples", "0"], ["--samples", "1.5"], ["--limit", "0"], ["--max-tokens", "0"],
     ["--scope", "disagree"], ["--variant", "self_reflection", "--samples", "2"],
     ["--reflection-rounds", "1"],
     ["--reaggregate-from", "source"],
@@ -673,7 +678,7 @@ def test_powershell_forwards_zero_temperature_and_other_options(setup, tmp_path)
     result = subprocess.run([
         shell, "-NoProfile", "-NonInteractive", "-File", str(script),
         "-RunId", "capture", "-HelpfulnessRun", str(source), "-Variant", "multi_sample",
-        "-Scope", "all", "-Samples", "4", "-Temperature", "0", "-IouThreshold", "0.65",
+        "-Scope", "all", "-Samples", "4", "-Temperature", "0",
         "-Limit", "2", "-MaxTokens", "8192", "-Model", "custom", "-NoProgress", "-Workers", "4",
         "-PythonExecutable", str(capture),
     ], capture_output=True, text=True)
@@ -681,7 +686,7 @@ def test_powershell_forwards_zero_temperature_and_other_options(setup, tmp_path)
     cli = json.loads(output.read_text(encoding="utf-8-sig"))
     parsed = runner.parse_args(cli[1:])
     assert parsed.workers == 4
-    assert parsed.samples == 4 and parsed.temperature == 0 and parsed.iou_threshold == 0.65
+    assert parsed.samples == 4 and parsed.temperature == 0
     assert parsed.limit == 2 and parsed.max_tokens == 8192 and parsed.model == "custom"
     assert parsed.no_progress and parsed.variant == "multi_sample" and parsed.scope == "all"
 
@@ -711,36 +716,76 @@ def test_sampling_resume_and_offline_votes_do_not_render_prompts(setup, monkeypa
     assert "sampling_version" not in saved and "sampling_version" not in original
 
 
-def test_sampling_from_legacy_baseline_and_retry_use_compact_task(setup):
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize("damage", ["stage2", "stage3", "max_reason_words"])
+def test_sampling_rejects_legacy_baseline_before_output(setup, monkeypatch, preview, damage):
+    project, source = setup
+    path = source / "prompts/records.json"
+    records = load_json(path)
+    if damage == "max_reason_words":
+        records[0].pop(damage)
+    else:
+        records[0]["prompts"][damage] = "Old task\nExample 1 (helpfulness=<score from Stage 2>)"
+    atomic_write_json(path, records)
+    before = path.read_bytes()
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_: pytest.fail("Premature request"))
+    with pytest.raises(ValueError):
+        runner.run(args(source), preview=preview)
+    assert path.read_bytes() == before
+    assert not (project / "output").exists()
+
+
+@pytest.mark.parametrize("fault,error", [
+    ("bool_id", "mapping"), ("demo_idx", "mapping"), ("duplicate", "duplicate idx"),
+    ("max_reason_words", "max_reason_words"), ("stage2", "Stage 2"), ("stage3", "Stage 3"),
+])
+def test_s16_reject_malformed_tasks_even_with_matching_input_digest(setup, monkeypatch, fault, error):
+    _, source = setup
+    root = Path(runner.run(args(source), client_factory=lambda **_: FakeClient())["run_root"])
+    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_: pytest.fail("online"))
+    prompts = load_json(source / "prompts/records.json")
+    frozen = load_json(root / "input_snapshot.json")
+    for record in (next(r for r in prompts if r["idx"] == 3), frozen["records"][0]):
+        if fault == "bool_id":
+            record["example_id_map"][0]["example_id"] = True
+        elif fault == "demo_idx":
+            record["example_id_map"][0]["demo_idx"] += 1
+        elif fault == "duplicate":
+            demos = record["retrieval"]["demonstrations"]
+            demos[1]["idx"] = demos[0]["idx"]
+            record["example_id_map"] = helpful_core.example_id_map(record["retrieval"])
+        elif fault == "max_reason_words":
+            record.pop(fault)
+        else:
+            record["prompts"][fault] = "<score from Stage 2>\n" + (
+                record["prompts"][fault] if fault == "stage3" else "Old task")
+    rebind_sampling_inputs(source, prompts, root, frozen)
+    for opts in (args(source, "--run-id", "new"), resume_args(),
+                 runner.parse_args(["--run-id", "derived", "--reaggregate-from", str(root)])):
+        with pytest.raises(ValueError, match=error):
+            runner.run(opts)
+    assert not (root.parent / "new").exists() and not (root.parent / "derived").exists()
+
+
+def test_legacy_like_example_text_does_not_rewrite_frozen_tasks(setup):
     _, source = setup
     path = source / "prompts/records.json"
     records = load_json(path)
-    expected = records[0]["prompts"]["stage3"]
-    legacy = "Old task\nExample 1 (helpfulness=<score from Stage 2>):\nReason: <reason from Stage 2>"
-    for row in records:
-        row["prompts"]["stage3"] = legacy
+    for record in records:
+        record["prompts"]["stage2"] = "Example 1 (helpfulness=<score from Stage 2>)\n" + record["prompts"]["stage2"]
+        record["prompts"]["stage3"] = record["prompts"]["stage3"].replace(
+            "No skill here .", "Example 1 (helpfulness=<score from Stage 2>)")
+        assert "<score from Stage 2>" in record["prompts"]["stage3"]
     atomic_write_json(path, records)
-    first = runner.run(args(source, "--samples", "2"),
-                       client_factory=lambda **_: FakeClient({6: RuntimeError("retry")}))
-    assert first["has_errors"]
-    snapshot = Path(first["run_root"]) / "input_snapshot.json"
-    saved = load_json(snapshot)
-    assert saved["records"][0]["prompts"]["stage3"] == expected
-    assert load_json(path) == records
-    saved["records"][0]["prompts"]["stage3"] = legacy
-    atomic_write_json(snapshot, saved)
-    before = snapshot.read_bytes()
-    retry = FakeClient()
-    assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
-    assert len(retry.messages) == 3
-    assert retry.messages[-1][-1]["content"] == expected
-    assert snapshot.read_bytes() == before
+    result = runner.run(args(source, "--samples", "1"), preview=True)
+    saved = load_json(Path(result["preview_root"]) / "input_snapshot.json")
+    assert saved["records"][0]["prompts"] == records[1]["prompts"]
 
 
 def test_offline_voting_rejects_older_attempted_slots(setup):
     _, source = setup
     first = runner.run(args(source, "--samples", "2"),
-                       client_factory=lambda **_: FakeClient({1: RuntimeError("retry")}))
+                       client_factory=lambda **_: FakeClient({1: TimeoutError("retry")}))
     assert first["has_errors"]
     root = Path(first["run_root"])
     path = group(first) / "checkpoints.jsonl"
@@ -761,3 +806,18 @@ def test_preview_catalogue_matches_projection_files(setup):
     assert manifest["status"] == "preview"
     for name in ("predictions.jsonl", "statuses.jsonl"):
         assert published_result(root, manifest, f"{GROUP}/{name}")
+
+def update_baseline(source, status):
+    predictions, statuses = (read_jsonl(source / name) for name in ("predictions.jsonl", "statuses.jsonl"))
+    for pred, state in zip(predictions, statuses):
+        if pred["idx"] == 1 and status != "complete":
+            if status == "invalid":
+                pred["prediction"] = {"has_skill": True, "spans": []}
+            else:
+                pred["prediction"] = None
+                state["status"] = status
+                if status in ("request_error", "format_error"):
+                    state["error"] = {"stage": "stage2", "type": "TimeoutError", "message": "fixture"}
+    atomic_write_jsonl(source / "predictions.jsonl", predictions)
+    atomic_write_jsonl(source / "statuses.jsonl", statuses)
+    publish_results(source)

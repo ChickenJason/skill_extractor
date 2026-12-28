@@ -40,7 +40,9 @@
 | 自我反思 | `mode=self_reflection` | `self_reflection_all/` |
 | 双向交互 | `mode=bidirectional` | `trf/` 或 `helpfulness/` 下的预测，根目录下的共享状态 |
 
-每侧只读取所选运行的清单、`predictions.jsonl` 和 `statuses.jsonl`。新建和预览时，程序直接校验这些文件的当前内容，不核对上游的配置摘要和结果摘要。增强实验无需原始基线目录或逐次采样断点。采样结果以上游发布的最终答案为准，包含上游在全部采样失败时已经发布的有效回退结果。汇聚阶段不会自行切换策略或补读基线。
+多次采样来源须为正式发布的 `completed` 或 `completed_with_errors` 运行。核对当前投票协议、输入和配置身份，以及 `multi_sample_all/` 下预测、状态、投票审计的索引和摘要。未发布的中断目录须先离线恢复。其他模式沿用原有来源检查。
+
+合法空答 `[]` 和带 `has_errors=true` 的合法预测都提供证据。技术失败在 `source_statuses` 保留 `technical_error`，原因见 `sampling_evidence`。分支未选中该句时记为 `missing`。任一侧提供证据即计划一次裁决，双方均无证据则写 `skipped_source_invalid`。任一侧缺失均计入 `partial_inputs`。恢复校验冻结的来源、输入及请求计划，不依赖父目录。
 
 ## 2. 对齐和裁决
 

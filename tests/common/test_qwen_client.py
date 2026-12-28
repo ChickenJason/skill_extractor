@@ -78,12 +78,11 @@ class QwenTests(unittest.TestCase):
             "sentence": "No explicit skill.",
             "prompt": "annotate",
         }
-        result = ASK.generate_responses_per_query_multiquery(
-            fake_client(fake),
-            query,
-            {"samples": 5, "temperature": 0.7, "max_tokens": 128},
-        )
-        self.assertEqual(len(result["samples"]), 5)
+        client = fake_client(fake)
+        result = [ASK.generate_response_per_query(
+            client, query, {"samples": 5, "temperature": 0.7, "max_tokens": 128}, sample_index=i,
+        ) for i in range(5)]
+        self.assertEqual([row["sample_index"] for row in result], list(range(5)))
         self.assertEqual(fake.completions.calls, 5)
         self.assertEqual(fake.completions.kwargs["response_format"], {"type": "json_object"})
         self.assertEqual(fake.completions.kwargs["extra_body"], {"enable_thinking": False})
@@ -203,38 +202,45 @@ class QwenTests(unittest.TestCase):
         config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
         config["provider"]["name"] = "openai"
         config["model"]["name"] = "gpt-6-luna"
-        completed = ASK.generate_responses_per_query_multiquery(
-            fake_client(FakeSDK()), queries[1], config["generation"],
-        )
-        completed["model"] = "gpt-6-luna"
-        completed["run_id"] = "sdk-test"
-        history = json.dumps(completed) + "\n"
         with tempfile.TemporaryDirectory() as directory, patch.dict(
             os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True,
         ):
             config_path = Path(directory) / "config.json"
-            config_path.write_text(json.dumps(config), encoding="utf-8")
-            response_path = Path(directory) / "responses.jsonl"
-            response_path.write_text(history, encoding="utf-8")
+            config_path.write_text(json.dumps({k: v for k, v in config.items()
+                                            if k not in ("aggregation", "consensus_schema")}), encoding="utf-8")
             loaded = ASK.RuntimeConfig(load_config(config_path))
+            settings = ASK.settings_payload(
+                prompt_input_path=Path(directory)/"prompts.json", source_input_path=Path(directory)/"source.json",
+                source_input_sha256="b" * 64, records=queries, config=config, limit=None,
+            )
+            manifest = {"run_id": "sdk-test", "settings": settings, "config_sha256": "a"*64,
+                        "publication_status": "collecting"}
+            journal = ASK.AttemptLog(Path(directory), manifest, queries)
+            journal.begin()
+            client = fake_client(FakeSDK())
+            completed = []
+            for i in range(5):
+                sample = ASK.generate_response_per_query(client, queries[1], config["generation"], sample_index=i)
+                completed.append(sample)
+                journal.commit(2, sample)
+            history = journal.path.read_bytes()
+            manifest["checkpoint_progress"] = journal.progress()
             with OpenAI(
                 api_key="test-key", base_url="https://example.invalid/v1", max_retries=0,
                 http_client=httpx.Client(transport=httpx.MockTransport(respond)),
             ) as sdk:
-                previous = {"run_id": "sdk-test", "settings": {
-                    "selected_count": 3, "model": loaded["model"],
-                }}
-                latest, _ = ASK.load_latest_query_records(response_path, previous, queries)
+                journal = ASK.AttemptLog(Path(directory), manifest, queries).replay()
+                journal.begin()
                 client = ASK.build_client(loaded, client=sdk)
-                ASK._sample_pending(lambda: client, ASK._pending_queries(queries, latest),
-                                    loaded["generation"], response_path, latest, True,
-                                    ASK.Performance(1), previous["run_id"])
+                ASK._sample_pending(lambda: client, journal, loaded["generation"], True, ASK.Performance(1))
+                latest = journal.records()
                 summary = ASK.summarize_responses(latest, len(queries))
             self.assertEqual(summary["statuses"], {"complete": 3})
             self.assertEqual(summary["total_calls"], 15)
-            self.assertTrue(response_path.read_text(encoding="utf-8").startswith(history))
-            latest, _ = ASK.load_latest_query_records(response_path, previous, queries)
-            self.assertEqual(latest[2], completed)
+            self.assertTrue(journal.path.read_bytes().startswith(history))
+            manifest["checkpoint_progress"] = journal.progress()
+            latest = ASK.AttemptLog(Path(directory), manifest, queries).replay().records()
+            self.assertEqual(latest[2]["samples"], completed)
             self.assertTrue(all(s["content"] for r in latest.values() for s in r["samples"]))
         self.assertEqual(len(requests), 10)
         for request in requests:
@@ -265,7 +271,8 @@ class QwenTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
-            path.write_text(json.dumps(config), encoding="utf-8")
+            path.write_text(json.dumps({k: v for k, v in config.items()
+                                            if k not in ("aggregation", "consensus_schema")}), encoding="utf-8")
             with patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(MissingEnvironmentVariable):
                     ASK.RuntimeConfig(load_config(path)).credentials
@@ -281,7 +288,7 @@ class QwenTests(unittest.TestCase):
             )
             self.assertEqual(
                 payload["consensus_schema"],
-                "span-xmlc-majority-iou-v3",
+                "skill-span-exact-first-v1",
             )
             self.assertEqual(payload["aggregation"], config["aggregation"])
             self.assertEqual(payload["input_sha256"], sha256_file(source))
@@ -333,35 +340,21 @@ class QwenTests(unittest.TestCase):
             ASK.validate_config(config)
         config["generation"]["samples"] = 5
         config["aggregation"]["hard_match_family_votes"] = 5
-        with self.assertRaisesRegex(ValueError, "exactly 3"):
+        with self.assertRaisesRegex(ValueError, "Invalid aggregation fields"):
             ASK.validate_config(config)
-        config["aggregation"]["hard_match_family_votes"] = 3
-        config["aggregation"]["hard_match"]["char_iou_weight"] = 0.2
-        with self.assertRaisesRegex(ValueError, "fields must be exactly"):
-            ASK.validate_config(config)
-        del config["aggregation"]["hard_match"]["char_iou_weight"]
-        config["aggregation"]["hard_match"]["overlap_metric"] = "char_iou"
-        with self.assertRaisesRegex(ValueError, "character_iou"):
-            ASK.validate_config(config)
-        hard_match = config["aggregation"]["hard_match"]
-        hard_match["overlap_metric"] = "character_iou"
-        hard_match["selection_rule"] = "unknown"
-        with self.assertRaisesRegex(ValueError, "selection_rule"):
-            ASK.validate_config(config)
-        hard_match["selection_rule"] = "overlap_votes"
-        for value in (0, True, -1, 1.01, float("inf"), float("nan"), "0.4"):
-            hard_match["iou_threshold"] = value
-            with self.assertRaisesRegex(ValueError, "iou_threshold"):
+        del config["aggregation"]["hard_match_family_votes"]
+        for value in (0, True, -1, 1.01, float("inf"), float("nan"), "0.4", 0.5):
+            config["aggregation"]["direct_iou"] = value
+            with self.assertRaises(ValueError):
                 ASK.validate_config(config)
-        hard_match["iou_threshold"] = 1
-        ASK.validate_config(config)
 
     def test_runtime_config_and_client_follow_resolved_provider(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             config["provider"]["name"] = "chatgpt"
-            path.write_text(json.dumps(config), encoding="utf-8")
+            path.write_text(json.dumps({k: v for k, v in config.items()
+                                            if k not in ("aggregation", "consensus_schema")}), encoding="utf-8")
             with patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(MissingEnvironmentVariable) as ctx:
                     ASK.RuntimeConfig(load_config(path)).credentials
@@ -380,7 +373,10 @@ class QwenTests(unittest.TestCase):
             config["provider"]["name"] = "openai"
             config["output"]["runs_root"] = str(Path(directory) / "runs")
             paths = ASK.build_run_paths(config, "annotator-test")
-            settings = {"model": {"name": config["model"]["name"]}}
+            settings = ASK.settings_payload(
+                prompt_input_path=Path(directory)/"prompts.json", source_input_path=Path(directory)/"source.json",
+                source_input_sha256="b" * 64, records=[], config=config, limit=None,
+            )
             manifest = ASK.create_manifest(paths, settings=settings, config=config,
                                            base_url="https://api.openai.com/v1")
             self.assertEqual(manifest["provider"]["name"], "openai")
@@ -390,6 +386,23 @@ class QwenTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Cannot resume with chat provider"):
                 ASK.load_resume_manifest(paths, settings, config)
 
+
+    def test_t15_retry_boundary_rejects_internal_and_fatal_errors(self):
+        from common.qwen_client import expected_request_error
+        client = fake_client(FakeSDK())
+        def fail(exc):
+            def operation():
+                raise exc
+            return operation
+        with self.assertRaises(AssertionError):
+            client._retry(fail(AssertionError("internal")), "test")
+        for code in (401, 403, 429, 503):
+            error = RuntimeError("sk-test")
+            error.status_code = code
+            with self.assertRaises(QwenRequestError) as caught:
+                client._retry(fail(error), "test")
+            self.assertEqual(expected_request_error(caught.exception), code in (429, 503))
+            self.assertNotIn("sk-test", str(caught.exception))
 
     def test_invalid_token_counts_are_request_errors(self):
         for count in (-1, True, 0.5, "1", "invalid"):

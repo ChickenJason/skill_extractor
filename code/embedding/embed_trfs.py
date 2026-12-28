@@ -13,6 +13,9 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from common.provenance import check_origin
+from common.io_utils import atomic_write_json, require, sha256_file, sha256_json
+from embedding.context_embedding import DIMENSIONS, MODEL
 from common.run_contract import RUN_SCHEMA  # noqa: E402
 from common.io_utils import load_json, resolve_project_path  # noqa: E402
 from embedding.context_embedding import MAX_BATCH_SIZE, create_client, embed_texts  # noqa: E402
@@ -41,7 +44,24 @@ def validate_trfs(value: Any) -> list[str]:
     ranked.sort()
     if [rank for rank, _ in ranked] != list(range(1, len(ranked) + 1)):
         raise ValueError("TRF ranks must be consecutive, starting at 1")
+    check_origin(value.get("annotation"))
     return [word for _, word in ranked]
+
+
+def vector_metadata(path, words, dimension):
+    return {"words_sha256": sha256_json(sorted(words)), "model": MODEL, "dimension": dimension,
+            "preprocessing": "literal-word-v1", "vectors_sha256": sha256_file(path)}
+
+
+def metadata_path(path):
+    return path.with_suffix(path.suffix + ".meta.json")
+
+
+def verify_vectors(path, words, dimension):
+    metadata = load_json(metadata_path(path))
+    require(sha256_json(metadata) == sha256_json(vector_metadata(path, words, dimension)),
+            "TRF vector provenance differs")
+    return metadata
 
 
 def run(input_path: Path, output_path: Path, *, client: Any | None = None) -> int:
@@ -59,6 +79,7 @@ def run(input_path: Path, output_path: Path, *, client: Any | None = None) -> in
         vectors = embed_texts(batch, client=sdk)
         results.update(zip(batch, vectors))
     atomic_write_pickle(output_path, results)
+    atomic_write_json(metadata_path(output_path), vector_metadata(output_path, words, DIMENSIONS))
     return len(results)
 
 

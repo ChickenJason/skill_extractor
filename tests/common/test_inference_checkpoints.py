@@ -41,7 +41,7 @@ def make_baseline(runner, tmp_path, monkeypatch):
                 stage = (len(messages) + 1) // 2
                 calls.append((idx, stage))
                 if (idx, stage) == fail:
-                    raise RuntimeError("secret")
+                    raise TimeoutError("secret")
                 if stage == 1:
                     reply = {"has_skill": True, "skills": ["SQL"]}
                 elif stage == 2:
@@ -62,7 +62,7 @@ def test_baseline_rejects_versioned_annotation_config_before_writing(baseline, t
     path = tmp_path / "config/self_annotator_qwen.json"
     config = load_config(fixture.PROJECT_ROOT / "config/self_annotator_qwen.json")
     config["prompt"]["version"] = "retired"
-    fixture.write_json(path, config)
+    fixture.write_json(path, {k:v for k,v in config.items() if k not in ("aggregation", "consensus_schema")})
     with pytest.raises(ValueError, match="template"):
         run()
     assert not root.exists() and not calls
@@ -296,20 +296,19 @@ def test_pending_helpfulness_legacy_slots_are_not_sent_on_resume(tmp_path, monke
     run(fail=(1, 3))
     path = root / "prompts/records.json"
     records = load_json(path)
-    expected = records[0]["prompts"]["stage3"]
     records[0]["prompts"]["stage3"] = (
         "Old task\nExample 1 (helpfulness=<score from Stage 2>):\n"
         'Pseudo-label: ["SQL"]\nReason: "<reason from Stage 2>"'
     )
     io_utils.atomic_write_json(path, records)
     before = path.read_bytes()
-    assert run("--resume")["statuses"] == {"complete": 4}
-    assert calls[12:] == [(1, 1), (1, 2), (1, 3)]
-    assert read_jsonl(root / "prompts.jsonl")[0]["prompts"]["stage3"] == expected
+    with pytest.raises(ValueError, match="Stage 3 task"):
+        run("--resume")
+    assert len(calls) == 12
     assert path.read_bytes() == before
 
 
-def test_saved_reason_limit_applies_only_to_runs_that_recorded_it(tmp_path, monkeypatch):
+def test_saved_reason_limit_is_required_and_applies_on_replay(tmp_path, monkeypatch):
     from common.inference_outputs import _validate_attempt
     _, root, run, calls = make_baseline(helpfulness, tmp_path, monkeypatch)
     run()
@@ -325,7 +324,9 @@ def test_saved_reason_limit_applies_only_to_runs_that_recorded_it(tmp_path, monk
     with pytest.raises(ValueError, match="exceeds 16 words"):
         _validate_attempt(bind_checkpoint(attempt, manifest["config_sha256"]), records[0], manifest)
     records[0].pop("max_reason_words")
-    _validate_attempt(bind_checkpoint(attempt, manifest["config_sha256"]), records[0], manifest)
+    with pytest.raises(ValueError, match="max_reason_words"):
+        _validate_attempt(bind_checkpoint(attempt, manifest["config_sha256"]), records[0], manifest)
+    records[0]["max_reason_words"] = 16
     ratings["helpfulness"][0]["reason"] = "  "
     attempt["responses"]["stage2"]["content"] = json.dumps(ratings)
     with pytest.raises(ValueError, match="non-empty"):
@@ -333,7 +334,7 @@ def test_saved_reason_limit_applies_only_to_runs_that_recorded_it(tmp_path, monk
     assert len(calls) == 12
 
 
-def test_legacy_prompt_hashes_do_not_require_rebuilding_old_logs(baseline):
+def test_legacy_prompt_hashes_cannot_replace_current_input_digest(baseline):
     _, root, run, calls = baseline
     run(fail=(1, 3))
     manifest = load_json(root / "manifest.json")
@@ -350,13 +351,11 @@ def test_legacy_prompt_hashes_do_not_require_rebuilding_old_logs(baseline):
     io_utils.atomic_write_jsonl(path, [bind_checkpoint(row, manifest["config_sha256"]) for row in attempts])
     committed = path.read_bytes()
 
-    assert run("--resume")["statuses"] == {"complete": 4}
-    assert calls[12:] == [(1, 1), (1, 2), (1, 3)]
-    assert path.read_bytes().startswith(committed)
-    assert "prompt_sha256" not in read_jsonl(path)[-1]
-    assert "prompts.jsonl" not in load_json(root / "manifest.json")["results_sha256"]
-    assert run("--resume")["statuses"] == {"complete": 4}
-    assert len(calls) == 15
+    with pytest.raises(ValueError, match="Baseline queries|Incompatible"):
+        run("--resume")
+    assert len(calls) == 12
+    assert path.read_bytes() == committed
+    assert load_json(root/"manifest.json") == manifest
 
 
 def test_rejects_retired_metadata_inside_settings(baseline):

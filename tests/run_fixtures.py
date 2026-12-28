@@ -51,7 +51,29 @@ def use_legacy_prompt_header(root):
     atomic_write_json(root / "manifest.json", manifest)
 
 
+def origin():
+    from common.consensus import frozen_consensus
+    return {"run_id": "fixture", "dataset_id": "fixture", "selected_count": 1,
+            **{key: "a"*64 for key in ("input_sha256", "selected_indexes_sha256",
+                                      "selected_sentences_sha256", "decisions_sha256", "audit_sha256")},
+            **frozen_consensus()}
+
+
+def trf_metadata(path, vector_path, decisions):
+    from common.provenance import annotation_origin
+    from embedding.embed_trfs import metadata_path, vector_metadata
+    value = load_json(path)
+    value["annotation"] = annotation_origin(load_json(decisions.parent.parent / "manifest.json"))
+    atomic_write_json(path, value)
+    atomic_write_json(metadata_path(vector_path),
+                      vector_metadata(vector_path, [r["word"] for r in value["trfs"]], 2))
+
+
 def publish_decisions(path, audit=None, **kwargs):
+    from common.run_contract import SLOT_SCHEMA
+    from common.consensus import frozen_consensus
+    from self_annotator.parse_answers import PARSER_VERSION as PARSER
+    from self_annotator.records import ARTIFACTS
     rows = read_jsonl(path)
     digest = rows[0].get("source_sha256", "a" * 64)
     for row in rows:
@@ -60,7 +82,17 @@ def publish_decisions(path, audit=None, **kwargs):
     atomic_write_jsonl(path, rows)
     manifest = {
         **header("self_annotation"), "status": "completed", "run_id": path.parent.parent.name,
-        "settings": {"dataset_id": "fixture", "input_sha256": digest, "selected_count": len(rows)},
+        "publication_status": "published", "run_kind": "offline_reaggregation",
+        "settings": {"dataset_id": "fixture", "input_sha256": digest, "selected_count": len(rows),
+                     "parser": PARSER, "sampling_schema": SLOT_SCHEMA,
+                     "annotation_schema": "skill-inline-span-v1",
+                     "generation": {"samples": 5}, "model": {"name": "mock"},
+                     "source_run_id": "parent", "source_raw_sha256": "b"*64,
+                     "source_manifest_sha256": "c"*64, "source_attempts_sha256": "d"*64,
+                     "selected_indexes_sha256": sha256_json([r["idx"] for r in rows]),
+                     "selected_sentences_sha256": sha256_json(sorted((r["idx"], r["sentence"]) for r in rows)),
+                     **frozen_consensus()},
+        **{key: "a"*64 for key in ARTIFACTS},
         "decisions_sha256": sha256_file(path), **kwargs,
         **({"audit_sha256": sha256_file(audit)} if audit else {}),
     }
@@ -87,6 +119,15 @@ def comparable_bytes(path):
     return data
 
 
+def inference_source(branch):
+    from common.provenance import PROMPT_SCHEMA
+    upstream = {"annotation": origin()}
+    if branch == "trf":
+        upstream["trf"] = {"annotation": origin(), "trf_sha256": "b"*64,
+                           "vectors_sha256": "c"*64, "metadata_sha256": "d"*64}
+    return {"upstream": upstream, "prompt_schema": PROMPT_SCHEMA[branch]}
+
+
 def publish_results(root):
     """Finish an explicit synthetic publication. Corruption tests edit files after this."""
     manifest = load_json(root / "manifest.json")
@@ -94,6 +135,46 @@ def publish_results(root):
     manifest["results_sha256"] = {
         path.relative_to(root).as_posix(): sha256_json(read_jsonl(path))
         for path in root.rglob("*.jsonl")
-        if path.name in ("predictions.jsonl", "statuses.jsonl", "process.jsonl")
+        if path.name in ("predictions.jsonl", "statuses.jsonl", "process.jsonl", "voting_audit.jsonl")
     }
     atomic_write_json(root / "manifest.json", manifest)
+
+
+def rebind_sampling_inputs(source, prompts, root, frozen):
+    """Exercise record validation even when both input digests match the edited data."""
+    atomic_write_json(source / "prompts/records.json", prompts)
+    atomic_write_json(root / "input_snapshot.json", frozen)
+    for path, digest in ((source, sha256_json(inference_inputs(prompts))),
+                         (root, interaction_input_digest(frozen["records"]))):
+        manifest = load_json(path / "manifest.json")
+        manifest["input_sha256"] = digest
+        atomic_write_json(path / "manifest.json", manifest)
+        publish_results(path)
+
+
+def publish_sampling_fixture(root, branch, manifest):
+    from common.consensus import frozen_consensus
+    from common.sampling_lifecycle import project
+    group = root / "multi_sample_all"
+    rows = read_jsonl(group / "predictions.jsonl")
+    indexes = [r["idx"] for r in rows]
+    missing = [r["idx"] for r in rows if r["prediction"] is None]
+    manifest["settings"].update(**frozen_consensus(), **inference_source(branch),
+                                samples=1, variant="multi_sample", scope="all", limit=None,
+                                source_count=len(rows), selected_count=len(rows),
+                                selected_indexes_sha256=sha256_json(indexes),
+                                baseline_run_id="parent", baseline_sha256="e"*64)
+    manifest.update(status="completed_with_errors" if missing else "completed",
+                    summary=dict(complete_count=len(rows)-len(missing),
+                                 uncovered_indexes=missing, technical_error_count=len(missing)))
+    atomic_write_json(root / "manifest.json", manifest)
+    outputs = []
+    for row in rows:
+        failed = row["prediction"] is None
+        record = {**row, "baseline_prediction": None, "baseline_status": "pending"}
+        slot = dict(idx=row["idx"], sample_id=1, round_id=1, prediction=row["prediction"],
+                    status="request_error" if failed else "complete",
+                    error=dict(stage="stage1", type="TimeoutError", message="timeout") if failed else None)
+        outputs.append(project(record, [slot], manifest))
+    atomic_write_jsonl(group / "statuses.jsonl", [x[1] for x in outputs])
+    atomic_write_jsonl(group / "voting_audit.jsonl", [x[2] for x in outputs])

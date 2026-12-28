@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from self_annotator.records import annotation_source
+from common.consensus.config import consensus_scope
 from common.io_utils import load_json
 from demo_retrieval.ranking import RANKING_RULES, load_span_scores, rank_examples, score_decision
 
@@ -135,6 +136,7 @@ def load_decisions(
     return decisions
 
 
+@consensus_scope()
 def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") -> dict[str, Any]:
     if ranking_rule not in RANKING_RULES:
         raise ValueError(f"Unknown ranking rule: {ranking_rule}")
@@ -147,11 +149,16 @@ def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") ->
             raise ValueError(
                 f"Query idx={query['idx']} contains a reserved Skill tag in its source sentence"
             )
-    _, rows = annotation_source(paths["decisions"])
+    from common.provenance import annotation_origin, check_dataset
+    from self_annotator.records import check_artifact
+    manifest, rows = annotation_source(paths["decisions"])
+    origin = annotation_origin(manifest)
+    check_dataset(origin, paths["demo_input"], demos)
     decisions = load_decisions(rows, demos, ranking_rule=ranking_rule)
     if ranking_rule != "exact_votes":
         if "uncertainty_audit" not in paths:
             raise ValueError(f"Ranking rule {ranking_rule} requires an uncertainty audit")
+        check_artifact(paths["uncertainty_audit"], origin["audit_sha256"])
         scores = load_span_scores(
             paths["uncertainty_audit"],
             {idx: item["raw_decision"] for idx, item in decisions.items()}, ranking_rule,
@@ -172,7 +179,7 @@ def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") ->
         for item in demos if "score_source" in decisions[item["idx"]]
     ]
     return {
-        "demos": eligible, "queries": queries, "demo_vectors": demo_vectors,
+        "annotation": origin, "demos": eligible, "queries": queries, "demo_vectors": demo_vectors,
         "query_vectors": query_vectors, "same_dataset": demos == queries,
         "dimension": dimension,
     }

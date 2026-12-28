@@ -117,6 +117,10 @@ def _resume(root, args):
             "Incompatible fusion snapshot. Use a new run-id.")
     records = snapshot["records"]
     by_idx = indexed(records, "Frozen inputs")
+    from fusion_agent.sources import check_frozen_sampling
+    check_frozen_sampling(manifest, records)
+    require(manifest.get("planned_logical_calls") == sum(has_prediction(r) for r in records),
+            "Frozen call plan differs")
     prompts = required_jsonl(root, "prompts.jsonl")
     require(by_idx.keys() == prompts.keys(), "Prompt queries differ")
     for idx, record in by_idx.items():

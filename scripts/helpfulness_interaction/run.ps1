@@ -6,7 +6,6 @@ param(
     [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Samples,
     [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -ge 0 })][string]$ReflectionRounds,
     [Nullable[double]]$Temperature,
-    [Nullable[double]]$IouThreshold,
     [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Limit,
     [string]$Model,
     [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$MaxTokens,
@@ -37,9 +36,6 @@ if ($PSBoundParameters.ContainsKey("Limit")) { $Cli += @("--limit", $Limit) }
 if ($PSBoundParameters.ContainsKey("MaxTokens")) { $Cli += @("--max-tokens", $MaxTokens) }
 if ($null -ne $Temperature) {
     $Cli += @("--temperature", ([double]$Temperature).ToString([Globalization.CultureInfo]::InvariantCulture))
-}
-if ($null -ne $IouThreshold) {
-    $Cli += @("--iou-threshold", ([double]$IouThreshold).ToString([Globalization.CultureInfo]::InvariantCulture))
 }
 if ($Resume) { $Cli += "--resume" }
 if ($NoProgress) { $Cli += "--no-progress" }

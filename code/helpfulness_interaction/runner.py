@@ -10,15 +10,14 @@ if str(PROJECT_ROOT / "code") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
 from helpfulness_interaction import sampling_runner  # noqa: E402
-from trf_interaction.voting import DEFAULT_IOU_THRESHOLD  # noqa: E402
 from common.io_utils import load_json, require, validate_run_id  # noqa: E402
 
 
 def mode_option_error(args, variant):
     if variant == "self_reflection" and any(
-        getattr(args, key) is not None for key in ("samples", "temperature", "iou_threshold")
+        getattr(args, key) is not None for key in ("samples", "temperature")
     ):
-        return "--samples, --temperature and --iou-threshold require multi_sample"
+        return "--samples and --temperature require multi_sample"
     if variant == "multi_sample" and args.reflection_rounds is not None:
         return "--reflection-rounds requires --variant self_reflection"
     return None
@@ -38,8 +37,6 @@ def parse_args(argv=None):
     parser.add_argument("--reflection-rounds", type=int,
                         help="Additional three-stage reflection rounds (default: 1; 0 keeps baseline)")
     parser.add_argument("--temperature", type=float, help="Sampling temperature (default: 0.7)")
-    parser.add_argument("--iou-threshold", type=float,
-                        help=f"Family character IoU in (0, 1] (multi_sample only, default {DEFAULT_IOU_THRESHOLD})")
     parser.add_argument("--limit", type=int, help="First N queries in idx order")
     parser.add_argument("--model")
     parser.add_argument("--max-tokens", type=int)
@@ -89,11 +86,11 @@ def run(args, *, client_factory=None, progress=None, preview=False):
         from helpfulness_interaction import reflection_runner
         return reflection_runner.run(
             args, project_root=PROJECT_ROOT, client_factory=client_factory,
-            progress=progress, preview=preview, saved_manifest=saved,
+            progress=progress, preview=preview,
         )
     return sampling_runner.run(
         args, project_root=PROJECT_ROOT, client_factory=client_factory,
-        progress=progress, preview=preview, saved_manifest=saved,
+        progress=progress, preview=preview,
     )
 
 

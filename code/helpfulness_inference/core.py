@@ -18,11 +18,8 @@ def _skill_terms(demo: dict[str, Any]) -> str:
     return json.dumps(terms, ensure_ascii=False)
 
 
-def build_stage3_prompt(
-    query: dict[str, Any], evidence: dict[str, Any] | None = None,
-    stage2: dict[str, Any] | None = None,
-) -> str:
-    """Build a fixed final task. Older callers may still supply evidence and ratings."""
+def build_stage3_prompt(query: dict[str, Any]) -> str:
+    """Build a fixed final task from the target sentence."""
     return render_template(
         __file__, "stage3", format_examples=render_template(__file__, "stage3_example"),
         sentence_json=json.dumps(query["sentence"], ensure_ascii=False),
@@ -30,11 +27,31 @@ def build_stage3_prompt(
 
 
 def saved_stage3_prompt(record: dict[str, Any]) -> str:
-    """Use the frozen task unless the snapshot still has legacy rating slots."""
-    prompt = record["prompts"]["stage3"]
-    if "\nExample 1 (helpfulness=<score from Stage 2>):" in prompt:
-        return build_stage3_prompt(record)
-    return prompt
+    """Keep the frozen Stage 3 task verbatim."""
+    return record["prompts"]["stage3"]
+
+
+def validate_frozen_task(record):
+    from common.io_utils import indexed, require, sha256_json
+    evidence = record.get("retrieval")
+    require(isinstance(evidence, dict), "Missing Helpfulness retrieval")
+    indexed(evidence.get("demonstrations"), "Helpfulness examples")
+    expected = example_id_map(evidence)
+    require(sha256_json(record.get("example_id_map")) == sha256_json(expected),
+            "Example mapping differs")
+    require(type(record.get("max_reason_words")) is int and
+            record["max_reason_words"] == MAX_REASON_WORDS, "Invalid max_reason_words")
+    _, sep, task = record["prompts"]["stage2"].rpartition("\nOutput check: ")
+    limit = f"one short sentence of at most {MAX_REASON_WORDS} words"
+    require(sep and (limit in task if expected else '{"helpfulness":[]}' in task),
+            "Incompatible Stage 2 output check")
+    task, sep, _ = record["prompts"]["stage3"].rpartition("\nTarget sentence: ")
+    # Examples can legitimately quote text that looks like a rating placeholder.
+    instructions = "\n".join(line for line in task.splitlines()
+                             if not line.startswith(("Positive format: ", "Negative format: ")))
+    require(sep and "annotated_sentence" in instructions
+            and all(slot not in instructions for slot in ("<score from Stage 2>", "<reason from Stage 2>")),
+            "Incompatible Stage 3 task")
 
 
 def example_id_map(evidence: dict[str, Any]) -> list[dict[str, int]]:

@@ -3,11 +3,46 @@
 from pathlib import Path
 import re
 
-from common.io_utils import atomic_write_jsonl, load_json, required_jsonl, sha256_json, validate_run_id
+from common.consensus import check_consensus
+from common.io_utils import require, atomic_write_jsonl, load_json, required_jsonl, sha256_json, validate_run_id
 
 RUN_SCHEMA = 6
+SLOT_SCHEMA = "slot-attempts-v1"
+
+
+def annotation_identity_settings(settings):
+    return {k: v for k, v in settings.items() if k not in (
+        "input_path", "prompt_input_path", "source_raw_path", "source_manifest_path")}
+
+
+def check_annotation(manifest):
+    settings = manifest["settings"]
+    check_consensus(settings)
+    kind = manifest.get("run_kind")
+    offline = kind == "offline_reaggregation"
+    require(kind in ("online", "offline_reaggregation") and
+            settings.get("sampling_schema") == SLOT_SCHEMA and
+            type(settings.get("selected_count")) is int and settings["selected_count"] >= 0 and
+            isinstance(settings.get("generation"), dict) and
+            type(settings["generation"].get("samples")) is int and
+            settings["generation"]["samples"] == 5 and isinstance(settings.get("model"), dict) and
+            settings.get("dataset_id") and valid_digest(settings.get("input_sha256")) and
+            valid_digest(settings.get("selected_indexes_sha256")) and
+            valid_digest(settings.get("selected_sentences_sha256")),
+            "Incompatible self-annotation protocol. Use a new run-id.")
+    if offline:
+        require(settings.get("source_run_id") and all(valid_digest(settings.get(k)) for k in (
+            "source_raw_sha256", "source_manifest_sha256", "source_attempts_sha256")),
+            "Missing reaggregation source identity")
+    check_identity(manifest)
+    phase = manifest.get("publication_status")
+    require(manifest.get("status") in ("prepared", "running", "failed", "completed", "completed_with_errors")
+            and phase in ("collecting", "postprocessing", "published") and
+            (phase == "published") == (manifest["status"] in ("completed", "completed_with_errors")),
+            "Inconsistent annotation publication status")
+
 STAGES = ("stage1", "stage2", "stage3")
-VOTING_VERSION = "skill-span-consensus-fallback-v6-iou"
+VOTING_VERSION = "skill-span-exact-first-fallback-v1"
 REFLECTION_CHECKPOINT = 2
 
 
@@ -21,7 +56,9 @@ def require_run_header(manifest, mode, branch=None):
 
     if (not isinstance(manifest, dict) or manifest.get("mode") != mode
             or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != RUN_SCHEMA):
-        raise ValueError(f"Incompatible {mode} run. Use a new run-id.")
+        actual = manifest.get("schema_version") if isinstance(manifest, dict) else None
+        raise ValueError(f"Incompatible {mode} run: found schema {actual!r}, expected {RUN_SCHEMA}. "
+                         "Rebuild the source with a new run-id.")
     if manifest.get("branch") != branch:
         raise ValueError(f"Wrong branch for {branch or mode}. Use a new run-id.")
     if manifest.get("status") == "preview":
@@ -44,7 +81,13 @@ def require_run_header(manifest, mode, branch=None):
     ):
         expected["reflection_version"] = REFLECTION_CHECKPOINT
     if any(type(manifest.get(k)) is not type(v) or manifest[k] != v for k, v in expected.items()):
-        raise ValueError(f"Incompatible {mode} run. Use a new run-id.")
+        actual = {key: manifest.get(key) for key in expected}
+        raise ValueError(f"Incompatible {mode} run: found {actual}, expected {expected}. "
+                         "Rebuild the source with a new run-id.")
+    if mode in ("self_annotation", "multi_sample", "inference"):
+        retired = {"template_sha256", "prompts_sha256", "published_prompt_hashes", "prompt_input_sha256"}
+        require(not retired.intersection(manifest) and not retired.intersection(settings),
+                f"Incompatible {mode} prompt metadata. Rebuild the source with a new run-id.")
     for block, allowed in ((manifest, {"schema_version", *expected}), (settings, set())):
         if any(name.endswith("version") and name not in allowed for name in block):
             raise ValueError("Incompatible run metadata. Use a new run-id.")
@@ -65,6 +108,8 @@ def require_run(manifest, mode, branch=None):
         not name.endswith(".jsonl") or not valid_digest(value) for name, value in hashes.items()
     ):
         raise ValueError("Invalid results_sha256 in run manifest")
+    if mode == "self_annotation":
+        check_annotation(manifest)
     if mode == "inference":
         check_identity(manifest)
     return manifest
@@ -78,6 +123,9 @@ def checkpoint_identity(manifest, *, settings_override=None):
             "offline_reaggregation", "reaggregation_source",
             "parser_version", "voting_version", "reflection_version")
     payload = {k: manifest[k] for k in keys if k in manifest}
+    if manifest.get("mode") == "self_annotation":
+        payload["run_kind"] = manifest.get("run_kind")
+        payload["settings"] = annotation_identity_settings(manifest["settings"])
     if settings_override is not None:
         payload["settings"] = settings_override
     payload["provider"] = manifest["provider"]["resolved"]
@@ -169,7 +217,8 @@ def interaction_input_digest(records):
 
 
 def check_interaction_inputs(manifest, records):
-    # Older logs remain bound to their original config_sha256 and have no input-only digest.
+    if manifest.get("mode") == "multi_sample":
+        require(valid_digest(manifest.get("input_sha256")), "Missing sampling input_sha256")
     if "input_sha256" in manifest and manifest["input_sha256"] != interaction_input_digest(records):
         raise ValueError("Frozen input data changed. Use a new run-id.")
 
@@ -179,6 +228,6 @@ def baseline_prompts(root: Path, manifest):
     if not path.is_file():
         raise ValueError(f"Missing baseline prompt snapshot: {path}")
     records = load_json(path)
-    if "input_sha256" in manifest and manifest["input_sha256"] != sha256_json(inference_inputs(records)):
+    if manifest.get("input_sha256") != sha256_json(inference_inputs(records)):
         raise ValueError("Baseline queries or retrieval evidence changed. Use a new run-id.")
     return records

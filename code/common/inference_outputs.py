@@ -16,7 +16,7 @@ RESULT_FILE_NAMES = (
     "predictions.jsonl", "prompts.jsonl", "statuses.jsonl", "process.jsonl"
 )
 RESUME_SETTINGS_FIELDS = (
-    "model", "generation", "retrieval", "limit",
+    "model", "generation", "retrieval", "limit", "upstream", "prompt_schema",
 )
 
 
@@ -34,8 +34,6 @@ def _validate_attempt(attempt, prompt, manifest):
         fields.add("stage3_prompt")
     try:
         checked_checkpoint(attempt, manifest["config_sha256"])
-        # Pre-existing logs include this field in the committed record.
-        attempt.pop("prompt_sha256", None)
         if set(attempt) != fields or status not in ("complete", "format_error", "request_error"):
             raise ValueError("Unexpected attempt fields or status")
         responses, parsed = attempt["responses"], attempt["parsed"]
@@ -50,10 +48,12 @@ def _validate_attempt(attempt, prompt, manifest):
         elif attempt["prediction"] is not None or not isinstance(attempt["error"], dict):
             raise ValueError("Invalid failed attempt")
         if branch == "helpfulness" and (status == "complete" or attempt["error"].get("stage") == "stage3"):
-            from helpfulness_inference.core import parse_stage2
+            from helpfulness_inference.core import MAX_REASON_WORDS, parse_stage2
+            if type(prompt.get("max_reason_words")) is not int or prompt["max_reason_words"] != MAX_REASON_WORDS:
+                raise ValueError("Invalid max_reason_words")
             ratings = parse_stage2(
                 responses["stage2"]["content"], prompt["example_id_map"],
-                max_reason_words=prompt.get("max_reason_words"),
+                max_reason_words=prompt["max_reason_words"],
             )
             if parsed["stage2"] != ratings:
                 raise ValueError("Saved ratings do not match Stage 2")
@@ -223,7 +223,6 @@ def write_result_artifacts(root, prompts, attempts, latest, *, manifest):
         process_extra_fields=("example_id_map", "retrieval_source", "ranking_version") if helpfulness else (),
     )
     # Prompts are exported for inspection and downstream use, not as a checksum.
-    manifest.pop("published_prompt_hashes", None)
     for name, rows in split.items():
         publish_result(root, manifest, name, rows)
     atomic_write_json(root / "summary.json", summary)

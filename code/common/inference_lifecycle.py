@@ -6,6 +6,7 @@ import json
 import shutil
 import sys
 
+from common.consensus.config import consensus_scope
 from common.checkpoint_log import CheckpointLog
 from common.concurrent_executor import Conversation, Performance, execute_conversations
 from common.inference_outputs import (
@@ -21,6 +22,7 @@ from demo_retrieval.cli import check_inputs
 from demo_retrieval.core import load_sentences
 from demo_retrieval.ranking import RANKING_RULES
 from self_annotator.config import load_config
+from common.provenance import PROMPT_SCHEMA, check_inference_source, validate_prompt
 
 
 def parse_inference_args(argv, description, branch):
@@ -190,6 +192,7 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
         retrieval["trf_top_k"] = effective.trf_top_k
     else:
         retrieval["source"] = str(paths.get("retrieval_input", "direct"))
+    current_settings.update(upstream=inputs["upstream"], prompt_schema=PROMPT_SCHEMA[branch])
     current_settings.update(inputs={name: {"path": str(p)} for name, p in paths.items()},
                             retrieval=retrieval)
     if not same_resume_settings(saved, current_settings):
@@ -199,6 +202,7 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
         raise ValueError("Resume queries or retrieval evidence differ. Use a new run-id.")
 
 
+@consensus_scope()
 def run_inference(project_root, args, branch, *, load_inputs, generate, same_inputs,
                   run_conversation, require_credentials, create_client, append_attempt, progress):
     validate_run_id(args.run_id)
@@ -231,7 +235,10 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, same_inp
         else:
             provider = manifest["provider"]["resolved"]
         model = {**model_dict, "provider": provider}
+        check_inference_source(saved_settings, branch)
         prompts = baseline_prompts(root, manifest)
+        for record in prompts:
+            validate_prompt(record, branch)
         _check_resume_overrides(
             project_root, args, branch, manifest, prompts, config, path,
             load_inputs=load_inputs, generate=generate, same_inputs=same_inputs,
@@ -247,7 +254,6 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, same_inp
         args = argparse.Namespace(**{**vars(args), "trf_top_k": 5})
     settings = _settings(args, branch, config, path)
     model = {**settings["model"], "provider": resolve_provider(settings["model"], config)}
-    credentials = require_credentials(model)
     if progress:
         progress("Loading and validating sentences, decisions, and vectors...")
     inputs = load_inputs(project_root, args)
@@ -257,6 +263,8 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, same_inp
         retrieval["trf_top_k"] = args.trf_top_k
     else:
         retrieval["source"] = str(paths.get("retrieval_input", "direct"))
+    settings.update(upstream=inputs["upstream"], prompt_schema=PROMPT_SCHEMA[branch])
+    check_inference_source(settings, branch)
     settings.update(inputs={name: {"path": str(p)} for name, p in paths.items()}, retrieval=retrieval)
     if progress:
         if branch == "helpfulness" and "decisions" in inputs["paths"]:
@@ -264,8 +272,12 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, same_inp
         trfs = f"TRFs={len(inputs['trf_words'])}, " if branch == "trf" else ""
         progress(f"Inputs ready: queries={len(inputs['queries'])}, "
                  f"eligible_examples={inputs['eligible_examples']}, {trfs}dimension={inputs['dimension']}")
+    generated = generate(inputs, args, progress)
+    for record in generated:
+        validate_prompt(record, branch)
+    credentials = require_credentials(model)
     prompts, manifest = prepare_inference(
-        root, branch, generate(inputs, args, progress), settings, inputs, model, config,
+        root, branch, generated, settings, inputs, model, config,
         base_url=credentials[1], workers=args.workers,
     )
     return execute_inference(

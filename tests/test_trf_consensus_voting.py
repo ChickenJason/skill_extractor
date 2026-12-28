@@ -15,11 +15,14 @@ from tests.test_trf_sampling import (
 from self_annotator.config import load_config
 from tests.test_trf_interaction import fixture, load_json, read_jsonl, mutate_json
 from common.qwen_client import QwenRequestError
-from self_annotator.consensus import aggregate_sentence, aggregate_predictions
+from self_annotator.consensus import aggregate_sentence
 from trf_interaction import runner, sampling_runner
-from trf_interaction.voting import (
-    VOTING_VERSION, vote_samples, voting_configuration,
-)
+from common.consensus import Sample, aggregate_consensus, load_consensus_config
+from common.run_contract import VOTING_VERSION
+from common.sampling_lifecycle import project
+from dataclasses import asdict
+
+CONFIG = load_consensus_config()["aggregation"]
 
 
 def prediction(sentence, *texts):
@@ -27,9 +30,28 @@ def prediction(sentence, *texts):
     return {"has_skill": bool(spans), "spans": sorted(spans, key=lambda s: s["start"])}
 
 
-def samples(*predictions):
-    return [{"sample_id": i, "status": "complete" if p is not None else "request_error", "prediction": p}
+def samples(*predictions, idx=17):
+    return [dict(idx=idx, sample_id=i, round_id=1, prediction=p,
+                 status="complete" if p is not None else "request_error",
+                 error=None if p is not None else dict(stage="stage1", type="TimeoutError", message="test"))
             for i, p in enumerate(predictions, 1)]
+
+
+def projection(rows, n, *, sentence, baseline=None, idx=17):
+    record = dict(idx=idx, sentence=sentence, baseline_prediction=baseline,
+                  baseline_status="complete" if baseline is not None else "pending")
+    return project(record, rows, {"settings": {"samples": n, "aggregation": CONFIG}})
+
+
+def projected_prediction(*args, **kwargs):
+    return projection(*args, **kwargs)[0]["prediction"]
+
+
+def consensus_for(sentence, values, *, audit=False):
+    return asdict(aggregate_consensus(
+        idx=17, sentence=sentence, total_samples=len(values), config=CONFIG, include_audit=audit,
+        samples=[Sample(i, p, None if p is not None else "failed") for i, p in enumerate(values)],
+    ))
 
 
 def test_consensus_can_combine_spans_without_any_exact_answer_vote():
@@ -37,48 +59,23 @@ def test_consensus_can_combine_spans_without_any_exact_answer_vote():
     rows = samples(prediction(sentence, "SQL", "Python"), prediction(sentence, "SQL", "Excel"),
                    prediction(sentence, "Python", "Excel"), prediction(sentence, "SQL", "Python"),
                    prediction(sentence, "Excel"))
-    assert vote_samples(rows, 5, sentence=sentence) == prediction(sentence, "SQL", "Python", "Excel")
+    assert projected_prediction(rows, 5, sentence=sentence) == prediction(sentence, "SQL", "Python", "Excel")
 
 
 @pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6, 7, 20])
 def test_thresholds_support_any_positive_sample_count(n):
-    config = voting_configuration(n)
     defaults = load_config(Path(__file__).resolve().parents[1] / "config/self_annotator_qwen.json")
-    assert config["aggregation"] == defaults["aggregation"]
-    assert config["aggregation"]["min_valid_samples"] == 3
-    assert config["aggregation"]["hard_match"] == {
-        "overlap_metric": "character_iou", "selection_rule": "overlap_votes", "iou_threshold": 0.4,
-    }
-    assert voting_configuration(n, 0.9)["aggregation"]["hard_match"]["iou_threshold"] == 0.9
-    assert config == voting_configuration(n)
+    assert CONFIG == defaults["aggregation"]
     answer = prediction("SQL", "SQL")
-    assert vote_samples(samples(*([answer] * n)), n, sentence="SQL", configuration=config) == answer
-
-
-@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6, 7, 20])
-def test_thresholds_depend_only_on_valid_answers_and_do_not_mutate_run_settings(n):
-    config = voting_configuration(n)
+    assert projected_prediction(samples(*([answer] * n)), n, sentence="SQL") == answer
     for valid in range(n + 1):
-        records = [
-            {"sample_index": i, "parse_status": "failed"} if i < n - valid else
-            {"sample_index": i, "parse_status": "ok", "annotation": {"has_skill": 0, "spans": []}}
-            for i in range(n)
-        ]
-        decision, audit, _ = aggregate_sentence(1, "Use SQL .", records, config["aggregation"], total_samples=n)
-        assert decision["status"] == ("negative" if valid >= 3 else "abstained")
-        assert decision["existence_consensus"]["valid_votes"] == valid
-        required = 3 * valid / 5
-        assert audit["vote_thresholds"] == {
-            "min_has_skill_votes": required, "min_no_skill_votes": 4 * valid / 5,
-            "min_exact_candidate_votes": required, "min_exact_accept_votes": required,
-            "min_family_candidate_votes": required, "hard_match_family_votes": required,
-        }
-    assert config == voting_configuration(n)
-
-
-def consensus_for(sentence, values):
-    return aggregate_predictions(17, sentence, [(i, p) for i, p in enumerate(values) if p is not None],
-                                 voting_configuration(len(values))["aggregation"], total_samples=len(values))
+        result = consensus_for("SQL", [None] * (n - valid) + [EMPTY] * valid)
+        assert result["status"] == ("negative" if valid >= 3 else "abstained")
+        votes = result["existence_consensus"]
+        assert votes["valid_votes"] == valid
+        assert votes["required_support"] == (3 * valid + 4) // 5
+        assert votes["required_no_skill"] == (4 * valid + 4) // 5
+    assert CONFIG == load_consensus_config()["aggregation"]
 
 
 @pytest.mark.parametrize("n", [2, 4, 6])
@@ -87,7 +84,7 @@ def test_half_of_samples_cannot_accept_disjoint_spans(n):
     a, b = prediction(sentence, "SQL"), prediction(sentence, "Python")
     values = [a] * (n // 2) + [b] * (n // 2)
     assert consensus_for(sentence, values)["status"] == ("abstained" if n < 3 else "unsolved")
-    assert vote_samples(samples(*values), n, sentence=sentence) == a
+    assert projected_prediction(samples(*values), n, sentence=sentence) == a
 
 
 @pytest.mark.parametrize("n", [2, 5, 10])
@@ -95,7 +92,7 @@ def test_two_valid_answers_use_whole_answer_fallback(n):
     sentence = "SQL Python"
     values = [None] * (n - 2) + [prediction(sentence, "SQL"), prediction(sentence, "Python")]
     assert consensus_for(sentence, values)["status"] == "abstained"
-    assert vote_samples(samples(*values), n, sentence=sentence, baseline=EMPTY) == values[-2]
+    assert projected_prediction(samples(*values), n, sentence=sentence, baseline=EMPTY) == values[-2]
 
 
 @pytest.mark.parametrize("n", [4, 6, 8])
@@ -105,7 +102,7 @@ def test_sixty_percent_family_can_resolve_without_an_exact_winner(n):
     required = (3 * n + 4) // 5
     values = [narrow] * (required - 1) + [wide] + [EMPTY] * (n - required) + [None]
     assert consensus_for(sentence, values)["status"] == "accepted"
-    assert vote_samples(samples(*values), n + 1, sentence=sentence) == narrow
+    assert projected_prediction(samples(*values), n + 1, sentence=sentence) == narrow
 
 
 @pytest.mark.parametrize("n", [4, 6, 8])
@@ -115,7 +112,7 @@ def test_tied_overlap_votes_use_complete_answer_fallback(n):
     for first, second in ((wide, narrow), (narrow, wide)):
         values = [first] * (n // 2) + [second] * (n // 2)
         assert consensus_for(sentence, values)["status"] == "unsolved"
-        assert vote_samples(samples(*values), n, sentence=sentence) == first
+        assert projected_prediction(samples(*values), n, sentence=sentence) == first
 
 
 @pytest.mark.parametrize("n", [3, 5, 7])
@@ -125,28 +122,28 @@ def test_odd_sample_boundary_ties_use_whole_answer_vote(n):
     for first, second in ((wide, narrow), (narrow, wide)):
         values = [first] * (n // 2) + [second] * (n // 2) + [EMPTY]
         assert consensus_for(sentence, values)["status"] == "unsolved"
-        assert vote_samples(samples(*values), n, sentence=sentence) == first
+        assert projected_prediction(samples(*values), n, sentence=sentence) == first
 
 
 def test_exact_majority_cannot_be_overridden_by_broader_boundaries():
     sentence = "project planning"
     narrow, wide = prediction(sentence, "planning"), prediction(sentence, sentence)
-    assert vote_samples(samples(narrow, narrow, narrow, wide, wide), 5, sentence=sentence) == narrow
+    assert projected_prediction(samples(narrow, narrow, narrow, wide, wide), 5, sentence=sentence) == narrow
 
 
 def test_unresolved_family_falls_back_to_a_complete_observed_answer():
     sentence = "alpha beta gamma delta"
     modal = prediction(sentence, "alpha beta")
-    assert vote_samples(samples(modal, modal, prediction(sentence, "beta gamma"),
+    assert projected_prediction(samples(modal, modal, prediction(sentence, "beta gamma"),
                                 prediction(sentence, "gamma delta"), EMPTY), 5, sentence=sentence) == modal
 
 
 def test_six_samples_accept_python_directly_at_four_votes(monkeypatch):
-    from trf_interaction import voting
+    from common import sampling_fallback
     sentence = "SQL Python Excel"
     a, b, c = prediction(sentence, "SQL"), prediction(sentence, "Python"), prediction(sentence, "Python", "Excel")
-    monkeypatch.setattr(voting, "_winner", lambda *a: pytest.fail("Consensus should succeed"))
-    assert vote_samples(samples(a, b, b, b, c, EMPTY), 6, sentence=sentence) == b
+    monkeypatch.setattr(sampling_fallback, "answer_vote", lambda *a: pytest.fail("Consensus should succeed"))
+    assert projected_prediction(samples(a, b, b, b, c, EMPTY), 6, sentence=sentence) == b
 
 
 def test_complete_answer_tie_still_uses_sample_jaccard_before_sample_order():
@@ -154,43 +151,41 @@ def test_complete_answer_tie_still_uses_sample_jaccard_before_sample_order():
     a, b, c = prediction(sentence, "SQL"), prediction(sentence, "Python"), prediction(sentence, "Python", "Excel")
     values = [a, a, b, b, c, EMPTY, EMPTY]
     assert consensus_for(sentence, values)["status"] == "unsolved"
-    assert vote_samples(samples(*values), 7, sentence=sentence) == b
+    assert projected_prediction(samples(*values), 7, sentence=sentence) == b
 
 
 def test_two_of_four_positive_votes_are_insufficient_and_negatives_require_eighty_percent():
     values = [EMPTY, POSITIVE, POSITIVE, EMPTY]
     assert consensus_for("Use SQL .", values)["status"] == "unsolved"
-    assert vote_samples(samples(*values), 4, sentence="Use SQL .") == EMPTY
+    assert projected_prediction(samples(*values), 4, sentence="Use SQL .") == EMPTY
     assert consensus_for("Use SQL .", [EMPTY] * 4 + [POSITIVE])["status"] == "negative"
 
 
 def test_one_valid_sample_wins_by_fallback_only():
     values = [None, None, POSITIVE, None, None]
     assert consensus_for("Use SQL .", values)["status"] == "abstained"
-    assert vote_samples(samples(*values), 5, sentence="Use SQL .", baseline=EMPTY) == POSITIVE
+    assert projected_prediction(samples(*values), 5, sentence="Use SQL .", baseline=EMPTY) == POSITIVE
 
 
 @pytest.mark.parametrize("rows", [samples(POSITIVE), samples(POSITIVE) + [{"status": "pending"}]])
 def test_unfinished_samples_do_not_publish_a_final_or_baseline_answer(rows):
-    assert vote_samples(rows, 2, sentence="Use SQL .", baseline=POSITIVE) is None
+    with pytest.raises(ValueError):
+        projection(rows, 2, sentence="Use SQL .", baseline=POSITIVE)
 
 
 @pytest.mark.parametrize("baseline", [POSITIVE, EMPTY])
 def test_all_failed_uses_a_valid_baseline(baseline):
-    assert vote_samples(samples(None, None), 2, sentence="Use SQL .", baseline=baseline) == baseline
+    assert projected_prediction(samples(None, None), 2, sentence="Use SQL .", baseline=baseline) == baseline
 
 
 @pytest.mark.parametrize("baseline", [None, {"has_skill": True, "spans": []},
                                        {"has_skill": True, "spans": [{"start": 0, "end": 3, "text": "SQL"}]}])
-def test_missing_or_invalid_baseline_is_a_technical_failure(baseline):
-    assert vote_samples(samples(None), 1, sentence="Use SQL .", baseline=baseline) is None
-
-
-def test_conflicting_consensus_uses_complete_answer_fallback(monkeypatch):
-    from trf_interaction import voting
-    monkeypatch.setattr(voting, "aggregate_predictions", lambda *a, **kw: {
-        "status": "unsolved", "accepted_span_details": []})
-    assert vote_samples(samples(POSITIVE, POSITIVE, EMPTY), 3, sentence="Use SQL .") == POSITIVE
+def test_only_missing_baseline_is_a_technical_failure(baseline):
+    if baseline is None:
+        assert projected_prediction(samples(None), 1, sentence="Use SQL .", baseline=baseline) is None
+    else:
+        with pytest.raises(ValueError):
+            projection(samples(None), 1, sentence="Use SQL .", baseline=baseline)
 
 
 def test_prediction_only_consensus_matches_full_self_annotator_path():
@@ -206,19 +201,21 @@ def test_prediction_only_consensus_matches_full_self_annotator_path():
         adapted = [{"sample_index": i, "parse_status": "ok" if p is not None else "failed",
                     "annotation": {"has_skill": int(p["has_skill"]), "spans": p["spans"]} if p is not None else None,
                     "parse_error": "unavailable_sample"} for i, p in enumerate(values)]
-        config = voting_configuration(count)["aggregation"]
-        full, _, _ = aggregate_sentence(17, sentence, adapted, config, total_samples=count)
-        lean = aggregate_predictions(17, sentence, [(i,p) for i,p in enumerate(values) if p is not None],
-                                     config, total_samples=count)
-        assert lean["status"] == full["status"]
-        for result in (lean, full):
-            result["accepted_span_details"] = [{k: s[k] for k in ("start", "end", "text")}
-                                                for s in result["accepted_span_details"]]
-        assert lean["accepted_span_details"] == full["accepted_span_details"]
+        full = consensus_for(sentence, values)
+        _, _, audit = projection(samples(*values), count, sentence=sentence)
+        assert audit["consensus_status"] == full["status"]
+        assert audit["accepted_span_details"] == full["accepted_span_details"]
+        assert audit["reasons"] == full["reasons"]
+        if count == 5:
+            for record in adapted:
+                record["request_status"] = record["parse_status"]
+            annotated, _, _ = aggregate_sentence(17, sentence, adapted[::-1], CONFIG)
+            for key in ("status", "reasons", "existence_consensus", "accepted_span_details"):
+                assert annotated[key] == full[key]
         if full["status"] in ("accepted", "negative"):
             expected = {"has_skill": bool(full["accepted_span_details"]), "spans": [
                 {k: span[k] for k in ("start", "end", "text")} for span in full["accepted_span_details"]]}
-            assert vote_samples(samples(*values), count, sentence=sentence, idx=17) == expected
+            assert projected_prediction(samples(*values), count, sentence=sentence, idx=17) == expected
 
 
 def file_hashes(root):
@@ -228,7 +225,7 @@ def file_hashes(root):
 @pytest.mark.parametrize("entry", ["resume", "reaggregate"])
 @pytest.mark.parametrize("old", ["schema1", "sampling-v1", "skill-trf-answer-plurality-v1", "skill-trf-span-consensus-fallback-v2",
                                   "skill-trf-half-consensus-fallback-v3", "skill-trf-half-consensus-fallback-v4-iou",
-                                  "skill-trf-valid-half-consensus-fallback-v5-iou"])
+                                  "skill-trf-valid-half-consensus-fallback-v5-iou", "skill-span-consensus-fallback-v6-iou"])
 def test_old_runs_are_rejected_without_modifying_files(sampling_fixture, monkeypatch, entry, old):
     workspace, roots = sampling_fixture
     result = runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: SamplingClient())
@@ -240,10 +237,7 @@ def test_old_runs_are_rejected_without_modifying_files(sampling_fixture, monkeyp
     else:
         def old_manifest(value):
             value["voting_version"] = old
-            if old.endswith("v1"):
-                value["settings"].pop("voting")
-            else:
-                value["settings"]["voting"]["version"] = old
+            value["settings"]["voting"] = {"version": old}
         mutate_json(root / "manifest.json", old_manifest)
     before = file_hashes(root)
     monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Reject before calls"))
@@ -331,13 +325,13 @@ def test_frozen_voting_configuration_is_validated_before_resume(sampling_fixture
     result = runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: SamplingClient())
     root = Path(result["run_root"])
     if damage == "configuration":
-        mutate_json(root / "manifest.json", lambda x: x["settings"]["voting"]["aggregation"].update(min_valid_samples=99))
+        mutate_json(root / "manifest.json", lambda x: x["settings"]["aggregation"].update(min_valid_samples=99))
     elif damage == "version":
         mutate_json(root / "manifest.json", lambda x: x.update(voting_version="unknown"))
     elif damage == "nested_version":
-        mutate_json(root / "manifest.json", lambda x: x["settings"]["voting"].update(version="unknown"))
+        mutate_json(root / "manifest.json", lambda x: x["settings"].update(voting={"version": "unknown"}))
     else:
-        mutate_json(root / "manifest.json", lambda x: x["settings"]["voting"].update(old_metadata=True))
+        mutate_json(root / "manifest.json", lambda x: x["settings"]["aggregation"].update(old_metadata=True))
     monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Reject before calling"))
     before = file_hashes(root)
     with pytest.raises(ValueError):

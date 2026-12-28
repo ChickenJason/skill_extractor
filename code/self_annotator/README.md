@@ -1,8 +1,8 @@
 # self_annotator
 
-对每条句子请求五个独立结构化响应，解析 Skill 字符跨度，执行存在性投票、跨度家族聚合和 hard span match，最后导出正式标注与完整决策。
+每句采样五次。解析 Skill 字符跨度后，公共共识模块依次判定存在性、锁定精确跨度、裁决剩余簇。正式集仅收录 `accepted` 和 `negative`。
 
-完整流程、各脚本的输入输出和投票示例见[自我标注器说明](../../docs/self_annotator.md)。需要排查断点或复核结果时，可直接查看[断点恢复](../../docs/self_annotator.md#12-主流程调度与断点恢复)和[运行结果验证](../../docs/self_annotator.md#19-运行结果验证)。
+完整流程、各脚本的输入输出和投票示例见[自我标注器说明](../../docs/self_annotator.md)。需要排查断点或复核结果时，可直接查看[断点恢复](../../docs/self_annotator.md#12-主流程调度与断点恢复)和[运行结果验证](../../docs/self_annotator.md#运行结果验证)。
 
 ## 配置与提示词
 
@@ -15,9 +15,9 @@
 | `config/self_annotator_gpt6_luna.json` | `gpt-6-luna` | `skill_annotation_gpt.txt` | 严格 JSON Schema |
 | `config/self_annotator_gpt6_sol.json` | `gpt-6-sol` | `skill_annotation_gpt.txt` | 严格 JSON Schema |
 
-各模型配置通过 `defaults` 引用同目录的 [annotation_defaults.json](../../config/annotation_defaults.json)。公共文件包含采样、聚合、输出和通用模型设置。自定义配置中也应移除 `input` 字段。各配置指定服务商、模型名、响应约束与模板。加载时先读取公共值，再用当前配置覆盖同名字段。自定义配置也可以直接提供全部字段。运行清单在 `settings` 中记录输入、模型、采样和聚合设置。
+模型配置通过 `defaults` 引用 [annotation_defaults.json](../../config/annotation_defaults.json)，指定服务商、模型、响应约束与模板。输入路径由命令行传入。共识协议及参数只从 [consensus.json](../../config/consensus.json) 读取，模型和默认配置不能覆盖。运行清单的 `settings` 保存完整参数和 `aggregation_sha256`。
 
-模板位于 `code/self_annotator/prompt_template/`。两份 Qwen 配置共用 `skill_annotation_qwen.txt`，GPT-6 Luna 和 Sol 共用 `skill_annotation_gpt.txt`。其他模板可通过自定义配置的 `prompt.template` 指定。
+模板位于 `code/self_annotator/prompt_template/`。Qwen 配置共用 `skill_annotation_qwen.txt`，GPT-6 Luna 和 Sol 共用 `skill_annotation_gpt.txt`。其他模板可通过自定义配置的 `prompt.template` 指定。
 
 GPT 配置同时启用 `model.structured_output=true` 和 `model.strict_schema=true`。请求发送 `response_format.type="json_schema"`、`strict=true`，只允许一个必填字符串字段 `annotated_sentence`，禁止额外字段。配置冲突、接口不支持或模型拒绝都会显式失败，不会退回 JSON mode。原始响应的 `response_format` 字段记录请求格式；模型拒绝记录为不可重试的失败样本。
 
@@ -61,7 +61,7 @@ GPT 配置同时启用 `model.structured_output=true` 和 `model.strict_schema=t
 
 ### 句子级并发
 
-默认串行。用 `-Workers 4`（Python 为 `--workers 4`）让一个进程同时处理最多 4 句。每句的 5 次请求依次发送，整个进程最多有 4 个在途请求。每个线程复用自己的客户端。主线程按句子完成顺序追加到 `raw/responses.jsonl`，后续解析、聚合和选择仍按 `idx` 排序。
+默认串行。用 `-Workers 4`（Python 为 `--workers 4`）让一个进程同时处理最多 4 句。每句的 5 次请求依次发送，整个进程最多有 4 个在途请求。每个线程复用自己的客户端。主线程按返回顺序逐位置追加到 `raw/sample_attempts.jsonl`，后处理前按 `idx` 生成按句快照。
 
 ```powershell
 # 以 4 路并发启动
@@ -81,30 +81,28 @@ GPT 配置同时启用 `model.structured_output=true` 和 `model.strict_schema=t
 
 主入口在同一进程内完成采样、解析、聚合和选择。新运行和 `--validate-only` 会读取模板并检查占位符。续跑时检查原始输入、服务商、模型、响应结构及采样与聚合参数，不比对提示词正文。只有待采样的句子需要模型凭据。
 
-- 读取原始响应时，逐行核对运行 ID、`idx` 是否在选中范围内，以及原句是否与该 `idx` 的输入一致。检查五个采样位置和整句状态后，每句只取最后一组回答。末尾若因强制中断留下未换行的半截记录，校验通过后会自动修复或截断。
-- 每句 5 次请求全部成功记为 `complete`，部分成功记为 `partial_failed`，全部失败记为 `failed`。默认会处理其余句子，有不完整的句子时运行状态为 `completed_with_errors`，仍会发布后处理结果。`-Resume` 只对缺失或未完整成功的句子重新采样 5 次，并按最新一组的有效回答数重新计算该句的投票门槛。已收到 5 次成功响应的句子即使解析失败，也不会自动补采。
-- 响应变化后，缓存有效时只对相关句子重新解析、聚合和筛选。程序按 `idx` 合并结果，原子更新输出文件及汇总。在配置兼容的前提下，若 `postprocessing.vote_basis` 和 `postprocessing.aggregation_output_version` 与当前值（`valid_votes`、`3`）不一致，程序会复用有效解析结果，重新聚合和筛选全部句子。
-- `manifest.json` 的 `postprocessing` 保存解析器标识、各句响应摘要、JSONL 与 `selected/annotations.json` 的内容摘要、`selected/summary.json` 的大小和修改时间，以及上次验证结果。运行完成后，只有文件未变化，且解析、共识、不确定性审计、决策与正式标注的五项发布摘要均匹配时，恢复才会直接返回缓存结果。缺失派生文件时从已有数据重建相应阶段。
+- `raw/sample_attempts.jsonl` 按每次请求结果追加，记录运行、轮次、原始位置 `sample_index=0..4` 和尝试序号。持久化后才更新内存。成功位置固定，请求成功但解析失败时也保留原记录。恢复只补请求失败和未提交的位置。
+- `collecting` 阶段按本轮目标回放。若全部提交后才中断，恢复时直接后处理，即使最后一条是失败记录。未换行的完整末条通过校验后保留，未写完的片段只能在验证可信前缀后处理。已换行坏记录、回退或重复提交会终止恢复。
+- `postprocessing` 阶段将每句五个位置按编号合并成 `raw/responses.jsonl`。增量处理只重算变化的句子。后处理若中断，通过原始证据重建，无需模型。最后提交 `published` 清单及文件摘要。
+- 已发布运行先核对身份、日志、快照、缓存和各文件摘要。派生文件缺失时按依赖重建并比对原摘要。已存在但内容损坏、缓存缺失或版本不符时拒绝恢复。完整且没有待补位置时直接返回。
 - `manifest.json` 用 `annotations_sha256` 校验正式标注。只读验证会先核对解析结果、共识和决策，再从 `decisions.jsonl` 的 `accepted` 和 `negative` 记录重建预期标注，逐条比对字段类型、内容和顺序。即使文件长度和修改时间相同，替换后的标注也不能命中缓存。
-- 通过校验后，若首次执行在采样完成后中断，可从原始回复重建后续阶段。独立检查可使用 `validator.py`。自标注器发布与恢复时保留完整性检查。下游的 TRF 词表提取和[公共检索](../../docs/demo_retrieval.md)检查运行完成状态、编号与原句、技能跨度，不再比对自标注产物摘要和数据集身份。检索另检查向量和所选排序规则的必需字段。
+- [公共检索](../../docs/demo_retrieval.md)和 TRF 提取只接受已发布的同协议决策。独立验证用 `validator.py`，不修改运行目录。
 
 ## 输入、输出与离线验证
 
 输入是 JSON 数组，每项至少包含唯一整数 `idx` 和非空、非纯空白字符串 `sentence`，原句不能包含 `<skill>` 或 `</skill>`。先校验整个文件，再按 `-Limit` 截取前 N 条。`dataset_id` 由完整输入文件的 SHA-256 前 16 位生成。两份筛选结果均带有 `dataset_id`、`record_id`、`source_sha256` 和 `idx`。
 
-每句固定采样 5 次，以通过解析和标注复核的有效回答数 `V` 计算六项投票门槛。直接解析成功和恢复成功的回答权重相同。请求、解析或复核失败的回答均不计入 `V`。`V < 3` 时弃权（`abstained`）。无技能票达到 `V × 80%` 时为正式负例（`negative`），有技能票达到 `V × 60%` 时进入跨度聚合，其余情况为 `unsolved`。门槛保留一位小数。
+每句固定采样 5 次，第一阶段对通过解析和复核的 `V` 份回答等权投票，包括有效空回答。请求、解析或复核失败的回答均不计入 `V`。`V < 3` 时弃权（`abstained`）。无技能票达到 `V × 80%` 时为正式负例（`negative`），有技能票达到 `V × 60%` 时进入跨度聚合，其余情况为 `unsolved`。支持人数门槛向上取整。
 
-相同字符区间的票数达到 `V × 60%` 时直接接受。与它重叠的低票变体只记入审计。其余候选按字符重叠分组，家族覆盖的不同采样数达到 `V × 60%` 时，进入[跨度家族硬匹配](../../docs/self_annotator.md#17-跨度家族硬匹配)。同一次采样在家族内给出多个跨度时记为拆分与合并冲突。
-
-每个候选与支持该家族的每次标注计算字符区间 IoU，达到 `aggregation.hard_match.iou_threshold`（默认 0.4）记一票。平均值计入全部家族采样，含自身及低于门槛的比较。按边界支持票数、平均 IoU、精确票数依次降序比较。至少获得 `ceil(V × 60%)` 张边界支持票且唯一胜出时接受。拆分冲突、支持票不足或三项完全平票时，家族未解决。至少接受一个跨度、没有未解决家族且接受的跨度互不重叠时，整句为 `accepted`，否则为 `unsolved`。
+达到支持人数的精确区间直接锁定。剩余区间按字符 IoU 成簇，先检查直接支持人数，必要时用全部完整正回答的权重裁决。详见[共识与示例](../../docs/self_annotator.md#16-存在性投票与跨度共识)。
 
 运行目录为 `output/self_annotator/<run-id>/`，主要文件包括：
 
 - `prompts/records.json` 保存本次选中句子的提示词快照。
-- `raw/responses.jsonl` 按整句追加五次采样的原始响应。
+- `raw/sample_attempts.jsonl` 保留历次尝试，`raw/responses.jsonl` 是按句排序的最新快照。
 - `parsed/samples.jsonl` 记录每次采样的请求状态、解析结果、恢复方法和失败原因。
 - `aggregated/consensus.jsonl` 保存原句、最终标注、整句状态、投票摘要及决策原因。每个最终跨度带有字符区间、精确票数和接受方式。
-- `aggregated/aggregation_audit.jsonl` 按 `idx` 关联共识，记录有效回答数下限、六项投票门槛、无效采样、跨度过滤、家族匹配、候选排序与冲突检查。
+- `aggregated/aggregation_audit.jsonl` 按 `idx` 关联共识，记录投票门槛、无效采样、跨度过滤、家族匹配、候选排序与冲突检查。仅在实际赋权时记录正回答的权重和配对证据。
 - `aggregated/uncertainty_audit.jsonl` 只保存 `idx`、有效采样编号 `valid_sample_indexes` 和各次有效采样的跨度标识集合 `sample_label_ids`。`span_f1` 和 `span_jaccard` 按 `idx` 关联决策后评分。文件摘要对应清单中的 `audit_sha256`。
 - `selected/annotations.json` 只含 `accepted` 和 `negative`，`spans` 为字符串列表。
 - `selected/decisions.jsonl` 保留四类决策、投票结果、接受的字符区间和判定原因。`unsolved` 与 `abstained` 的 `has_skill` 为 `null`，`spans` 为空。
@@ -129,9 +127,9 @@ python .\code\self_annotator\validator.py `
 
 ## 离线重聚合
 
-当前共识协议为 `span-xmlc-majority-iou-v3`。更换共识协议或 IoU 门槛后，请用新 Run ID 离线重聚合。`-Resume` 要求配置与原运行一致。
+当前协议为 `skill-span-exact-first-v1`。仅接受同版本、已发布的在线来源。离线重聚合写入新目录，只读来源并独立验证结果。
 
-提供当前格式的原始自标注目录，其中应有 `manifest.json`、`prompts/records.json` 和 `raw/responses.jsonl`。状态为 `completed` 或 `completed_with_errors` 且所有选中句子都有五个采样位置时，可以离线重聚合。失败的采样保留原状态。需要补采时，请先对原运行使用 `-Resume`。
+提供当前格式的原始自标注目录，其中应有 `manifest.json`、`prompts/records.json`、`raw/sample_attempts.jsonl` 和 `raw/responses.jsonl`。状态为 `completed` 或 `completed_with_errors` 且所有选中句子都有五个采样位置时，可以离线重聚合。失败的采样保留原状态。需要补采时，请先对原运行使用 `-Resume`。
 
 ```powershell
 .\scripts\self_annotator\run.ps1 `
@@ -141,3 +139,6 @@ python .\code\self_annotator\validator.py `
 ```
 
 派生运行写入 `output/self_annotator/replay-qwen/`，保留来源的数据集标识、输入摘要和记录数。`raw/source_reference.json` 记录来源路径与摘要，原始响应和提示词快照仍在来源目录中。若要再次重聚合，仍需指定原始目录。旧版清单和派生目录均不能作为来源。
+
+
+已发布的派生运行缺少聚合或筛选文件时，可用 `.\scripts\self_annotator\run.ps1 -RunId replay-qwen -RepairDerived`（Python 参数 `--repair-derived`）。程序在本地核对来源引用及 `parsed/samples.jsonl`，只补缺失文件并验证原发布摘要。必要证据损坏会报错，不打开原在线目录。

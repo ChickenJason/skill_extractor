@@ -186,14 +186,14 @@ def test_independent_histories_and_minimal_files(sampling_fixture, monkeypatch, 
     group = output(result)
     assert not result["has_errors"]
     assert {p.name for p in group.parent.iterdir()} == {"manifest.json", "input_snapshot.json", GROUP}
-    assert {p.name for p in group.iterdir()} == {"checkpoints.jsonl", "predictions.jsonl", "statuses.jsonl"}
+    assert {p.name for p in group.iterdir()} == {"checkpoints.jsonl", "predictions.jsonl", "statuses.jsonl", "voting_audit.jsonl"}
     assert [len(m) for m in client.messages] == [1, 3, 5] * count
     for i in range(count):
         first, second, third = client.messages[3*i:3*i+3]
         assert second[:1] == first and third[:3] == second
     rows = read_jsonl(group / "checkpoints.jsonl")
     assert len(rows) == count
-    assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error", "checkpoint_sha256"} for r in rows)
+    assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error", "round_id", "checkpoint_sha256"} for r in rows)
     assert all(r["prediction"] == POSITIVE for r in rows)
     assert read_jsonl(group / "predictions.jsonl") == [{"idx": 1, "sentence": "Use SQL .", "prediction": POSITIVE}]
     monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Completed"))
@@ -253,19 +253,20 @@ def test_interrupted_checkpoint_recovery(sampling_fixture, monkeypatch, persiste
 def test_only_completed_changed_query_is_aggregated(sampling_fixture, monkeypatch):
     _, roots = sampling_fixture
     seen = []
-    vote = sampling_runner.vote_samples
-    def tracked(rows, *a, **kw):
-        seen.append((kw["idx"], [s["status"] for s in rows]))
-        return vote(rows, *a, **kw)
-    monkeypatch.setattr(sampling_runner, "vote_samples", tracked)
+    from common import sampling_lifecycle as lifecycle
+    vote = lifecycle.project
+    def tracked(record, rows, manifest):
+        seen.append((record["idx"], [s["status"] for s in rows]))
+        return vote(record, rows, manifest)
+    monkeypatch.setattr(lifecycle, "project", tracked)
     runner.run(args(roots, "--samples", "3", "--limit", "2"), client_factory=lambda **_: SamplingClient())
     assert seen == [(1, ["complete"]*3), (2, ["complete"]*3)]
 
 
 def test_parse_once_and_no_audit_calculation(sampling_fixture, monkeypatch):
     _, roots = sampling_fixture
-    from self_annotator import consensus
-    monkeypatch.setattr(consensus, "_uncertainty_record", lambda *a: pytest.fail("Audit computation"))
+    from common.consensus import aggregation as consensus
+    monkeypatch.setattr(consensus, "uncertainty_record", lambda *a: pytest.fail("Audit computation"))
     parse = AskQwen_trf.parse_response_with_reconstruction
     seen = []
     def tracked(*a):
@@ -316,7 +317,7 @@ def test_preview_and_missing_credentials(sampling_fixture, monkeypatch):
 
 @pytest.mark.parametrize("extra", [("--samples","4"), ("--temperature","0"), ("--limit","2"),
                                    ("--model","changed"), ("--max-tokens","1"), ("--trf-run","changed"),
-                                   ("--iou-threshold", "0.6")])
+])
 def test_resume_rejects_changed_settings(sampling_fixture, extra):
     _, roots = sampling_fixture
     runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: SamplingClient())
@@ -382,32 +383,29 @@ def test_powershell_forwards_sample_count_and_zero_temperature(sampling_fixture,
     script = Path(__file__).resolve().parents[1] / "scripts/trf_interaction/run.ps1"
     result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(script),
                              "-RunId", "capture", "-Variant", "multi_sample", "-TrfRun", str(roots["trf"]),
-                             "-Samples", "4", "-Temperature", "0", "-IouThreshold", "0.6",
+                             "-Samples", "4", "-Temperature", "0",
                              "-Workers", "4", "-PythonExecutable", str(capture)],
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     cli = json.loads(output.read_text(encoding="utf-8-sig"))
     parsed = runner.parse_args(cli[1:])
     assert parsed.variant == "multi_sample" and parsed.samples == 4 and parsed.temperature == 0
-    assert parsed.iou_threshold == 0.6 and parsed.workers == 4
+    assert parsed.workers == 4
 
 
 @pytest.mark.parametrize("threshold", ["0", "-0.1", "1.1", "nan", "inf"])
 def test_invalid_iou_threshold_creates_no_run(sampling_fixture, threshold):
     workspace, roots = sampling_fixture
-    with pytest.raises(ValueError, match="iou_threshold"):
+    with pytest.raises(SystemExit):
         runner.run(args(roots, "--iou-threshold", threshold), preview=True)
     assert not (workspace / "output/trf_interaction/.previews/sampling").exists()
 
 
-def test_custom_iou_threshold_is_frozen_for_resume_and_reaggregation(sampling_fixture, monkeypatch):
+def test_current_configuration_is_frozen(sampling_fixture):
     _, roots = sampling_fixture
-    result = runner.run(args(roots, "--samples", "1", "--iou-threshold", "0.65"),
-                        client_factory=lambda **_: SamplingClient())
+    result = runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: SamplingClient())
     root = Path(result["run_root"])
-    monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
-    assert not runner.run(resume_args("--iou-threshold", "0.65"))["has_errors"]
     reaggregated = runner.run(runner.parse_args(["--run-id", "revoted", "--reaggregate-from", str(root)]))
     for saved_root in (root, Path(reaggregated["run_root"])):
         settings = load_json(saved_root / "manifest.json")["settings"]
-        assert settings["iou_threshold"] == settings["voting"]["aggregation"]["hard_match"]["iou_threshold"] == 0.65
+        assert settings["aggregation"]["direct_iou"] == .4 and "voting" not in settings

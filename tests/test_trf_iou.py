@@ -2,11 +2,8 @@
 
 import pytest
 
-from tests.test_trf_consensus_voting import prediction, samples, consensus_for
-from tests.self_annotator.test_hard_span_matcher import CONFIG
-from self_annotator.hard_span_matcher import character_iou
-from self_annotator.consensus import aggregate_sentence
-from trf_interaction.voting import vote_samples, voting_configuration
+from tests.test_trf_consensus_voting import prediction, samples, consensus_for, projected_prediction
+from common.consensus.intervals import character_iou
 
 
 @pytest.mark.parametrize("left,right,expected", [
@@ -33,29 +30,23 @@ def test_iou_rejects_empty_or_reversed_intervals(bad):
         character_iou({"start": bad[0], "end": bad[1]}, {"start": 0, "end": 3})
 
 
-def audited(sentence, values, threshold=0.4):
-    records = [
-        {"sample_index": i, "parse_status": "ok", "annotation": {
-            "has_skill": int(p["has_skill"]), "spans": p["spans"],
-        }} if p else {"sample_index": i, "parse_status": "failed"}
-        for i, p in enumerate(values)
-    ]
-    config = voting_configuration(len(values), threshold)["aggregation"]
-    return aggregate_sentence(1, sentence, records, config, total_samples=len(values))[:2]
+def audited(sentence, values):
+    result = consensus_for(sentence, values, audit=True)
+    return result, result["audit"]
 
 
-def test_symmetric_iou_can_choose_a_less_frequent_middle_boundary():
+def test_a_single_middle_vote_does_not_beat_more_frequent_boundaries():
     sentence = "Contribute to insights communication to stakeholders"
     wide = prediction(sentence, sentence)
     middle = prediction(sentence, "insights communication to stakeholders")
     short = prediction(sentence, "insights communication")
     values = [wide, short, short, wide, middle]
-    assert CONFIG == voting_configuration(5)["aggregation"]["hard_match"]
     for ordered in (values, values[::-1]):
         decision, audit = audited(sentence, ordered)
-        assert decision["spans"] == ["insights communication to stakeholders"]
-        assert audit["families"][0]["hard_match"]["candidate_rankings"][0]["overlap_votes"] == 5
-        assert vote_samples(samples(*ordered), 5, sentence=sentence) == middle
+        family = audit["families"][0]
+        assert all(c["direct_support"] == 5 for c in family["candidates"])
+        assert decision["status"] == "accepted"
+        assert projected_prediction(samples(*ordered), 5, sentence=sentence) == wide
 
 
 def test_family_threshold_uses_valid_count_and_sparse_indexes():
@@ -65,9 +56,9 @@ def test_family_threshold_uses_valid_count_and_sparse_indexes():
     decision, audit = audited(sentence, values)
     family = audit["families"][0]
     assert family["support"] == 2 and family["sample_indexes"] == [4, 5]
-    assert family["hard_match"]["required_overlap_votes"] == 2
+    assert decision["existence_consensus"]["required_support"] == 2
     assert family["reason"] == "family_boundary_tie" and decision["status"] == "unsolved"
-    assert vote_samples(samples(*values), 7, sentence=sentence) == wide
+    assert projected_prediction(samples(*values), 7, sentence=sentence) == wide
 
 
 def test_split_merge_conflict_only_for_supported_families():
@@ -78,13 +69,13 @@ def test_split_merge_conflict_only_for_supported_families():
     decision, audit = audited(sentence, values)
     family = next(f for f in audit["families"] if len(f["members"]) == 3)
     assert family["support"] == 2 and family["sample_indexes"] == [0, 1]
-    assert family["outcome"] == "audit_noise" and family["hard_match"] is None
+    assert family["outcome"] == "audit_noise" and not family["candidates"]
     assert decision["status"] == "unsolved"
     values[2] = split
     decision, audit = audited(sentence, values)
     assert audit["families"][0]["reason"] == "family_split_merge_conflict"
     assert consensus_for(sentence, values)["status"] == decision["status"] == "unsolved"
-    assert vote_samples(samples(*values), 5, sentence=sentence) == split
+    assert projected_prediction(samples(*values), 5, sentence=sentence) == split
 
 
 def test_overlap_chain_fails_and_falls_back_to_most_frequent_answer():
@@ -95,19 +86,14 @@ def test_overlap_chain_fails_and_falls_back_to_most_frequent_answer():
     decision, audit = audited(sentence, values)
     assert audit["families"][0]["reason"] == "family_insufficient_overlap_votes"
     assert consensus_for(sentence, values)["status"] == decision["status"] == "unsolved"
-    assert vote_samples(samples(*values), 5, sentence=sentence) == modal
+    assert projected_prediction(samples(*values), 5, sentence=sentence) == modal
 
 
-@pytest.mark.parametrize("threshold,accepted", [(0.4, True), (0.400001, False), (1, False)])
-def test_custom_threshold_changes_consensus_but_keeps_complete_answer_fallback(threshold, accepted):
+def test_direct_support_accepts_exact_iou_threshold():
     sentence = "abcde SQL"
     broad = prediction(sentence, "abcde")
     values = [broad, broad, prediction(sentence, "ab", "SQL"), prediction(sentence, "SQL"),
               prediction(sentence, "SQL")]
-    decision, audit = audited(sentence, values, threshold)
-    assert audit["families"][0]["hard_match"]["accepted"] is accepted
-    assert decision["status"] == ("accepted" if accepted else "unsolved")
-    # SQL alone and abcde alone each have two votes. SQL has higher mean set Jaccard.
-    expected = prediction(sentence, "abcde", "SQL") if accepted else prediction(sentence, "SQL")
-    assert vote_samples(samples(*values), 5, sentence=sentence,
-                        configuration=voting_configuration(5, threshold)) == expected
+    decision, audit = audited(sentence, values)
+    assert audit["families"][0]["outcome"] == decision["status"] == "accepted"
+    assert projected_prediction(samples(*values), 5, sentence=sentence) == prediction(sentence, "abcde", "SQL")

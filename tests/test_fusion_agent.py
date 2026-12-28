@@ -102,6 +102,9 @@ class FusionTests(unittest.TestCase):
         }
         atomic_write_json(root / "manifest.json", manifest)
         self.write_predictions(root / (mode + "_all"), values)
+        if mode == "multi_sample":
+            from tests.run_fixtures import publish_sampling_fixture
+            publish_sampling_fixture(root, branch, manifest)
         publish_results(root)
         return root
 
@@ -271,9 +274,97 @@ class FusionTests(unittest.TestCase):
         atomic_write_jsonl(root / "multi_sample_all/statuses.jsonl",
                            [{"idx": 1, "status": "pending"}])
         publish_results(root)
-        record, = self.preview_records()
-        self.assertIsNone(record["predictions"]["trf"])
-        self.assertEqual(record["source_statuses"]["trf"], "pending")
+        with self.assertRaises(ValueError):
+            self.preview_records()
+        self.credentials.assert_not_called()
+
+    def test_sampling_missing_and_explicit_negatives(self):
+        for branch, values in (("trf", [None, None, None, prediction()]),
+                               ("helpfulness", [prediction(FIRST), None, prediction(), prediction()])):
+            self.configure(branch, self.enhanced(branch, "multi_sample", values))
+        result = self.run_agent()
+        self.assertEqual(result["planned_logical_calls"], 3)
+        self.assertEqual(result["partial_inputs"], 3)
+        self.assertEqual(self.client.chat.call_count, 3)
+        rows = load_json(self.root / "input_snapshot.json")["records"]
+        self.assertEqual(rows[2]["predictions"], {"trf": None, "helpfulness": []})
+        self.assertEqual(rows[2]["source_statuses"]["trf"], "technical_error")
+        self.assertEqual(rows[1]["sampling_evidence"]["trf"]["no_prediction_reason"],
+                         "no_valid_sample_or_baseline")
+        self.assertEqual(read_jsonl(self.root / "statuses.jsonl")[1]["status"], "skipped_source_invalid")
+        self.run_agent("--resume")
+        self.assertEqual(self.client.chat.call_count, 3)
+
+    def test_t23_partially_failed_sampling_is_evidence_and_unselected_is_missing(self):
+        root = self.enhanced("trf", "multi_sample", [prediction(FIRST)])
+        self.configure("trf", root)
+        self.configure("helpfulness", self.enhanced("helpfulness", "multi_sample", [None, prediction()]))
+        group = root/"multi_sample_all"
+        audit, = read_jsonl(group/"voting_audit.jsonl")
+        audit.update(invalid_votes=1)
+        atomic_write_jsonl(group/"voting_audit.jsonl", [audit])
+        atomic_write_jsonl(group/"statuses.jsonl", [{"idx": 1, "status": "complete", "has_errors": True}])
+        manifest = load_json(root/"manifest.json")
+        manifest["settings"]["samples"] = 2
+        manifest["status"] = "completed_with_errors"
+        atomic_write_json(root/"manifest.json", manifest)
+        publish_results(root)
+        before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        preview = self.run_agent("--preview")
+        self.assertEqual(preview["planned_logical_calls"], 2)
+        self.assertEqual(preview["partial_inputs"], 2)
+        first, second = load_json(Path(preview["preview_root"])/"input_snapshot.json")["records"]
+        self.assertEqual(first["source_statuses"], {"trf": "complete", "helpfulness": "technical_error"})
+        self.assertEqual(second["source_statuses"], {"trf": "missing", "helpfulness": "complete"})
+        self.assertEqual(second["predictions"], {"trf": None, "helpfulness": []})
+        self.factory.assert_not_called()
+        self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file()})
+
+    def test_t30_sampling_audit_required_before_creating_fusion(self):
+        for kind in ("unpublished", "old", "missing", "changed", "reason", "eligibility"):
+            with self.subTest(kind=kind):
+                source = self.enhanced("trf", "multi_sample", [None])
+                self.configure("trf", source)
+                audit = source / "multi_sample_all/voting_audit.jsonl"
+                manifest = load_json(source/"manifest.json")
+                if kind in ("unpublished", "old"):
+                    manifest.update({"status": "running"} if kind == "unpublished" else {"voting_version": "old"})
+                    atomic_write_json(source/"manifest.json", manifest)
+                elif kind == "missing":
+                    audit.rename(source/"unused.jsonl")
+                else:
+                    row, = read_jsonl(audit)
+                    if kind == "eligibility":
+                        row["baseline_eligible"] = True
+                    else:
+                        row["no_prediction_reason"] = "unverified"
+                    atomic_write_jsonl(audit, [row])
+                    if kind != "changed":
+                        publish_results(source)
+                before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    self.run_agent()
+                self.assertFalse(self.root.exists())
+                self.assertEqual(before, {p: p.read_bytes() for p in source.rglob("*") if p.is_file()})
+        self.factory.assert_not_called()
+        self.credentials.assert_not_called()
+
+    def test_t30_resume_verifies_sampling_evidence_without_parents(self):
+        from common.run_contract import checkpoint_identity
+        source = self.enhanced("trf", "multi_sample", [None])
+        self.configure("trf", source)
+        self.run_agent()
+        source.rename(self.project/"archived")
+        self.run_agent("--resume")
+        self.assertEqual(self.client.chat.call_count, 1)
+        self.credentials.reset_mock()
+        manifest = load_json(self.root/"manifest.json")
+        del manifest["sources"]["trf"]["voting_version"]
+        manifest["config_sha256"] = checkpoint_identity(manifest)
+        atomic_write_json(self.root/"manifest.json", manifest)
+        with self.assertRaisesRegex(ValueError, "frozen sampling"):
+            self.run_agent("--resume")
+        self.credentials.assert_not_called()
 
     def test_all_invalid_needs_no_credentials_even_on_resume(self):
         self.baselines([None], [None])
@@ -562,6 +653,10 @@ class FusionTests(unittest.TestCase):
                     {"idx": 1, "sentence": SENTENCE, "prediction": None}])
                 atomic_write_jsonl(status_root / "statuses.jsonl", [
                     {"idx": 1, "status": "request_error"}])
+                if mode == "multi_sample":
+                    with self.assertRaises(ValueError):
+                        self.run_agent("--preview", run_id=mode)
+                    continue
                 result = self.run_agent("--preview", run_id=mode)
                 record, = load_json(Path(result["preview_root"]) / "input_snapshot.json")["records"]
                 self.assertIsNone(record["predictions"]["trf"])

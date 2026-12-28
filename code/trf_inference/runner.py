@@ -12,6 +12,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from common.consensus.config import consensus_scope  # noqa: E402
 from common.inference_lifecycle import (  # noqa: E402
     inference_main, parse_inference_args, prompt_records, run_inference,
 )
@@ -26,6 +27,7 @@ def parse_args(argv=None):
     return parse_inference_args(argv, __doc__, "trf")
 
 
+@consensus_scope()
 def load_inputs(project_root, args):
     inputs = resolve_retrieval(project_root, args)
     inputs["paths"].update({
@@ -33,6 +35,7 @@ def load_inputs(project_root, args):
         for name in ("trf_input", "trf_embeddings")
     })
     inputs.update(load_trf_inputs(inputs["paths"], inputs["dimension"]))
+    inputs["upstream"]["trf"] = inputs["trf_origin"]
     return inputs
 
 

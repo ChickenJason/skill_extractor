@@ -15,6 +15,7 @@
 | 模块 | 说明文档 |
 | --- | --- |
 | 自我标注 | [自我标注器流程、投票规则与运行示例](docs/self_annotator.md) |
+| 公共共识与历史实验 | [精确锁定和加权裁决](docs/self_annotator.md#16-存在性投票与跨度共识) · [旧协议两批消融数据](docs/self_annotator_weighted_ablation.md) |
 | 公共示例检索 | [示例排序、伪标注与检索快照](docs/demo_retrieval.md) |
 | TRF | [基线推理](docs/trf_inference.md) · [自我反思与多次独立采样](docs/trf_interaction.md) · [证据交互与混合实验](docs/trf_interaction.md#证据交互与混合实验) |
 | Helpfulness | [基线推理](docs/helpfulness_inference.md) · [自我反思与多次独立采样](docs/helpfulness_interaction.md) |
@@ -24,11 +25,11 @@
 
 ## 新建与恢复实验
 
-历史实验（包括 1215）留在原目录归档。恢复运行仍要求当前格式的清单。历史自标注决策和审计满足[公共检索输入要求](docs/demo_retrieval.md#直接检索的输入与校验)时可重新用于检索。旧格式的 TRF 词表和检索快照需重新生成。原始句子和与输入完全匹配的向量 PKL 可以继续使用。
+历史实验目录保留归档。新建实验依次生成自标注、TRF 词表及带元数据的向量、检索结果、基线和增强结果。旧协议、自标注整句日志、缺少来源摘要的产物及旧采样快照不能用于当前流程。请使用新的运行 ID 和独立的产物路径。
 
 1. 用新 Run ID 和输入文件路径生成自标注决策。示例命令为 `.\scripts\self_annotator\run.ps1 -RunId skill-annotations -InputPath .\data\raw\skill_sentences.json`。
 2. 需要 TRF 时，从这次决策提取词表。生成检索快照后，分别创建 `trf-baseline` 和 `helpfulness-baseline`，再启动采样、反思、双向交互或汇聚。示例中的运行名可以替换。
-3. 使用原 Run ID 加 `-Resume` 继续运行。Helpfulness 基线和独立采样复用保存的三段提示词。若旧快照的第三段含评分占位符，待执行的对话改用当前精简提示词，已完成记录保持不变。双向交互进入新一轮时，根据上一轮双方的预测生成工作区。
+3. 使用原 Run ID 加 `-Resume` 继续同协议运行。Helpfulness 基线和独立采样使用已保存的三段提示词。缺少词数上限或含旧评分占位符的任务会被拒绝。双向交互进入新一轮时，根据上一轮双方的预测生成工作区。
 
 `manifest.json` 通过 `mode` 标识运行类型，单分支推理和交互另有 `branch`。续跑时不重新生成提示词来核对模板，也不比较提示词摘要。详见[运行校验](code/common/run_contract.py)。自我标注的模板选择见[自标注配置](code/self_annotator/README.md#配置与提示词)。
 
@@ -38,9 +39,10 @@
 - `config_sha256` 涵盖运行身份、输入数据和相关配置。新运行的 `input_sha256` 只覆盖输入数据，不包含提示词文本。正式断点和增量日志中的 `checkpoint_sha256` 校验运行归属、分组和整条记录。执行耗时及并发数不影响归属。
 - `checkpoint_progress` 记录上次发布时各组的进度。恢复时先在内存中回放已完整保存的增量记录，允许进度领先清单。若回放后仍有已完成的句子、采样位置或阶段丢失，程序会在修复文件和请求模型前停止。先检查同一运行的完整备份，无法恢复时请用新 Run ID。
 - 下游直接读取基线保存的提示词，不比对其文本或当前模板。修改模板不会自动更新已保存的提示词。若希望整批数据使用同一套新模板，请新建运行。
-- 交互、反思和采样按清单的 `results_sha256` 校验实际读取的预测、状态和过程文件。单个文件内容或记录顺序不符时，先在来源运行检查断点。若只有导出文件丢失或损坏，可在该运行用 `-Resume` 重新发布。若断点或冻结的输入数据不符，停止续跑，保留原目录，使用新 Run ID。
-- Fusion Agent 新建和预览时直接读取上游清单、预测和状态，检查文件格式、编号对齐及跨度等内容，不核对上游的配置摘要和结果摘要。恢复时仍校验 Fusion 自己的配置、输入快照和断点。
-- 离线重聚合沿用已保存的样本，写入新目录，不请求模型。离线采样结果不能作为在线采样断点。
+- 交互、反思和采样按清单的 `results_sha256` 校验实际读取的预测、状态和过程文件。若断点或冻结的输入数据不符，停止续跑，保留原目录，使用新 Run ID。
+- 对已发布的 TRF 和 Helpfulness 多次采样，`-Resume` 先从断点复算并核对汇总、预测、状态与投票审计。结果齐全且没有补采或待合并日志时，只读返回，文件修改时间保持不变。仅缺结果文件时按原摘要补齐。已有文件内容或记录顺序不符、缺少原摘要时停止，保留现场。
+- Fusion 对多次采样来源额外检查投票协议、发布状态、配置和三份投影摘要。合法空回答提供否定证据，技术失败提供缺失原因。双方均无证据的句子跳过裁决。
+- 离线重聚合使用新目录，保持源目录只读。多次采样支持从已停写、本轮位置全部提交的 `running` 目录恢复。自标注要求已发布的在线来源。派生运行不能补采。
 
 ### 并发与增量保存
 
@@ -54,11 +56,11 @@ TRF 和 Helpfulness 的基线推理、多次采样、独立自我反思、双向
 
 两个分支的自我反思都按每题固定前缀、各阶段最新有效结果、当前任务发送三条消息。`--reflection-rounds` 默认追加 1 轮，设为 0 时沿用基线。每轮执行三个阶段，最终取最后一轮标注。初判格式无效时保留此前有效初判，Stage 2 或 3 格式错误时保存断点，`--resume` 从失败阶段继续。
 
-使用 `-Variant multi_sample -Samples N` 时，每条句子独立执行 N 次完整 TRF 三阶段流程。N 为任意正整数，默认 5。温度默认 0.7，可用 `-Temperature` 调整。TRF、Helpfulness 和自我标注器使用同一套[共识规则](docs/self_annotator.md#16-存在性投票与跨度共识)。有效回答数 `V≥3` 时，有技能票、精确跨度、家族支持和边界支持均需 `ceil(0.6V)` 票，无技能共识需 `ceil(0.8V)` 票。边界支持按字符区间 IoU 计票，默认门槛 0.4，可用 `-IouThreshold` / `--iou-threshold` 调整。按边界支持票数、平均 IoU、精确票数排序。三项平票、拆分与合并冲突或支持票不足时，家族未解决。
+TRF 使用 `-Variant multi_sample -Samples N`，Helpfulness 默认执行多次采样。每句独立执行 N 次三阶段会话，N 为正整数，默认 5，默认温度 0.7。三处入口都使用 [config/consensus.json](config/consensus.json) 的 `skill-span-exact-first-v1` 协议。有效票 `V` 包括合法空回答。少于 3 票时弃权，否则无技能共识需 `ceil(0.8V)` 票，存在性判正与精确跨度锁定均需 `ceil(0.6V)` 票。剩余跨度先按直接支持人数筛选。只有可裁决的簇才触发一次全句正回答赋权。见[共识规则](docs/self_annotator.md#16-存在性投票与跨度共识)。
 
-多次采样在共识不足时保留完整答案投票，包括只有 1～2 份有效回答的情况。最高票平局按平均跨度集合 Jaccard、最早 `sample_id` 决胜。全部失败时检查基线。运行保存冻结输入、配置、各次采样断点、最终预测和状态，并在清单中汇总用量和耗时。恢复跳过成功采样，失败或未执行的采样从 Stage 1 重跑。TRF 采样逐字复用来源的三阶段提示词。用 `-ReaggregateFrom <采样运行目录> -RunId <新ID>` 可离线重新聚合。完整说明见[多次独立采样与答案投票](docs/trf_interaction.md#3-多次独立采样流程)。
+自标注按 `raw/sample_attempts.jsonl` 的原位置补采请求失败与尚未提交的回答。多次采样另有[完整答案投票](docs/trf_interaction.md#33-完整答案投票与基线回退)。全部失败时才检查合法基线。仍无答案则保留 `technical_error`、空值预测和缺失原因。每次发布一起校验预测、状态和 `voting_audit.jsonl`，清单报告覆盖率和未覆盖编号。用 `-ReaggregateFrom <采样运行目录> -RunId <新ID>` 离线重聚合。
 
-[Helpfulness 交互](docs/helpfulness_interaction.md) 的 `scripts/helpfulness_interaction/run.ps1 -RunId <新ID> -HelpfulnessRun <来源目录>` 默认执行 5 次独立三阶段对话，温度 0.7，复用 TRF 投票，采样来源须为当前格式的 Helpfulness 基线。加上 `-Variant self_reflection -ReflectionRounds R` 可启动反思。每轮重新评估全部固定示例，分数与理由写入工作区。TRF 在相同位置推断目标句的 TRF 线索，并在 Stage 3 保留专用跨度边界说明。
+[Helpfulness 交互](docs/helpfulness_interaction.md) 的 `scripts/helpfulness_interaction/run.ps1 -RunId <新ID> -HelpfulnessRun <来源目录>` 默认执行 5 次独立三阶段对话，温度 0.7，使用公共共识和完整答案投票，采样来源须为当前格式的 Helpfulness 基线。加上 `-Variant self_reflection -ReflectionRounds R` 可启动反思。每轮重新评估全部固定示例，分数与理由写入工作区。TRF 在相同位置推断目标句的 TRF 线索，并在 Stage 3 保留专用跨度边界说明。
 
 [TRF 与 Helpfulness 双向交互](code/bidirectional_interaction/README.md) 使用独立入口 `scripts/bidirectional_interaction/run.ps1`。指定 `-TrfRun` 和 `-HelpfulnessRun` 两个基线目录，`-InteractionRounds K` 设置交互轮数，默认 1。每轮每侧只做一次标注，输入固定为本方原始六条消息、上一轮双方最终答案及轮次、五项复核任务，共 8 条消息。双方在调用前同时冻结工作区，完成 K 轮后分别输出最终预测。`-Preview` 可离线检查，`usage.jsonl` 和 `manifest.json` 记录按样本、分支和轮次统计的用量与缓存命中情况。参见[流程图和两轮示例](docs/interaction_flowcharts.md#双向交互示例)。
 
@@ -82,11 +84,11 @@ TRF 和 Helpfulness 的基线推理、多次采样、独立自我反思、双向
 - `code/bidirectional_interaction/` 负责双方同步交换最终答案、独立复核、断点恢复及用量统计。
 - `code/fusion_agent/` 负责双专家最终预测对齐、单阶段裁决和断点恢复。
 - `code/common/`：标注器所需的文件、哈希和 Qwen 聊天客户端。
-- `config/` 中的四份自标注配置共用 [annotation_defaults.json](config/annotation_defaults.json)，默认温度为 0.7。入口默认使用 `self_annotator_qwen.json`。通过 `scripts/self_annotator/run.ps1` 的 `-ConfigPath` 切换，详见 [自我标注器说明](code/self_annotator/README.md)。
+- 自标注模型配置共用 [annotation_defaults.json](config/annotation_defaults.json)，入口默认读取 `self_annotator_qwen.json`。聚合参数只来自 [consensus.json](config/consensus.json)。详见[自我标注器说明](code/self_annotator/README.md)。
 - `data/raw/skill_sentences.json` 含 326 条示例句子。自我标注没有默认输入文件。
 - `output/` 保存各阶段运行目录，历史结果只供查阅。
 
-从原句到正式标注的完整示例见[自我标注器说明](docs/self_annotator.md)。需要核对技能边界时，可直接查看[投票规则](docs/self_annotator.md#16-存在性投票与跨度共识)和[硬匹配示例](docs/self_annotator.md#17-跨度家族硬匹配)。
+从原句到正式标注的完整示例见[自我标注器说明](docs/self_annotator.md)。可对照[边界裁决示例](docs/self_annotator.md#17-边界裁决示例)检查区间和审计。
 
 ## 环境与运行
 
@@ -153,11 +155,11 @@ python .\code\extract_trf.py --run-id skill-annotations
 
 Helpfulness、TRF 直接检索和新建公共检索快照时，必须用 `--decisions`（PowerShell 用 `-Decisions`）指定所选自标注运行的 `selected/decisions.jsonl`。运行状态须为 `completed` 或 `completed_with_errors`。句子向量仍可按示例集和测试集的文件名查找。
 
-两分支直接检索和新建快照共用[输入校验](docs/demo_retrieval.md#直接检索的输入与校验)。程序检查运行状态、句子与决策对齐、跨度、向量以及当前排序所需的票数和采样数据，不比对自标注文件摘要、数据集标识或模型配置。使用 `span_f1` 或 `span_jaccard` 时，请确保审计文件与决策来自同一批采样。
+两分支直接检索和新建快照共用[输入校验](docs/demo_retrieval.md#直接检索的输入与校验)，核对发布状态、来源身份、决策摘要、原句与索引。两种集合评分会校验当前运行的审计摘要，包括指定其他路径时。TRF 词向量的配套 `.meta.json` 必须随向量文件一起保存。
 
 Helpfulness 与 TRF 的 Stage 1 共用技能词初判提示词，回答如 `{"has_skill":true,"skills":["SQL"]}`。Stage 2 中，TRF 推断目标句的线索词，Helpfulness 逐条评估示例帮助度。评分校验通过后，Helpfulness 的 Stage 3 直接利用前两轮问答，仅追加标注要求、输出格式和目标原句。Helpfulness 与 TRF 的 Stage 3 都只返回 `{"annotated_sentence":"Use <skill>SQL</skill> ."}`，共用单字段跨度解析。Stage 1 只作参考，最终预测只来自 Stage 3。
 
-新建 Helpfulness 基线、独立采样和反思时，Stage 2 的每条 `reason` 须为非空字符串，按空白分隔计 **1～16 词**。超长时保留原始回答，记为 `format_error`，不调用 Stage 3。词数上限随快照保存。缺少 `max_reason_words` 的旧实验续跑时仍按原规则校验，从旧基线新建采样或反思则对新回答执行 16 词上限。详见[基线评分](docs/helpfulness_inference.md#16-stage-2-逐条评估示例帮助度)和[交互说明](docs/helpfulness_interaction.md)。
+新建 Helpfulness 基线、独立采样和反思时，Stage 2 的每条 `reason` 须为非空字符串，按空白分隔计 **1～16 词**。超长时保留原始回答，记为 `format_error`，不调用 Stage 3。词数上限随快照保存。基线与多次采样读取时核对 `max_reason_words=16`。详见[基线评分](docs/helpfulness_inference.md#16-stage-2-逐条评估示例帮助度)和[交互说明](docs/helpfulness_interaction.md)。
 
 ```powershell
 python .\code\demo_retrieval\runner.py --retrieval-id skill-shared `

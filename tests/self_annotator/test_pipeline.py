@@ -131,17 +131,22 @@ class PromptAndPathTests(unittest.TestCase):
         defaults = load_json(base / "annotation_defaults.json")
         for path in base.glob("self_annotator_*.json"):
             profile = load_json(path)
-            self.assertEqual(set(profile), {"defaults", "model", "provider", "prompt"})
             full = load_config(path)
             self.assertNotIn("input", full)
-            self.assertEqual(full["aggregation"], defaults["aggregation"])
+            self.assertEqual(full["aggregation"], AGGREGATION)
             self.assertEqual(full["generation"], defaults["generation"])
             self.assertEqual(full["model"], {**defaults["model"], **profile["model"]})
             full["generation"]["temperature"] = 0
             self.assertEqual(load_config(path)["generation"]["temperature"], 0.7)
+        profile = load_json(base / "self_annotator_qwen.json")
+        full = load_config(base / "self_annotator_qwen.json")
+        full["generation"]["temperature"] = 0
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "custom.json"
             atomic_write_json(path, full)
+            with self.assertRaisesRegex(ValueError, "Consensus settings"):
+                load_config(path)
+            atomic_write_json(path, {k: v for k, v in full.items() if k not in ("aggregation", "consensus_schema")})
             self.assertEqual(load_config(path), full)
             atomic_write_json(path, {"model": full["model"], "generation": full["generation"], "provider": full["provider"]})
             with self.assertRaisesRegex(KeyError, "Missing config fields"):
@@ -345,21 +350,19 @@ class ExistenceGateTests(unittest.TestCase):
                 self.assertEqual(set(row), {"idx", "sentence", "status", "has_skill", "spans",
                                             "existence_consensus", "accepted_span_details", "reasons"})
                 self.assertEqual(set(votes), {"valid_votes", "invalid_votes", "has_skill_votes",
-                                              "no_skill_votes", "outcome"})
+                                              "no_skill_votes", "outcome", "required_support", "required_no_skill"})
                 self.assertEqual(set(audit), {"idx", "min_valid_samples", "vote_thresholds",
                                               "invalid_samples", "exact_labels", "explained_variants",
-                                              "families", "accepted_span_conflicts"})
+                                              "families", "accepted_span_conflicts", "weighting_applied", "weighting_skip_reason"})
                 self.assertEqual(set(sample), {"idx", "valid_sample_indexes", "sample_label_ids"})
                 self.assertEqual(sample["valid_sample_indexes"], list(range(count)))
                 self.assertEqual(votes["valid_votes"], count)
                 self.assertEqual(audit["min_valid_samples"], 3)
                 self.assertEqual(votes["no_skill_votes"], count - yes)
                 self.assertEqual(audit["vote_thresholds"], {
-                    "min_has_skill_votes": yes_min, "min_no_skill_votes": no_min,
-                    "min_exact_candidate_votes": yes_min, "min_exact_accept_votes": yes_min,
-                    "min_family_candidate_votes": yes_min, "hard_match_family_votes": yes_min,
+                    "min_has_skill_votes": (count*3+4)//5, "min_no_skill_votes": (count*4+4)//5,
                 })
-        self.assertEqual(AGGREGATION["min_has_skill_votes"], 3)
+        self.assertEqual(AGGREGATION["min_support_ratio"], .6)
 
     def test_invalid_answers_have_the_same_effect_regardless_of_failure_stage(self) -> None:
         sentence = "Use Python."
@@ -373,7 +376,7 @@ class ExistenceGateTests(unittest.TestCase):
         result = decisions[0]
         votes = result["existence_consensus"]
         self.assertEqual((votes["valid_votes"], votes["no_skill_votes"]), (3, 3))
-        self.assertEqual(audits[0]["vote_thresholds"]["min_no_skill_votes"], 2.4)
+        self.assertEqual(audits[0]["vote_thresholds"]["min_no_skill_votes"], 3)
         self.assertEqual(result["status"], "negative")
         parsed[0] = parsed_sample(0, sentence, None, status="failed", request_status="failed")
         self.assertEqual(aggregate(parsed)[0][0], result)
@@ -404,7 +407,7 @@ class SpanConsensusTests(unittest.TestCase):
         self.assertEqual(consensus[0]["spans"], ["Python"])
         self.assertEqual(consensus[0]["accepted_span_details"][0]["accepted_by"], "exact_vote")
         self.assertNotIn("sample_indexes", consensus[0]["accepted_span_details"][0])
-        self.assertNotIn("sample_indexes", audit[0]["exact_labels"][0])
+        self.assertIn("sample_indexes", audit[0]["exact_labels"][0])
         formal, _ = select_annotations(consensus)
         self.assertEqual(formal[0]["spans"], ["Python"])
         self.assertEqual(uncertainty, [{
@@ -457,7 +460,7 @@ class SpanConsensusTests(unittest.TestCase):
                 )
                 self.assertEqual(sql_family["support"], support)
 
-    def test_family_support_three_uses_hard_match(self) -> None:
+    def test_family_support_three_uses_weighted_boundary(self) -> None:
         sentence = "Python and project planning"
         python = annotation_for_text(sentence, "Python")
         broad = annotation_for_text(sentence, "Python", "project planning")
@@ -473,9 +476,9 @@ class SpanConsensusTests(unittest.TestCase):
         self.assertEqual(consensus[0]["status"], "accepted")
         self.assertEqual(consensus[0]["spans"], ["Python", "project planning"])
         detail = consensus[0]["accepted_span_details"][1]
-        self.assertEqual(detail["accepted_by"], "family_hard_match")
+        self.assertEqual(detail["accepted_by"], "weighted_cluster")
         family = next(family for family in audit[0]["families"] if family["support"] == 3)
-        self.assertEqual(family["hard_match"]["winner_label_id"], detail["label_id"])
+        self.assertEqual(family["winner_label_id"], detail["label_id"])
 
     def test_tied_family_prevents_publishing_other_exact_spans(self) -> None:
         sentence = "Python and project planning"
@@ -496,7 +499,7 @@ class SpanConsensusTests(unittest.TestCase):
         self.assertTrue(audit[0]["exact_labels"][0]["is_accepted"])
         self.assertEqual(audit[0]["families"][0]["outcome"], "unresolved")
 
-    def test_support_five_boundary_family_hard_matches(self) -> None:
+    def test_support_five_boundary_weighted_clusters(self) -> None:
         sentence = "Use project planning skills."
         broad = annotation_for_text(sentence, "project planning")
         narrow = annotation_for_text(sentence, "planning")
@@ -513,7 +516,7 @@ class SpanConsensusTests(unittest.TestCase):
         self.assertEqual(consensus[0]["spans"], ["planning"])
         self.assertEqual(
             consensus[0]["accepted_span_details"][0]["accepted_by"],
-            "family_hard_match",
+            "weighted_cluster",
         )
 
     def test_split_merge_conflict_prevents_single_span_selection(self) -> None:
@@ -526,7 +529,7 @@ class SpanConsensusTests(unittest.TestCase):
         self.assertIn("family_split_merge_conflict", consensus[0]["reasons"])
         family = audits[0]["families"][0]
         self.assertEqual(family["support"], 3)
-        self.assertEqual(family["hard_match"]["conflicting_sample_indexes"], [0, 1])
+        self.assertEqual(family["conflict_sample_indexes"], [0, 1])
 
     def test_middle_boundary_can_win_but_chain_without_support_fails(self) -> None:
         long_sentence = "Develop our atomic-scale model for SCR catalysis."
@@ -544,7 +547,7 @@ class SpanConsensusTests(unittest.TestCase):
         self.assertEqual(consensus[0]["status"], "accepted")
         self.assertEqual(consensus[0]["spans"], ["model for SCR catalysis"])
         family = audits[0]["families"][0]
-        self.assertEqual(family["hard_match"]["candidate_rankings"][0]["overlap_votes"], 5)
+        self.assertEqual(max(c["direct_support"] for c in family["candidates"]), 5)
         self.assertEqual(set(family["members"]), {label["label_id"] for label in audits[0]["exact_labels"]})
 
         chain_sentence = "alpha beta gamma delta"
@@ -570,11 +573,11 @@ class SpanConsensusTests(unittest.TestCase):
         consensus, audit, uncertainty = aggregate(samples)
         self.assertEqual(consensus[0]["status"], "unsolved")
         self.assertIn("family_boundary_tie", consensus[0]["reasons"])
-        self.assertEqual(audit[0]["families"][0]["hard_match"]["required_overlap_votes"], 2)
+        self.assertEqual(audit[0]["vote_thresholds"]["min_has_skill_votes"], 2)
         self.assertEqual(audit[0]["families"][0]["sample_indexes"], [3, 4])
         self.assertEqual(uncertainty[0]["valid_sample_indexes"], [1, 3, 4])
 
-    def test_two_exact_votes_among_three_valid_answers_skip_hard_match(self) -> None:
+    def test_two_exact_votes_among_three_valid_answers_skip_weighting(self) -> None:
         sentence = "Use project planning."
         anchor = annotation_for_text(sentence, "planning")
         broad = annotation_for_text(sentence, "project planning")
@@ -612,7 +615,7 @@ def _raw_record(idx: int, sentence: str, positive: bool) -> dict:
 
 
 class OfflineReplayTests(unittest.TestCase):
-    def test_reaggregation_is_offline_immutable_and_records_hashes(self) -> None:
+    def test_legacy_source_rejected_without_writes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source"
@@ -640,26 +643,7 @@ class OfflineReplayTests(unittest.TestCase):
             before = sha256_file(raw_path)
             config = load_config(PROJECT_ROOT / "config" / "self_annotator_qwen.json")
             config["output"]["runs_root"] = str(root / "derived")
-            manifest = reaggregate_run(
-                source_root=source, run_id="offline-test", config=config
-            )
-            target = root / "derived" / "offline-test"
-            self.assertEqual(list(target.rglob("summary.json")), [target / "selected/summary.json"])
-            atomic_write_json(root / "config.json", config)
-            self.assertEqual(validate(root / "config.json", "offline-test")["dataset_id"], "fixture")
-            self.assertEqual(manifest["status"], "completed")
-            self.assertFalse(manifest["network_called"])
-            self.assertTrue(manifest["source_unchanged"])
-            self.assertNotIn("template_sha256", manifest)
-            self.assertNotIn("prompts_sha256", manifest)
+            with self.assertRaises(ValueError):
+                reaggregate_run(source_root=source, run_id="offline-test", config=config)
             self.assertEqual(before, sha256_file(raw_path))
-            self.assertEqual(
-                load_json(target / "raw" / "source_reference.json")["source_raw_sha256"],
-                before,
-            )
-            decisions = read_jsonl(target / "selected" / "decisions.jsonl")
-            self.assertEqual([item["status"] for item in decisions], ["accepted", "negative"])
-
-
-if __name__ == "__main__":
-    unittest.main()
+            self.assertFalse((root / "derived").exists())

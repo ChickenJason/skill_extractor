@@ -41,13 +41,13 @@ def select_annotations(
         if not isinstance(spans, list) or not all(isinstance(span, str) for span in spans):
             raise TypeError(f"Consensus spans must be strings for idx={idx}")
         if status == "accepted":
-            if has_skill != 1 or not spans:
+            if type(has_skill) is not int or has_skill != 1 or not spans:
                 raise ValueError(f"Accepted decision requires positive spans for idx={idx}")
             formal.append(
                 {"idx": idx, "sentence": sentence, "has_skill": 1, "spans": spans}
             )
         elif status == "negative":
-            if has_skill != 0 or spans:
+            if type(has_skill) is not int or has_skill != 0 or spans:
                 raise ValueError(f"Negative decision requires empty spans for idx={idx}")
             formal.append(
                 {"idx": idx, "sentence": sentence, "has_skill": 0, "spans": []}
@@ -110,23 +110,25 @@ def write_selection_summary(
     annotation_schema: str,
     consensus_schema: str,
 ) -> None:
+    atomic_write_json(output_dir / "summary.json", {
+        "updated_at": utc_now(), **summary_fields(formal, decisions, annotation_schema, consensus_schema)
+    })
+
+
+def summary_fields(formal, decisions, annotation_schema, consensus_schema):
     counts = {
         status: sum(item["status"] == status for item in decisions)
         for status in DECISION_STATUSES
     }
-    atomic_write_json(
-        output_dir / "summary.json",
-        {
-            "updated_at": utc_now(),
-            "annotation_schema": annotation_schema,
-            "consensus_schema": consensus_schema,
-            "decisions": len(decisions),
-            "statuses": counts,
-            "formal_annotations": len(formal),
-            "formal_positive_annotations": sum(item["has_skill"] == 1 for item in formal),
-            "formal_negative_annotations": sum(item["has_skill"] == 0 for item in formal),
-            "formal_positive_spans": sum(
-                len(item["spans"]) for item in formal if item["has_skill"] == 1
-            ),
-        },
-    )
+    return {
+        "annotation_schema": annotation_schema,
+        "consensus_schema": consensus_schema,
+        "decisions": len(decisions),
+        "statuses": counts,
+        "formal_annotations": len(formal),
+        "formal_positive_annotations": sum(item["has_skill"] == 1 for item in formal),
+        "formal_negative_annotations": sum(item["has_skill"] == 0 for item in formal),
+        "formal_positive_spans": sum(
+            len(item["spans"]) for item in formal if item["has_skill"] == 1
+        ),
+    }

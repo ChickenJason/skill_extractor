@@ -10,7 +10,6 @@ param(
     [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -ge 0 })][string]$ReflectionRounds,
     [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Samples,
     [Nullable[double]]$Temperature,
-    [Nullable[double]]$IouThreshold,
     [string]$ReaggregateFrom,
     [switch]$Resume,
     [switch]$NoProgress,
@@ -45,9 +44,6 @@ if ($PSBoundParameters.ContainsKey("ReflectionRounds")) { $Cli += @("--reflectio
 if ($PSBoundParameters.ContainsKey("Samples")) { $Cli += @("--samples", $Samples) }
 if ($null -ne $Temperature) {
     $Cli += @("--temperature", ([double]$Temperature).ToString([Globalization.CultureInfo]::InvariantCulture))
-}
-if ($null -ne $IouThreshold) {
-    $Cli += @("--iou-threshold", ([double]$IouThreshold).ToString([Globalization.CultureInfo]::InvariantCulture))
 }
 if ($Resume) { $Cli += "--resume" }
 if ($NoProgress) { $Cli += "--no-progress" }

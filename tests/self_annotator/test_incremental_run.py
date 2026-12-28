@@ -15,10 +15,12 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "code") not in sys.path:
     sys.path.insert(0, str(ROOT / "code"))
 
-from common import io_utils
+from common import io_utils, run_contract
 from self_annotator.config import load_config
 from common.qwen_client import QwenRequestError
-from self_annotator import ask_qwen, consensus, generate_prompts, parse_answers, runner, selection
+from self_annotator import (
+    ask_qwen, consensus, generate_prompts, parse_answers, records, runner, selection, validator,
+)
 from self_annotator.validator import validate
 from self_annotator.records import ARTIFACTS, annotation_source
 
@@ -32,7 +34,7 @@ class Client:
         sentence = json.loads(messages[0]["content"])
         self.calls.append(sentence)
         if len(self.calls) in self.fail:
-            raise QwenRequestError("interrupted", attempts=1, retriable=False)
+            raise QwenRequestError("interrupted", attempts=1, retriable=True)
         tagged = sentence.replace("SQL", "<skill>SQL</skill>")
         return {"content": json.dumps({"annotated_sentence": tagged}), "usage": {"total_tokens": 3}}
 
@@ -48,6 +50,8 @@ def job(tmp_path, monkeypatch):
         {"idx": 2, "sentence": "No skill."},
     ])
     path = tmp_path / "config.json"
+    for key in ("aggregation", "consensus_schema"):
+        config.pop(key)
     io_utils.atomic_write_json(path, config)
     client = Client()
 
@@ -72,6 +76,67 @@ def spy(monkeypatch, module, name):
     return wrapped
 
 
+@pytest.mark.parametrize("entry", ["validate-only", "resume-validate", "standalone"])
+def test_s09_published_validation_replays_once_and_recomputes_evidence(job, tmp_path, monkeypatch, entry):
+    run, root, client = job
+    result = run()
+    before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in root.rglob("*") if p.is_file()}
+    replay = records.AttemptLog.replay
+    replays = []
+
+    def read_only(journal, *, repair=False):
+        replays.append(repair)
+        return replay(journal, repair=repair)
+
+    monkeypatch.setattr(records.AttemptLog, "replay", read_only)
+    basic = spy(monkeypatch, run_contract, "check_annotation")
+    checks = spy(monkeypatch, records, "verify_publication")
+    scans = spy(monkeypatch, runner, "_file_stamps")
+    hashes = spy(monkeypatch, records, "sha256_file")
+    aggregates = spy(monkeypatch, validator, "aggregate_records")
+    monkeypatch.setattr(io_utils, "_atomic_write", lambda *_: pytest.fail("unexpected write"))
+    monkeypatch.setattr(ask_qwen, "require_credentials", lambda *_: pytest.fail("unexpected request"))
+    if entry == "standalone":
+        assert validate(tmp_path / "config.json", "trial") == result
+    else:
+        args = ["--validate-only"] + (["--resume"] if entry == "resume-validate" else [])
+        assert run(*args) == {"status": "validated", "records": 3}
+    assert replays == [False] and basic.call_count == checks.call_count == aggregates.call_count == 1
+    scans.assert_not_called()
+    assert [c.args[0].name for c in hashes.call_args_list if c.args[0].parent == root / "raw"] == [
+        "sample_attempts.jsonl", "responses.jsonl",
+    ]
+    assert len(client.calls) == 15
+    assert before == {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in root.rglob("*") if p.is_file()}
+
+
+def test_publication_is_reproducible_and_rejects_tampering(job, tmp_path):
+    from self_annotator.reaggregate import reaggregate_run
+
+    run, root, client = job
+    config = load_config(tmp_path / "config.json")
+    result = run()
+    assert validate(tmp_path / "config.json", "trial") == result
+    manifest = io_utils.load_json(root / "manifest.json")
+    assert manifest["settings"]["aggregation"] == config["aggregation"]
+    assert run("--resume") == result
+    config["model"]["name"] = "unrelated"
+    derived = reaggregate_run(source_root=root, run_id="replay", config=config)
+    assert derived["source_unchanged"] and not derived["network_called"]
+    assert derived["settings"]["model"] == manifest["settings"]["model"]
+    assert validate(tmp_path / "config.json", "replay")["formal"] == 3
+    for key in ARTIFACTS:
+        assert manifest[key] == derived[key]
+    audit = root / "aggregated/aggregation_audit.jsonl"
+    evidence = io_utils.read_jsonl(audit)
+    evidence[0]["weighting_applied"] = True
+    io_utils.atomic_write_jsonl(audit, evidence)
+    for action in (lambda: validate(tmp_path / "config.json", "trial"), lambda: run("--resume")):
+        with pytest.raises(ValueError):
+            action()
+    assert len(client.calls) == 15
+
+
 @pytest.mark.parametrize("mode", [[], ["--resume"], ["--validate-only"]])
 @pytest.mark.parametrize("source", [[], ["--input", "   "]])
 def test_annotation_requires_explicit_input(mode, source, capsys):
@@ -91,11 +156,9 @@ def test_prepare_once_and_completed_resume_is_read_only(job, tmp_path, monkeypat
     run, root, client = job
     validate_id = spy(monkeypatch, io_utils, "validate_run_id")
     schema = spy(monkeypatch, ask_qwen, "annotation_response_schema")
-    load_raw = spy(monkeypatch, ask_qwen, "load_latest_query_records")
     result = run()
     assert len(client.calls) == 15 and result["records"] == 3
     assert schema.call_count == validate_id.call_count == ask_qwen.require_credentials.call_count == 1
-    assert load_raw.call_count == 0
     assert list(root.rglob("summary.json")) == [root / "selected/summary.json"]
     before = {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
     renamed = (tmp_path / "template.txt").rename(tmp_path / "renamed.txt")
@@ -104,11 +167,12 @@ def test_prepare_once_and_completed_resume_is_read_only(job, tmp_path, monkeypat
     io_utils.atomic_write_json(tmp_path / "config.json", config)
     for mod, name in [(runner, "validate_records"),
                       (parse_answers, "parse_raw_records"), (consensus, "aggregate_records"),
-                      (selection, "select_annotations"), (runner, "validate_outputs")]:
+                      (selection, "select_annotations"), (runner, "_validate_artifacts"),
+                      (runner, "_validate_files")]:
         monkeypatch.setattr(mod, name, lambda *a, **kw: pytest.fail("unexpected replay"))
     assert run("--resume") == result
     assert schema.call_count == validate_id.call_count == 2
-    assert load_raw.call_count == 0 and ask_qwen.require_credentials.call_count == 1
+    assert ask_qwen.require_credentials.call_count == 1
     assert before == {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
     renamed.write_text("Changed <sentence_json>", encoding="utf-8")
     assert run("--resume") == result
@@ -116,7 +180,7 @@ def test_prepare_once_and_completed_resume_is_read_only(job, tmp_path, monkeypat
     assert before == {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
 
 
-def test_resume_ignores_legacy_summary_stamps_without_rewriting_files(job):
+def test_resume_rejects_legacy_summary_stamps_without_rewriting_files(job):
     run, root, client = job
     result = run()
     manifest = io_utils.load_json(root / "manifest.json")
@@ -129,7 +193,8 @@ def test_resume_ignores_legacy_summary_stamps_without_rewriting_files(job):
     (root / "raw/summary.json").write_bytes(b"{}")
     io_utils.atomic_write_json(root / "manifest.json", manifest)
     before = {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
-    assert run("--resume") == result
+    with pytest.raises(ValueError, match="cache"):
+        run("--resume")
     assert len(client.calls) == 15
     assert before == {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
 
@@ -151,18 +216,18 @@ def test_resume_and_reaggregate_use_saved_records_without_prompt_comparison(job,
     rows[1]["prompt"] = "  " + rows[1]["prompt"]
     io_utils.atomic_write_json(snapshot, rows)
     assert run("--resume")["records"] == 3
-    assert client.calls[15:] == ["Write SQL."] * 5
+    assert client.calls[15:] == ["Write SQL."]
     attempts = io_utils.read_jsonl(root / "raw/responses.jsonl")
-    assert attempts[0]["prompt"] != rows[0]["prompt"]
-    assert attempts[-1]["prompt"] == rows[1]["prompt"]
+    assert attempts[2]["prompt"] != rows[0]["prompt"]
+    assert attempts[0]["prompt"] == rows[1]["prompt"]
     derived = reaggregate_run(
-        source_root=root, run_id="replay", config=io_utils.load_json(tmp_path / "config.json")
+        source_root=root, run_id="replay", config=load_config(tmp_path / "config.json")
     )
-    assert derived["status"] == "completed" and len(client.calls) == 20
+    assert derived["status"] == "completed" and len(client.calls) == 16
     assert {"template_sha256", "prompts_sha256"}.isdisjoint(derived)
 
 
-def test_resume_retires_old_prompt_metadata_on_next_write(job, tmp_path):
+def test_resume_rejects_old_prompt_metadata_before_writing(job, tmp_path):
     run, root, client = job
     client.fail = {6}
     run()
@@ -171,17 +236,12 @@ def test_resume_retires_old_prompt_metadata_on_next_write(job, tmp_path):
     settings = manifest["settings"]
     manifest["template_sha256"] = settings["template_sha256"] = "a" * 64
     manifest["prompts_sha256"] = settings["prompt_input_sha256"] = "b" * 64
-    manifest["config_sha256"] = ask_qwen.checkpoint_identity(
-        manifest, settings_override=ask_qwen._comparable_settings(settings)
-    )
+    manifest["config_sha256"] = ask_qwen.checkpoint_identity(manifest)
     io_utils.atomic_write_json(path, manifest)
-    (tmp_path / "template.txt").write_text("Changed <sentence_json>", encoding="utf-8")
-    result = run("--resume")
-    updated = io_utils.load_json(path)
-    assert {"template_sha256", "prompts_sha256"}.isdisjoint(updated)
-    assert {"template_sha256", "prompt_input_sha256"}.isdisjoint(updated["settings"])
-    assert run("--resume") == result
-    assert len(client.calls) == 20
+    for mode in ("--resume", "--validate-only"):
+        with pytest.raises(ValueError, match="Incompatible"):
+            run(mode)
+    assert io_utils.load_json(path) == manifest and len(client.calls) == 15
 
 
 def test_resume_still_checks_sentence_identity(job):
@@ -191,7 +251,7 @@ def test_resume_still_checks_sentence_identity(job):
     rows = io_utils.load_json(path)
     rows[0]["sentence"] = "Different sentence."
     io_utils.atomic_write_json(path, rows)
-    with pytest.raises(ValueError, match="Source sentences"):
+    with pytest.raises(ValueError, match="configuration|Source sentences"):
         run("--resume")
     assert len(client.calls) == 15
 
@@ -234,69 +294,147 @@ def test_resume_and_offline_reaggregation_use_latest_valid_count(job, tmp_path):
         return counts["valid_votes"], thresholds["min_no_skill_votes"], counts["no_skill_votes"], row["status"]
 
     run()
-    assert votes(root) == (3, 2.4, 3, "negative")
-    reaggregate_run(source_root=root, run_id="regroup", config=io_utils.load_json(tmp_path / "config.json"))
-    assert votes(root.parent / "regroup") == (3, 2.4, 3, "negative")
+    assert votes(root) == (3, 3, 3, "negative")
+    reaggregate_run(source_root=root, run_id="regroup", config=load_config(tmp_path / "config.json"))
+    assert votes(root.parent / "regroup") == (3, 3, 3, "negative")
     assert len(client.calls) == 15
 
     run("--resume")
-    assert votes(root) == (3, 2.4, 3, "negative")
-    reaggregate_run(source_root=root, run_id="mixed", config=io_utils.load_json(tmp_path / "config.json"))
+    assert votes(root) == (3, 3, 3, "negative")
+    reaggregate_run(source_root=root, run_id="mixed", config=load_config(tmp_path / "config.json"))
     assert votes(root.parent / "mixed") == votes(root)
     run("--resume")
-    assert votes(root) == (5, 4.0, 5, "negative")
-    assert client.calls[15:] == ["No skill."] * 10
+    assert votes(root) == (4, 4, 4, "negative")
+    assert client.calls[15:] == ["No skill."] * 3
     run("--resume")
-    assert len(client.calls) == 25
+    assert len(client.calls) == 18
 
 
-def test_resume_revotes_legacy_cache_without_resampling_or_reparsing(job, monkeypatch):
+@pytest.mark.parametrize("limit", ["1", "3"])
+def test_s13_one_rules_snapshot_per_annotation_operation(job, tmp_path, monkeypatch, limit):
+    from common.consensus import config as rules
+    from self_annotator.reaggregate import reaggregate_run
+
     run, root, client = job
-    chat = client.chat
+    config_path = tmp_path / "config.json"
+    config = load_config(config_path)
+    path = tmp_path / "consensus.json"
+    current = rules.load_consensus_config()
+    io_utils.atomic_write_json(path, current)
+    monkeypatch.setattr(rules, "CONFIG", path)
+    reads = spy(monkeypatch, rules, "load_consensus_config")
+    prepare = spy(monkeypatch, rules, "_prepare_rules")
+    run("--limit", limit)
+    assert reads.call_count == prepare.call_count == 1
+    validate(config_path, "trial")
+    assert reads.call_count == prepare.call_count == 2
+    reaggregate_run(source_root=root, run_id="derived", config=config)
+    assert reads.call_count == prepare.call_count == 3
+    current["aggregation"]["direct_iou"] = 0.41
+    io_utils.atomic_write_json(path, current)
+    with pytest.raises(ValueError, match="Consensus"):
+        run("--resume")
+    assert reads.call_count == prepare.call_count == 4
+    assert len(client.calls) == 5 * int(limit)
 
-    def two_parse_errors(*args, **kwargs):
-        response = chat(*args, **kwargs)
-        if len(client.calls) in (11, 12):
-            response["content"] = "not JSON"
-        return response
 
-    client.chat = two_parse_errors
-    # Reproduce a publication that used all five successful requests as the basis.
-    thresholds = consensus._valid_vote_thresholds
-    with monkeypatch.context() as old:
-        old.setattr(consensus, "_valid_vote_thresholds", lambda config, count: thresholds(config, 5))
-        assert run()["formal"] == 2
+def test_s12_require_requested_run_id_and_online_source(job, tmp_path):
+    from self_annotator.reaggregate import reaggregate_run
+
+    run, root, client = job
+    run()
+    config_path = tmp_path / "config.json"
+    config = load_config(config_path)
+    reaggregate_run(source_root=root, run_id="derived", config=config)
+    derived = root.parent / "derived"
+    shutil.copyfile(root / "raw/responses.jsonl", derived / "raw/responses.jsonl")
+    with pytest.raises(ValueError, match="online source"):
+        reaggregate_run(source_root=derived, run_id="second", config=config)
+    assert not (root.parent / "second").exists()
+
+    moved = root.rename(root.parent / "other")
+    before = (moved / "manifest.json").read_bytes()
+    with pytest.raises(ValueError, match="Run ID"):
+        validate(config_path, "other")
+    with pytest.raises(ValueError, match="original self-annotation run"):
+        run("--resume", run_id="other")
+    assert len(client.calls) == 15 and (moved / "manifest.json").read_bytes() == before
+
+
+def test_s12_each_unchanged_manifest_checked_once(job, tmp_path, monkeypatch):
+    from self_annotator import reaggregate
+
+    run, root, client = job
+    result = run()
+    config_path = tmp_path / "config.json"
+    checks = spy(monkeypatch, run_contract, "check_annotation")
+    assert run("--resume") == result
+    annotation_source(root / "selected/decisions.jsonl")
+    reaggregate.reaggregate_run(source_root=root, run_id="derived", config=load_config(config_path))
+    reaggregate.repair_derived(config_path=config_path, run_id="derived")
+    assert [call.args[0]["run_id"] for call in checks.call_args_list] == [
+        "trial", "trial", "trial", "derived", "derived",
+    ]
+    assert len(client.calls) == 15
+
+
+@pytest.mark.parametrize("fault", [
+    "postprocessing", "empty_cache", "responses", "aggregation_audit_sha256", "publication_status",
+    "samples", "generation", "status", "summary_digest", "cache_run_id",
+])
+def test_s12_invalid_publication_fails_at_every_entry(job, tmp_path, fault):
+    from self_annotator.reaggregate import reaggregate_run
+
+    run, root, client = job
+    run()
+    config_path = tmp_path / "config.json"
     path = root / "manifest.json"
     manifest = io_utils.load_json(path)
-    manifest["postprocessing"].pop("vote_basis")
+    if fault in ("samples", "generation"):
+        if fault == "samples":
+            manifest["settings"]["generation"]["samples"] = 4
+        else:
+            manifest["settings"]["generation"] = None
+        manifest["config_sha256"] = run_contract.checkpoint_identity(manifest)
+    elif fault in ("empty_cache", "responses", "summary_digest", "cache_run_id"):
+        if fault == "empty_cache":
+            manifest["postprocessing"] = {}
+        elif fault == "summary_digest":
+            manifest["postprocessing"]["files"]["selected/summary.json"] = None
+        elif fault == "cache_run_id":
+            manifest["postprocessing"]["result"]["run_id"] = "other"
+        else:
+            manifest["postprocessing"].pop("responses")
+        manifest["cache_sha256"] = io_utils.sha256_json(manifest["postprocessing"])
+    else:
+        manifest.pop(fault)
     io_utils.atomic_write_json(path, manifest)
-    parse = spy(monkeypatch, parse_answers, "parse_raw_records")
-    aggregate = spy(monkeypatch, consensus, "aggregate_records")
-    assert run("--resume")["formal"] == 3
-    assert io_utils.load_json(path)["postprocessing"]["vote_basis"] == "valid_votes"
-    assert run("--resume")["formal"] == 3
-    assert len(client.calls) == 15
-    parse.assert_not_called()
-    aggregate.assert_called_once()
+    paths = ask_qwen.build_run_paths(load_config(config_path), "trial")
+    for check in (
+        lambda: run("--resume"),
+        lambda: validate(config_path, "trial"),
+        lambda: validator.validate_outputs(paths, manifest),
+        lambda: annotation_source(root / "selected/decisions.jsonl"),
+        lambda: reaggregate_run(source_root=root, run_id="derived", config=load_config(config_path)),
+    ):
+        with pytest.raises(ValueError):
+            check()
+    assert not (root.parent / "derived").exists()
+    assert len(client.calls) == 15 and io_utils.load_json(path) == manifest
 
 
-def test_resume_refreshes_legacy_aggregation_without_sampling_or_parsing(job, monkeypatch):
+@pytest.mark.parametrize("key", ["aggregation_output_version", "vote_basis", "aggregation_sha256",
+                                 "parser_version", "responses"])
+def test_reject_old_or_missing_cache(job, key):
     run, root, client = job
     run()
     path = root / "manifest.json"
     manifest = io_utils.load_json(path)
-    manifest["postprocessing"].pop("aggregation_output_version")
+    manifest["postprocessing"].pop(key)
     io_utils.atomic_write_json(path, manifest)
-    parse = spy(monkeypatch, parse_answers, "parse_raw_records")
-    aggregate = spy(monkeypatch, consensus, "aggregate_records")
-    select = spy(monkeypatch, selection, "select_annotations")
-    result = run("--resume")
-    assert run("--resume") == result
-    assert len(client.calls) == 15
-    parse.assert_not_called()
-    aggregate.assert_called_once()
-    select.assert_called_once()
-    assert io_utils.load_json(path)["postprocessing"]["aggregation_output_version"] == consensus.AGGREGATION_OUTPUT_VERSION
+    with pytest.raises(ValueError, match="cache"):
+        run("--resume")
+    assert len(client.calls) == 15 and io_utils.load_json(path) == manifest
 
 
 def test_published_audits_join_by_idx_and_preserve_span_scores(job, tmp_path):
@@ -325,35 +463,22 @@ def test_published_audits_join_by_idx_and_preserve_span_scores(job, tmp_path):
             assert score_span_sets(updated, audit, rule) == score_span_sets(decision, audit, rule)
 
 
-def test_resume_refreshes_old_parsed_cache_without_resampling_complete_inputs(job):
-    run, root, client = job
-    run()
-    path = root / "manifest.json"
-    manifest = io_utils.load_json(path)
-    manifest["postprocessing"]["parser_version"] = "inline-parser-v5.0"
-    io_utils.atomic_write_json(path, manifest)
-    run("--resume")
-    assert len(client.calls) == 15
-    assert io_utils.load_json(path)["postprocessing"]["parser_version"] == parse_answers.PARSER_VERSION
-    assert all(row["request_status"] == "ok" for row in io_utils.read_jsonl(root / "parsed/samples.jsonl"))
-
-
 def test_only_retry_changed_sentence_and_merge_sorted_outputs(job, monkeypatch):
     run, root, client = job
     client.fail = {6, 7, 8}
     assert run()["formal"] == 2
     before = io_utils.read_jsonl(root / "selected/decisions.jsonl")
     assert before[0]["status"] == "abstained"
-    raw = spy(monkeypatch, ask_qwen, "load_latest_query_records")
+
     parse = spy(monkeypatch, parse_answers, "parse_response_content_detailed")
     aggregate = spy(monkeypatch, consensus, "aggregate_sentence")
     select = spy(monkeypatch, selection, "select_annotations")
     digest = spy(monkeypatch, runner, "sha256_json")
     result = run("--resume")
-    assert digest.call_count == 1
+    assert digest.call_count >= 1
     assert result["formal"] == 3
-    assert client.calls[15:] == ["Write SQL."] * 5
-    assert raw.call_count == aggregate.call_count == select.call_count == 1
+    assert client.calls[15:] == ["Write SQL."] * 3
+    assert aggregate.call_count == select.call_count == 1
     assert parse.call_count == 5
     assert [row["idx"] for row in select.call_args.args[0]] == [1]
     decisions = io_utils.read_jsonl(root / "selected/decisions.jsonl")
@@ -362,11 +487,12 @@ def test_only_retry_changed_sentence_and_merge_sorted_outputs(job, monkeypatch):
     assert decisions[0]["status"] == "accepted"
     assert io_utils.load_json(root / "manifest.json")["summary"]["total_tokens"] == 45
     assert list(root.rglob("summary.json")) == [root / "selected/summary.json"]
-    assert len(io_utils.read_jsonl(root / "raw/responses.jsonl")) == 4
-    rows, _ = ask_qwen.load_latest_query_records(root / "raw/responses.jsonl",
-                                                 io_utils.load_json(root / "manifest.json"),
-                                                 io_utils.load_json(root / "prompts/records.json"))
-    latest = [rows[idx] for idx in sorted(rows)]
+    latest = io_utils.read_jsonl(root / "raw/responses.jsonl")
+    assert len(latest) == 3
+    log = io_utils.read_jsonl(root / "raw/sample_attempts.jsonl")
+    assert len(log) == 18
+    assert [r["sample_index"] for r in log[15:]] == [0, 1, 2]
+    assert io_utils.load_json(root / "manifest.json")["summary"]["total_calls"] == 15
     parsed = parse_answers.parse_raw_records(latest)
     assert io_utils.read_jsonl(root / "parsed/samples.jsonl") == parsed
     cfg = io_utils.load_json(root / "manifest.json")["settings"]["aggregation"]
@@ -426,7 +552,7 @@ def test_fail_fast_reuses_already_committed_queries(job):
         run("--fail-fast")
     assert len(client.calls) == 10
     assert run("--resume")["records"] == 3
-    assert len(client.calls) == 20
+    assert len(client.calls) == 16
     assert client.calls.count("Use SQL.") == 5
     assert io_utils.load_json(root / "manifest.json")["status"] == "completed"
 
@@ -466,16 +592,15 @@ def test_sentence_workers_overlap_and_publish_serial_equivalent_results(job, mon
 
     with monkeypatch.context() as patch:
         patch.setattr(ask_qwen, "QwenClient", WorkerClient)
-        patch.setattr(ask_qwen, "append_jsonl", save)
+        patch.setattr(records, "append_jsonl", save)
         result = run("--workers", "2")
 
     assert len(clients) == len({c.owner for c in clients}) == 2
     assert all(c.closed for c in clients)
-    assert sorted(c.calls for c in clients) == [
-        ["Use SQL."] * 5 + ["No skill."] * 5, ["Write SQL."] * 5,
-    ]
+    assert sorted(sum((c.calls for c in clients), [])) == sorted(
+        ["Use SQL.", "Write SQL.", "No skill."] * 5)
     raw = io_utils.read_jsonl(root / "raw/responses.jsonl")
-    assert [r["idx"] for r in raw] == [3, 2, 1]
+    assert [r["idx"] for r in raw] == [1, 2, 3]
     assert all([s["sample_index"] for s in r["samples"]] == list(range(5)) for r in raw)
     manifest = io_utils.load_json(root / "manifest.json")
     stats = manifest["performance"]
@@ -508,7 +633,7 @@ def test_parallel_stop_and_resume_with_one_worker(job, monkeypatch, stop):
     run, root, resumed = job
     started = Barrier(2, timeout=5)
     release = Event()
-    raw = root / "raw/responses.jsonl"
+    raw = root / "raw/sample_attempts.jsonl"
 
     class WorkerClient(Client):
         def __init__(self, *, settings, **kwargs):
@@ -525,7 +650,7 @@ def test_parallel_stop_and_resume_with_one_worker(job, monkeypatch, stop):
             return super().chat(messages, **kwargs)
 
     def save(path, record):
-        if record["idx"] == 3:
+        if record["idx"] == 3 and (stop != "fail_fast" or record["sample_index"] == 4):
             release.set()
             if stop == "write_error":
                 raise OSError("disk full")
@@ -537,27 +662,25 @@ def test_parallel_stop_and_resume_with_one_worker(job, monkeypatch, stop):
 
     with monkeypatch.context() as patch:
         patch.setattr(ask_qwen, "QwenClient", WorkerClient)
-        patch.setattr(ask_qwen, "append_jsonl", save)
+        patch.setattr(records, "append_jsonl", save)
         patch.setattr(ask_qwen.logger, "info", progress)
         expected = {"interrupt": KeyboardInterrupt, "fail_fast": RuntimeError, "write_error": OSError}
         with pytest.raises(expected[stop]):
             run("--workers", "2", "--fail-fast")
 
     rows = io_utils.read_jsonl(raw)
-    assert [r["idx"] for r in rows] == ([] if stop == "write_error" else [3, 1])
     if stop == "fail_fast":
-        assert [r["status"] for r in rows] == ["partial_failed", "complete"]
-        assert io_utils.load_json(root / "manifest.json")["performance"]["failed_tasks"] == 1
+        assert len(rows) == 10 and sum(r["sample"]["status"] == "failed" for r in rows) == 1
+    if stop == "write_error":
+        assert not rows
     original = raw.read_bytes() if raw.exists() else b""
     assert run("--resume", "--workers", "1")["formal"] == 3
     assert raw.read_bytes().startswith(original)
-    todo = {"fail_fast": ["Use SQL.", "No skill."], "interrupt": ["No skill."],
-            "write_error": ["Use SQL.", "Write SQL.", "No skill."]}
-    assert resumed.calls == [sentence for sentence in todo[stop] for _ in range(5)]
+    assert len(resumed.calls) == 15 - sum(r["sample"]["status"] == "ok" for r in rows)
     manifest = io_utils.load_json(root / "manifest.json")
     assert manifest["status"] == "completed" and manifest["summary"]["total_calls"] == 15
     assert manifest["performance"]["workers"] == 1
-    assert manifest["performance"]["completed_tasks"] == len(todo[stop])
+    assert manifest["performance"]["completed_tasks"] == len(set(resumed.calls))
 
 
 @pytest.mark.parametrize("workers", ["0", "-2", "1.5"])
@@ -578,9 +701,9 @@ def test_serial_checkpoint_without_performance_resumes_in_parallel(job):
     manifest.pop("performance")
     io_utils.atomic_write_json(root / "manifest.json", manifest)
     assert run("--resume", "--workers", "4")["formal"] == 3
-    assert sorted(client.calls[10:]) == ["No skill."] * 5 + ["Write SQL."] * 5
+    assert sorted(client.calls[10:]) == ["No skill."] * 5 + ["Write SQL."]
     stats = io_utils.load_json(root / "manifest.json")["performance"]
-    assert (stats["workers"], stats["completed_tasks"], stats["total_tokens"]) == (4, 2, 30)
+    assert (stats["workers"], stats["completed_tasks"], stats["total_tokens"]) == (4, 2, 18)
 
 
 def test_powershell_forwards_workers_input_and_resume(tmp_path):
@@ -611,7 +734,7 @@ def test_powershell_requires_input_only_for_annotation(tmp_path):
         "-RunId", "test", "-PythonExecutable", str(capture),
     ]
     for args in ([], ["-Resume"]):
-        result = subprocess.run([*command, *args], capture_output=True, text=True)
+        result = subprocess.run([*command, *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert result.returncode != 0 and "-InputPath" in result.stderr
     result = subprocess.run([*command, "-ReaggregateFrom", "source run"],
                             capture_output=True, text=True, check=True)
@@ -628,22 +751,27 @@ def test_raw_change_after_interruption_cannot_reuse_old_decision(job, monkeypatc
     for sample in updated["samples"]:
         sample["content"] = json.dumps({"annotated_sentence": updated["sentence"]})
     io_utils.append_jsonl(raw, updated)
-    parse = spy(monkeypatch, parse_answers, "parse_response_content_detailed")
-    assert run("--resume")["formal"] == 3
-    assert len(client.calls) == 15 and parse.call_count == 5
-    assert io_utils.read_jsonl(root / "selected/decisions.jsonl")[-1]["status"] == "negative"
+    with pytest.raises(ValueError, match="responses.jsonl"):
+        run("--resume")
+    assert len(client.calls) == 15
 
 
-def test_first_resume_without_cache_publishes_once_without_credentials(job, monkeypatch):
+@pytest.mark.parametrize("stage", ["before_aggregation", "last_slot"])
+def test_first_resume_without_cache_publishes_once_without_credentials(job, monkeypatch, stage):
     run, root, client = job
-    result = run()
-    manifest = io_utils.load_json(root / "manifest.json")
-    manifest.pop("postprocessing")
-    io_utils.atomic_write_json(root / "manifest.json", manifest)
+    with monkeypatch.context() as stop:
+        if stage == "before_aggregation":
+            stop.setattr(consensus, "aggregate_records", Mock(side_effect=OSError("stop")))
+        else:
+            client.fail = {15}
+            stop.setattr(ask_qwen, "atomic_write_jsonl", Mock(side_effect=OSError("stop")))
+        with pytest.raises(OSError):
+            run()
+    with pytest.raises(ValueError):
+        annotation_source(root / "selected/decisions.jsonl")
     monkeypatch.setattr(ask_qwen, "require_credentials", lambda *_: pytest.fail("online"))
-    parse = spy(monkeypatch, parse_answers, "parse_raw_records")
-    assert run("--resume") == run("--resume") == result
-    assert parse.call_count == 1 and len(client.calls) == 15
+    assert run("--resume")["formal"] == 3
+    assert len(client.calls) == 15
 
 
 def test_failed_publication_recovers_without_resampling(job, monkeypatch):
@@ -654,9 +782,9 @@ def test_failed_publication_recovers_without_resampling(job, monkeypatch):
         stop.setattr(selection, "write_selection_outputs", Mock(side_effect=OSError("disk failure")))
         with pytest.raises(OSError, match="disk failure"):
             run("--resume")
-    assert len(client.calls) == 20
+    assert len(client.calls) == 18
     assert run("--resume")["formal"] == 3
-    assert len(client.calls) == 20
+    assert len(client.calls) == 18
     assert io_utils.read_jsonl(root / "selected/decisions.jsonl")[0]["status"] == "accepted"
 
 
@@ -679,11 +807,11 @@ def test_template_is_checked_only_at_load(job, tmp_path, monkeypatch):
 def test_vote_threshold_requires_exact_integer(value):
     config = load_config(ROOT / "config/self_annotator_qwen.json")
     config["aggregation"]["min_valid_samples"] = value
-    with pytest.raises(ValueError, match="exactly 3"):
+    with pytest.raises(ValueError, match="min_valid_samples"):
         ask_qwen.validate_config(config)
 
 
-def test_raw_metadata_is_optional_for_resume_and_reaggregation(job, tmp_path):
+def test_raw_metadata_is_bound_for_resume_and_reaggregation(job, tmp_path):
     from self_annotator.reaggregate import reaggregate_run
     run, root, client = job
     run()
@@ -695,10 +823,10 @@ def test_raw_metadata_is_optional_for_resume_and_reaggregation(job, tmp_path):
         rows[2].pop(key)
     io_utils.atomic_write_jsonl(path, rows)
 
-    assert run("--resume")["records"] == 3
-    result = reaggregate_run(source_root=root, run_id="regroup",
-                             config=io_utils.load_json(tmp_path / "config.json"))
-    assert result["summary"]["parsed_samples"] == 15
+    with pytest.raises(ValueError, match="responses.jsonl"):
+        run("--resume")
+    with pytest.raises(ValueError, match="responses.jsonl"):
+        reaggregate_run(source_root=root, run_id="regroup", config=load_config(tmp_path / "config.json"))
     assert io_utils.read_jsonl(path) == rows
     assert len(client.calls) == 15
 
@@ -724,7 +852,7 @@ def test_mixed_raw_is_rejected_by_all_readers(job, tmp_path, field):
     with pytest.raises(ValueError):
         run("--resume")
     with pytest.raises(ValueError):
-        reaggregate_run(source_root=root, run_id="regroup", config=io_utils.load_json(config))
+        reaggregate_run(source_root=root, run_id="regroup", config=load_config(config))
     assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     assert not (root.parent / "regroup").exists()
     assert len(client.calls) == 15
@@ -737,11 +865,8 @@ def test_raw_reader_rejects_another_run(job):
     target = root / "parsed/samples.jsonl"
     before = target.stat().st_mtime_ns
     with pytest.raises(ValueError):
-        ask_qwen.load_latest_query_records(
-            root.parent / "other/raw/responses.jsonl",
-            io_utils.load_json(root / "manifest.json"),
-            io_utils.load_json(root / "prompts/records.json"),
-        )
+        records.AttemptLog(root.parent / "other", io_utils.load_json(root / "manifest.json"),
+                           io_utils.load_json(root / "prompts/records.json")).replay()
     assert target.stat().st_mtime_ns == before
 
 
@@ -754,7 +879,7 @@ def test_same_size_raw_swap_does_not_bypass_resume_cache(job):
     assert data != path.read_bytes()
     path.write_bytes(data)
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    with pytest.raises(ValueError, match="Raw answer"):
+    with pytest.raises(ValueError, match="responses.jsonl"):
         run("--resume")
     assert len(client.calls) == 15
 
@@ -767,15 +892,15 @@ def test_reaggregate_does_not_publish_truncated_results(job, tmp_path):
     io_utils.atomic_write_jsonl(raw, io_utils.read_jsonl(raw)[:-1])
     parsed = root / "parsed/samples.jsonl"
     before = parsed.read_bytes()
-    with pytest.raises(ValueError, match="Missing raw answers"):
+    with pytest.raises(ValueError, match="responses.jsonl"):
         reaggregate_run(source_root=root, run_id="truncated-replay",
-                        config=io_utils.load_json(tmp_path / "config.json"))
+                        config=load_config(tmp_path / "config.json"))
     assert parsed.read_bytes() == before
     assert not (root.parent / "truncated-replay").exists()
 
 
 @pytest.mark.parametrize("replacement", ["null", "sentence", "same_size", "boolean"])
-def test_formal_annotations_are_bound_to_decisions_and_repaired_offline(job, tmp_path, replacement):
+def test_formal_annotations_are_bound_to_decisions_and_reject_tampering(job, tmp_path, replacement):
     run, root, client = job
     run()
     path = root / "selected/annotations.json"
@@ -797,11 +922,11 @@ def test_formal_annotations_are_bound_to_decisions_and_repaired_offline(job, tmp
         manifest = io_utils.load_json(root / "manifest.json")
         manifest["annotations_sha256"] = io_utils.sha256_file(path)
         io_utils.atomic_write_json(root / "manifest.json", manifest)
-        with pytest.raises(ValueError, match="selected decisions"):
+        with pytest.raises(ValueError, match="cache differs"):
             validate(tmp_path / "config.json", "trial")
-    run("--resume")
-    assert len(client.calls) == 15 and path.read_bytes() == original
-    assert validate(tmp_path / "config.json", "trial")["status"] == "valid"
+    with pytest.raises(ValueError):
+        run("--resume")
+    assert len(client.calls) == 15 and path.read_bytes() != original
 
 
 @pytest.mark.parametrize("key", ARTIFACTS)
@@ -815,9 +940,11 @@ def test_resume_checks_every_cached_publication(job, tmp_path, key, damage):
     if damage == "wrong":
         manifest[key] = "0" * 64
     io_utils.atomic_write_json(path, manifest)
-    assert run("--resume") == expected
-    assert io_utils.load_json(path)[key] == digest and len(client.calls) == 15
-    assert validate(tmp_path / "config.json", "trial") == expected
+    with pytest.raises(ValueError):
+        run("--resume")
+    assert io_utils.load_json(path) == manifest and len(client.calls) == 15
+    with pytest.raises(ValueError):
+        validate(tmp_path / "config.json", "trial")
 
 
 def test_internal_submodules_expose_no_standalone_cli():
@@ -837,15 +964,15 @@ def test_changed_consensus_is_detected_by_validator(job, tmp_path):
     manifest = io_utils.load_json(root / "manifest.json")
     manifest["consensus_sha256"] = io_utils.sha256_file(path)
     io_utils.atomic_write_json(root / "manifest.json", manifest)
-    with pytest.raises(ValueError, match="consensus"):
+    with pytest.raises(ValueError, match="cache differs"):
         validate(cfg, "trial")
 
 
 @pytest.mark.parametrize("tail_kind", ["torn_json", "torn_utf8", "no_newline"])
 def test_torn_tail_raw_log_recovers_and_committed_corruption_fails(job, monkeypatch, tail_kind):
     run, root, client = job
-    raw = root / "raw/responses.jsonl"
-    append = ask_qwen.append_jsonl
+    raw = root / "raw/sample_attempts.jsonl"
+    append = records.append_jsonl
 
     def crash(path, row):
         if row["idx"] == 1:
@@ -862,12 +989,16 @@ def test_torn_tail_raw_log_recovers_and_committed_corruption_fails(job, monkeypa
         append(path, row)
 
     with monkeypatch.context() as patch_ctx:
-        patch_ctx.setattr(ask_qwen, "append_jsonl", crash)
+        patch_ctx.setattr(records, "append_jsonl", crash)
         with pytest.raises(OSError, match="power loss"):
             run()
+    before = raw.read_bytes()
+    assert run("--resume", "--validate-only")["status"] == "validated"
+    assert raw.read_bytes() == before
     assert run("--resume")["formal"] == 3
     assert raw.read_bytes().endswith(b"\n")
-    assert sorted(r["idx"] for r in io_utils.read_jsonl(raw)) == [1, 2, 3]
+    assert len(io_utils.read_jsonl(raw)) == 15
+    assert len(client.calls) == (15 if tail_kind == "no_newline" else 16)
 
     with raw.open("ab") as stream:
         stream.write(b'{"idx":\n')
@@ -920,3 +1051,166 @@ def test_failed_initial_snapshot_write_leaves_no_deadlocked_directory(job, monke
     with pytest.raises(OSError, match="initial snapshot write failed"):
         run(run_id="atomic-init")
     assert not (root.parent / "atomic-init").exists()
+
+
+def test_slot_retries_preserve_success_and_parse_failure(job):
+    run, root, client = job
+    client.fail = {2, 4, 7}
+    chat = client.chat
+
+    def answer(*args, **kwargs):
+        response = chat(*args, **kwargs)
+        if len(client.calls) == 3:
+            response["content"] = "invalid"
+        return response
+
+    client.chat = answer
+    run("--limit", "1")
+    raw = root / "raw/responses.jsonl"
+    original = io_utils.read_jsonl(raw)[0]["samples"]
+    run("--resume")
+    run("--resume")
+    run("--resume")
+    attempts = io_utils.read_jsonl(root / "raw/sample_attempts.jsonl")
+    assert [a["sample_index"] for a in attempts] == [0, 1, 2, 3, 4, 1, 3, 3]
+    assert len(client.calls) == 8
+    latest = io_utils.read_jsonl(raw)[0]["samples"]
+    assert all(latest[i] == original[i] for i in (0, 2, 4))
+    assert io_utils.read_jsonl(root / "selected/decisions.jsonl")[0]["existence_consensus"]["valid_votes"] == 4
+    summary = io_utils.load_json(root / "manifest.json")["summary"]
+    assert (summary["total_calls"], summary["committed_calls"], summary["retry_calls"]) == (5, 8, 3)
+
+
+@pytest.mark.parametrize("damage", ["duplicate", "skip", "regress", "replace_success"])
+def test_illegal_attempt_never_repaired(job, damage):
+    from common.run_contract import bind_checkpoint
+    run, root, client = job
+    client.fail = {2}
+    run("--limit", "1")
+    log = root / "raw/sample_attempts.jsonl"
+    rows = io_utils.read_jsonl(log)
+    item = rows[1].copy()
+    if damage == "duplicate":
+        rows.append(item)
+    elif damage == "regress":
+        rows.pop()
+    else:
+        if damage == "skip":
+            item["attempt_no"] += 2
+        else:
+            item["sample_index"] = item["sample"]["sample_index"] = 0
+        item.pop("checkpoint_sha256")
+        rows[1] = bind_checkpoint(item, io_utils.load_json(root / "manifest.json")["config_sha256"],
+                                  "self_annotation")
+    io_utils.atomic_write_jsonl(log, rows)
+    original = log.read_bytes()
+    with pytest.raises(ValueError):
+        run("--validate-only")
+    with pytest.raises(ValueError):
+        run("--resume")
+    assert log.read_bytes() == original and len(client.calls) == 5
+
+
+def test_t19_t25_derived_repairs_only_missing_projections_without_parent(job, tmp_path, monkeypatch):
+    from self_annotator import reaggregate
+    from self_annotator.reaggregate import reaggregate_run, repair_derived
+    run, root, client = job
+    config_path = tmp_path / "config.json"
+    run()
+    manifest = reaggregate_run(source_root=root, run_id="derived", config=load_config(config_path))
+    parent = root.parent
+    derived = parent / "derived"
+    original = (derived/"manifest.json").read_bytes()
+    root.rename(parent/"archived")
+    for name in ("aggregated/consensus.jsonl", "aggregated/aggregation_audit.jsonl",
+                 "aggregated/uncertainty_audit.jsonl", "selected/decisions.jsonl",
+                 "selected/annotations.json", "selected/summary.json"):
+        (derived/name).unlink()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        validate(config_path, "derived")
+    checks = spy(monkeypatch, reaggregate, "check_artifact")
+    independent = spy(monkeypatch, validator, "aggregate_records")
+    assert repair_derived(config_path=config_path, run_id="derived")["formal"] == 3
+    assert [c.args[0] for c in checks.call_args_list].count(derived / "parsed/samples.jsonl") == 1
+    independent.assert_called_once()
+    assert (derived/"manifest.json").read_bytes() == original
+    for key, name in ARTIFACTS.items():
+        assert io_utils.sha256_file(derived/name) == manifest[key]
+    with pytest.raises((ValueError, FileNotFoundError)):
+        run("--resume", run_id="derived")
+    (derived/"parsed/samples.jsonl").unlink()
+    with pytest.raises(ValueError, match="samples.jsonl"):
+        repair_derived(config_path=config_path, run_id="derived")
+    assert len(client.calls) == 15
+
+
+@pytest.mark.parametrize("corrupt", ["parsed/samples.jsonl", "selected/decisions.jsonl"])
+def test_s17_derived_repair_refuses_damage_before_writing_missing_files(job, tmp_path, corrupt):
+    from self_annotator.reaggregate import reaggregate_run, repair_derived
+
+    run, root, client = job
+    run()
+    config_path = tmp_path / "config.json"
+    reaggregate_run(source_root=root, run_id="derived", config=load_config(config_path))
+    derived = root.parent / "derived"
+    (derived / "aggregated/consensus.jsonl").rename(tmp_path / "missing.jsonl")
+    (derived / corrupt).write_text("{}\n", encoding="utf-8")
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in derived.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match=Path(corrupt).name):
+        repair_derived(config_path=config_path, run_id="derived")
+    assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in derived.rglob("*") if p.is_file()}
+    assert len(client.calls) == 15
+
+
+def test_t18_partial_selection_is_never_published_or_resampled(job, monkeypatch, tmp_path):
+    run, root, client = job
+    with monkeypatch.context() as patch:
+        patch.setattr(selection, "atomic_write_jsonl", Mock(side_effect=OSError("selection interrupted")))
+        with pytest.raises(OSError, match="selection interrupted"):
+            run()
+    assert (root/"selected/annotations.json").exists()
+    assert io_utils.load_json(root/"manifest.json")["publication_status"] == "postprocessing"
+    raw = root / "raw/responses.jsonl"
+    original = raw.read_bytes()
+    raw.write_bytes(original.replace(b"trial", b"other", 1))
+    with pytest.raises(ValueError, match="responses.jsonl"):
+        run("--resume", "--validate-only")
+    raw.write_bytes(original)
+    assert run("--validate-only") == {"status": "validated", "records": 3}
+    assert not (root/"selected/decisions.jsonl").exists()
+    with pytest.raises(ValueError):
+        annotation_source(root / "selected/decisions.jsonl")
+    monkeypatch.setattr(ask_qwen, "require_credentials", lambda *_: pytest.fail("online"))
+    assert run("--resume") == validate(tmp_path/"config.json", "trial")
+    assert len(client.calls) == 15
+
+
+@pytest.mark.parametrize("layer", ["profile", "defaults"])
+@pytest.mark.parametrize("text,error", [('[]', TypeError), ('{"model": {}, "model": {}}', ValueError)])
+def test_s14_reject_invalid_profile_or_defaults_before_run(job, tmp_path, layer, text, error):
+    run, root, client = job
+    path = tmp_path / "config.json"
+    if layer == "defaults":
+        io_utils.atomic_write_json(path, {"defaults": "defaults.json"})
+        path = tmp_path / "defaults.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(error, match="configuration"):
+        run("--validate-only")
+    assert not root.exists() and not client.calls
+
+
+@pytest.mark.parametrize("layer", ["profile", "defaults"])
+@pytest.mark.parametrize("key", ["aggregation", "aggregation_sha256", "consensus_schema"])
+def test_t32_profiles_cannot_override_consensus(job, tmp_path, key, layer):
+    run, root, client = job
+    path = tmp_path/"config.json"
+    model = io_utils.load_json(path)
+    if layer == "defaults":
+        io_utils.atomic_write_json(tmp_path/"defaults.json", {key: {}})
+        model["defaults"] = "defaults.json"
+    else:
+        model[key] = {}
+    io_utils.atomic_write_json(path, model)
+    with pytest.raises(ValueError, match="consensus.json"):
+        run("--validate-only")
+    assert not root.exists() and not client.calls

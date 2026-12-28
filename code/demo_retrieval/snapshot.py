@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from common.run_contract import RUN_SCHEMA
+from common.provenance import check_origin
+from common.io_utils import sha256_file, sha256_json, require
 from common.io_utils import atomic_write_json, load_json, utc_now
 from demo_retrieval.core import (
     CLOSE_TAG, OPEN_TAG, load_sentences, retrieve, validate_pseudo_annotation,
@@ -48,7 +50,10 @@ def save_snapshot(
                         examples=params["examples"]) for query in inputs["queries"]]
     selected_ids = {item["idx"] for record in records for item in record["demonstrations"]}
     vectors = {str(idx): list(inputs["demo_vectors"][idx]) for idx in sorted(selected_ids)}
+    check_origin(inputs["annotation"])
     stable_manifest = {
+        "annotation": inputs["annotation"], "queries_sha256": sha256_json(inputs["queries"]),
+
         "schema_version": RUN_SCHEMA, "mode": "retrieval",
         "ranking_version": metadata["ranking_version"],
         "parameters": {**params, "tie_break": metadata["tie_break"]},
@@ -61,7 +66,8 @@ def save_snapshot(
     root.mkdir(parents=True, exist_ok=False)
     atomic_write_json(root / "records.json", records)
     atomic_write_json(root / "selected_vectors.json", vectors)
-    manifest = {**stable_manifest, "created_at": utc_now()}
+    stable_manifest["contents"] = {name: sha256_file(root / name) for name in FILES[1:]}
+    manifest = {**stable_manifest, "created_at": utc_now(), "identity": sha256_json(stable_manifest)}
     atomic_write_json(root / "manifest.json", manifest)
     return manifest
 
@@ -100,7 +106,17 @@ def load_snapshot(
         raise ValueError("Retrieval snapshot has invalid ranking parameters")
     params = effective_parameters(neighbors=neighbors, examples=examples,
                                   ranking_rule=ranking_rule, saved=saved)
+    metadata = ranking_metadata(params["ranking_rule"])
+    check_origin(manifest.get("annotation"))
+    require(manifest.get("ranking_version") == metadata["ranking_version"]
+            and saved.get("tie_break") == metadata["tie_break"], "Invalid retrieval ranking version or order")
+    require(manifest.get("contents") == {name: sha256_file(root / name) for name in FILES[1:]},
+            "Retrieval snapshot contents differ")
     queries = load_sentences(test_set)
+    require(manifest.get("queries_sha256") == sha256_json(queries), "Retrieval snapshot query differs")
+    require(manifest.get("identity") == sha256_json({
+        k: v for k, v in manifest.items() if k not in ("created_at", "identity")
+    }), "Retrieval snapshot metadata differs")
     records = load_json(root / "records.json")
     if not isinstance(records, list) or not queries or len(records) != len(queries):
         raise ValueError("Retrieval snapshot query count differs from test set")

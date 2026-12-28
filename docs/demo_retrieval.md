@@ -14,7 +14,7 @@
 
 程序按两个 JSON 的文件名在 `output/context_embeddings/` 查找同名 PKL，也可用 `--demo-embeddings` 和 `--query-embeddings` 指定。向量键须覆盖各自数据集的全部编号且无多余项，向量维度须一致。PKL 不含原句，修改原文后应重新生成向量。参见[句子向量化](../README.md#句子向量化)。
 
-只让 `accepted` 和 `negative` 进入示例池。复用历史决策时，[输入校验](../code/demo_retrieval/core.py)检查原文、跨度和所选评分规则需要的字段。程序不会根据自标注文件摘要或模型配置判断决策与审计是否来自同一批采样。
+只让 `accepted` 和 `negative` 进入示例池。[输入校验](../code/demo_retrieval/core.py)要求同协议 `published` 清单，校验配置、输入、选中范围和原文、决策摘要及数据集身份。两种集合评分还校验实际读取的审计文件与 `audit_sha256` 一致，核对原始采样位置及跨度标签证据。指定其他路径也执行同样检查。
 
 ## 排序与伪标注
 
@@ -60,3 +60,5 @@ python .\code\trf_inference\preview.py --run-id trf-preview @shared `
 | `selected_vectors.json` | 向量键与入选示例编号的并集一致，每个向量维度正确、数值有限且已归一化 |
 
 使用 `--retrieval-input` 时仍需提供 `--test-set`，不能混传示例集、决策、句向量或审计文件。省略的检索参数沿用快照值，显式传入冲突值会报错。程序先核对完整查询集，再应用 `--limit`。复用时直接沿用入选顺序，若要重新评分或更换示例，请新建快照。
+
+快照冻结查询、上游共识身份、排序版本、同分规则以及 `records.json`、`selected_vectors.json` 的内容摘要。替换任一文件或混入旧产物会被拒绝。直接检索和快照检索保留相同的自标注来源字段，基线将其写入 `settings.upstream`。新建、预览和续跑均检查来源，续跑复用冻结提示词。当前模板的文字变动仅影响新运行。

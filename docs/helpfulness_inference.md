@@ -103,7 +103,7 @@ generation.max_retries=5
 python .\code\embedding\embed_sentences.py --input data/raw/skill_sentences.json
 ```
 
-- **自标注决策。** [自我标注器](self_annotator.md)需为示例集的每个 `idx` 生成一条决策，原句须逐字符一致。公共检索不核对自标注清单版本、模型配置、服务商、记录数、数据集标识、记录标识或文件摘要。`selected/annotations.json` 缺少完整决策与投票信息，不能替代 `selected/decisions.jsonl`。
+- **自标注决策。** [自我标注器](self_annotator.md)为示例集的每个 `idx` 提供对应原句和完整决策。检查同协议发布清单、配置与输入身份、选中范围、决策文件及实际使用的审计文件摘要。正式标注集不能替代 `selected/decisions.jsonl`。直接检索和快照检索保留相同的自标注来源字段，基线将其写入 `settings.upstream`。新建、预览和续跑均检查来源，续跑复用冻结提示词。当前模板的文字变动仅影响新运行。
 - **句子向量。** [向量化脚本](../code/embedding/context_embedding.py)使用 `qwen3.7-text-embedding`，每批最多 20 条，每条 1,536 维，需要 DashScope 凭据。默认按 JSON 文件名查找同名 PKL。使用独立测试集时，还需为它生成对应的句向量。
 - **内容变更。** PKL 只保存 `idx` 到向量的映射。即使句子内容改变，只要文件名和编号不变，键检查仍可能通过。此时应重新生成向量，需保留旧文件时用 `--output` 指定新路径。
 
@@ -175,7 +175,7 @@ f_{F1}(A,F)=\frac{2|A\cap F|}{|A|+|F|},\qquad
 f_J(A,F)=\frac{|A\cap F|}{|A\cup F|}
 $$
 
-例如，5 次自标注中有 3 次与最终集合完全一致、2 次请求失败，两项均分都是 1。若另一条示例有 4 次有效回答且均分也为 1，它会排在前面。复用旧快照会保留当时的示例顺序。要应用新规则，请直接检索或新建快照。
+例如，5 次自标注中有 3 次与最终集合完全一致、2 次请求失败，两项均分都是 1。若另一条示例有 4 次有效回答且均分也为 1，它会排在前面。复用校验通过的同协议快照会保留当时的示例顺序。要应用新规则，请直接检索或新建快照。
 
 以归档查询 `idx=1` 的第 7 条近邻 `idx=100` 为例。它的 5 次自标注全部有效，3 次 F1 为 1，2 次为 2/3，所以 `span_f1 = (3 + 2 × 2/3) / 5 ≈ 0.8667`。第 8 条近邻的相似度略低，但每次自标注都与最终集合一致，重排后进入了前 16 条。
 
@@ -260,7 +260,7 @@ never in a key. Check the keys and IDs silently before sending.
 
 **计词与失败处理。** 连续空格、制表符和换行均作分隔，`problem-solving` 计 1 词。恰好 16 词通过。任一条达到 17 词，整份评分记为 `format_error`，不进入 Stage 3。错误信息包含 `example_id`、上限和实际词数。`attempts.jsonl` 保留原始回答，程序不截断理由。基线续跑从该句的 Stage 1 重试。
 
-**历史兼容。** [core.py](../code/helpfulness_inference/core.py) 的 `MAX_REASON_WORDS` 同时用于提示词和校验。新基线在 `prompts/records.json` 的每条记录中保存 `max_reason_words=16`。读取或续跑旧快照时，若记录没有该字段，理由仍须为非空字符串，沿用当时不强制计词的规则。编号、分数和字段校验保持不变。
+**冻结结构。** [core.py](../code/helpfulness_inference/core.py) 要求 `max_reason_words=16`，核对示例映射和 Stage 2 的输出要求。只检查任务区域，示例内容中出现类似字样不影响判断。
 
 #### Output
 
@@ -303,7 +303,7 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 
 </details>
 
-**旧快照续跑。** 若旧模板仍含评分占位符，程序对待执行的句子按当前模板生成 U3，保留旧快照和已完成记录。需要统一比较新提示词的效果时，请使用新的 Run ID。
+**恢复。** 基线与多次采样共用结构校验。预览、续跑或离线读取时拒绝缺失字段、旧评分占位符和不合规的三段任务。模板更新后仍使用原快照。
 
 #### Output
 

@@ -13,9 +13,11 @@ if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
 from self_annotator.config import load_config  # noqa: E402
+from common.consensus.config import consensus_scope  # noqa: E402
+from common.run_contract import require_run  # noqa: E402
 from common.io_utils import (  # noqa: E402
     SelfAnnotationRunPaths, atomic_write_json, atomic_write_jsonl, build_self_annotation_run_paths,
-    load_json, read_jsonl, resolve_project_path, sha256_file, sha256_json,
+    load_json, read_jsonl, resolve_project_path, sha256_file, sha256_json, utc_now,
 )
 from self_annotator import ask_qwen, consensus, parse_answers, selection  # noqa: E402
 from self_annotator.generate_prompts import (  # noqa: E402
@@ -23,8 +25,8 @@ from self_annotator.generate_prompts import (  # noqa: E402
     load_prompt_template,
     validate_records,
 )
-from self_annotator.records import ARTIFACTS, frozen_records  # noqa: E402
-from self_annotator.validator import validate_outputs  # noqa: E402
+from self_annotator.records import ARTIFACTS, AttemptLog, verify_publication  # noqa: E402
+from self_annotator.validator import _validate_artifacts, _validate_files  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -46,14 +48,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def _file_stamps(paths: SelfAnnotationRunPaths) -> dict:
     """Identify cached projections and verify the source log even after a same-size replacement."""
     stamps = {}
-    for name in ("raw/responses.jsonl", "aggregated/aggregation_audit.jsonl", *ARTIFACTS.values()):
+    for name in ("raw/responses.jsonl", "raw/sample_attempts.jsonl", "selected/summary.json",
+                 *ARTIFACTS.values()):
         path = paths.root / name
         if path.is_file():
             stamps[name] = sha256_file(path)
-    summary_path = paths.selected / "summary.json"
-    if summary_path.is_file():
-        stat = summary_path.stat()
-        stamps["selected/summary.json"] = [stat.st_size, stat.st_mtime_ns]
     return stamps
 
 
@@ -67,12 +66,7 @@ def _merge(path, fresh, changed, indexes):
     return sorted(fresh, key=lambda row: (row["idx"], row.get("sample_index", 0)))
 
 
-def _aggregation_cache_current(cache):
-    return (cache.get("vote_basis") == consensus.VOTE_BASIS
-            and cache.get("aggregation_output_version") == consensus.AGGREGATION_OUTPUT_VERSION)
-
-
-def _publish(paths, manifest, latest, cache, stamps, sampled=None):
+def _publish(paths, manifest, latest, cache, stamps):
     # Publish the cache last. A crash during any earlier write leaves that file stale.
     saved = cache.get("files", {})
 
@@ -80,41 +74,22 @@ def _publish(paths, manifest, latest, cache, stamps, sampled=None):
         return all(name in stamps and stamps[name] == saved.get(name) for name in names)
 
     old = cache.get("responses", {})
-    if latest is None:
-        # A missing projection does not invalidate the raw stage.
-        fingerprints = old
-        indexes = {int(idx) for idx in old}
-        changed = set()
-    else:
-        indexes = set(latest)
-        # Only the rows just appended can differ when the previous log was intact.
-        # After an interrupted run, compare the latest raw rows against the last publication.
-        candidates = sampled if current("raw/responses.jsonl") else indexes
-        fingerprints = old.copy()
-        changed = set()
-        for idx in candidates:
-            digest = sha256_json(latest[idx])
-            if digest != old.get(str(idx)):
-                changed.add(idx)
-                fingerprints[str(idx)] = digest
+    indexes = set(latest)
+    fingerprints = {str(i): sha256_json(latest[i]) for i in indexes}
+    changed = {i for i in indexes if fingerprints[str(i)] != old.get(str(i))}
     parsed_path = paths.parsed / "samples.jsonl"
     consensus_path = paths.aggregated / "consensus.jsonl"
-    parsed = decisions = None
+    parsed = decisions = projections = None
 
     parse_all = not current("parsed/samples.jsonl")
     if changed or parse_all:
-        if latest is None:
-            latest, _ = ask_qwen.load_latest_query_records(
-                paths.raw / "responses.jsonl", manifest, frozen_records(paths.root, manifest),
-            )
         dirty = indexes if parse_all else changed
         fresh = parse_answers.parse_raw_records([latest[idx] for idx in sorted(dirty)])
         parsed = _merge(parsed_path, fresh, dirty, indexes)
         atomic_write_jsonl(parsed_path, parsed)
 
-    # Never merge new rows into a previous layout. Parsed answers can still be reused.
-    rebuild_decisions = not _aggregation_cache_current(cache)
-    aggregate_all = rebuild_decisions or not current(
+    settings = manifest["settings"]
+    aggregate_all = not current(
         "aggregated/consensus.jsonl", "aggregated/aggregation_audit.jsonl",
         "aggregated/uncertainty_audit.jsonl",
     )
@@ -129,10 +104,10 @@ def _publish(paths, manifest, latest, cache, stamps, sampled=None):
             _merge(paths.aggregated / name, rows, dirty, indexes)
             for name, rows in zip(("consensus.jsonl", "aggregation_audit.jsonl", "uncertainty_audit.jsonl"), fresh)
         )
-        consensus.write_aggregation_outputs(paths.aggregated, decisions, audit, uncertainty)
+        projections = decisions, audit, uncertainty
+        consensus.write_aggregation_outputs(paths.aggregated, *projections)
 
-    select_all = rebuild_decisions or not current("selected/decisions.jsonl", "selected/annotations.json")
-    settings = manifest["settings"]
+    select_all = not current("selected/decisions.jsonl", "selected/annotations.json")
     if changed or select_all:
         dirty = indexes if select_all else changed
         if decisions is None:
@@ -154,23 +129,31 @@ def _publish(paths, manifest, latest, cache, stamps, sampled=None):
 
     files = _file_stamps(paths)
     hashes = {key: files[name] for key, name in ARTIFACTS.items()}
-    if changed or select_all or any(manifest.get(k) != v for k, v in hashes.items()):
-        manifest.update(hashes)
-        result = validate_outputs(paths, manifest)
-    else:
-        result = cache["result"]
+    if manifest["publication_status"] == "published" and any(
+            manifest.get(key) != digest for key, digest in hashes.items()):
+        raise ValueError("Reconstruction differs from published hashes")
+    failed = any(row["status"] != "complete" for row in latest.values())
+    manifest.update(hashes, publication_status="published", completed_at=utc_now(),
+                    status="completed_with_errors" if failed else "completed")
+    # The cache includes this result, so verify the complete publication after attaching it.
+    require_run(manifest, "self_annotation")
+    result = _validate_artifacts(paths, manifest, expected_aggregation=projections, publishing=True)
     manifest["postprocessing"] = {
         "parser_version": parse_answers.PARSER_VERSION,
         "vote_basis": consensus.VOTE_BASIS,
+        "aggregation_sha256": settings["aggregation_sha256"],
         "aggregation_output_version": consensus.AGGREGATION_OUTPUT_VERSION,
         "responses": fingerprints,
         "files": files,
         "result": result,
     }
+    manifest["cache_sha256"] = sha256_json(manifest["postprocessing"])
+    verify_publication(manifest)
     atomic_write_json(paths.manifest, manifest)
     return result
 
 
+@consensus_scope()
 def run(args: argparse.Namespace) -> dict[str, object]:
     import shutil
 
@@ -182,17 +165,18 @@ def run(args: argparse.Namespace) -> dict[str, object]:
     if args.limit is not None and args.limit < 0:
         raise ValueError("--limit must be non-negative")
     config = ask_qwen.RuntimeConfig(value)
-    if not args.resume or args.validate_only:
-        template = load_prompt_template(resolve_project_path(PROJECT_ROOT, config["prompt"]["template"]))
-    if args.validate_only:
-        records = validate_records(load_json(input_path))[:args.limit]
-        return {"status": "validated", "records": len(records), "input": str(input_path)}
-
     paths = build_self_annotation_run_paths(PROJECT_ROOT, config["output"], args.run_id)
+    if not args.resume:
+        template = load_prompt_template(resolve_project_path(PROJECT_ROOT, config["prompt"]["template"]))
+    if args.validate_only and not (args.resume or paths.root.exists()):
+        records = validate_records(load_json(input_path))[:args.limit]
+        return {"status": "validated", "records": len(records)}
+
+    journal = None
     prompt_path = paths.prompts / "records.json"
     previous = None
     cache, stamps = {}, {}
-    if args.resume:
+    if args.resume or args.validate_only:
         if not paths.manifest.is_file():
             raise FileNotFoundError(f"Cannot resume without manifest: {paths.manifest}")
         if not prompt_path.is_file():
@@ -210,26 +194,23 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         )
         previous = ask_qwen.load_resume_manifest(paths, settings, config, raw_manifest=raw_manifest)
         ask_qwen.validate_source_alignment(input_path, prompts, effective_limit)
+        phase = previous["publication_status"]
+        if args.validate_only and phase == "published":
+            _validate_files(paths, previous, prompts=prompts)
+            return {"status": "validated", "records": len(prompts)}
         cache = previous.get("postprocessing", {})
-        if (not isinstance(cache, dict) or cache.get("parser_version") != parse_answers.PARSER_VERSION
-                or not isinstance(cache.get("files"), dict) or not isinstance(cache.get("responses"), dict)
-                or not isinstance(cache.get("result"), dict)
-                or len(cache["responses"]) != settings["selected_count"]
-                or "raw/responses.jsonl" not in cache["files"]
-                or any(name not in cache["files"] for name in ARTIFACTS.values())
-                or cache["result"].get("decisions_sha256") != cache["files"]["selected/decisions.jsonl"]):
-            cache = {}
+        journal = AttemptLog(paths.root, previous, prompts).replay(repair=not args.validate_only)
+        if args.validate_only:
+            return {"status": "validated", "records": len(prompts)}
         stamps = _file_stamps(paths)
-        if previous["status"] == "completed" and cache:
-            # Earlier runs tracked three optional reports. Ignore their stamps on resume.
-            saved = cache["files"].copy()
-            for stage in ("raw", "parsed", "aggregated"):
-                saved.pop(f"{stage}/summary.json", None)
-            if (_aggregation_cache_current(cache) and saved == stamps
-                    and all(previous.get(k) == stamps[name] for k, name in ARTIFACTS.items())):
-                return cache["result"]
-            if saved.get("raw/responses.jsonl") == stamps.get("raw/responses.jsonl"):
-                return _publish(paths, previous, None, cache, stamps)
+        if phase == "published":
+            expected = cache["files"]
+            if any(expected.get(name) != digest for name, digest in stamps.items()):
+                raise ValueError("File differs from the published run")
+            if not any(journal.pending()):
+                if expected == stamps:
+                    return cache["result"]
+                return _publish(paths, previous, journal.records(), cache, stamps)
     else:
         if paths.root.exists():
             raise FileExistsError(f"Run directory already exists: {paths.root}. Use --resume or another run-id.")
@@ -253,11 +234,11 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             shutil.rmtree(paths.root, ignore_errors=True)
             raise
 
-    manifest, latest, sampled = ask_qwen.sample_run(
-        paths, config, prompts, settings, previous=previous, resumed=args.resume,
-        fail_fast=args.fail_fast, workers=args.workers,
+    manifest, latest = ask_qwen.sample_run(
+        paths, config, prompts, previous=previous, resumed=args.resume,
+        fail_fast=args.fail_fast, workers=args.workers, journal=journal,
     )
-    return _publish(paths, manifest, latest, cache, stamps, sampled)
+    return _publish(paths, manifest, latest, cache, stamps)
 
 
 def main() -> int:

@@ -18,7 +18,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import publish_decisions
+from tests.run_fixtures import publish_decisions, trf_metadata
 from common.run_contract import STAGES
 from common.run_contract import RUN_SCHEMA
 from common.io_utils import read_jsonl, sha256_file  # noqa: E402
@@ -97,7 +97,7 @@ class FakeClient:
         self.call_parameters.append((temperature, max_tokens))
         number = len(self.messages)
         if number == self.fail_at:
-            raise RuntimeError("request failed")
+            raise TimeoutError("request failed")
         return {
             "content": self.responses[number - 1],
             "response_id": f"id-{number}",
@@ -629,10 +629,13 @@ class TrfRunTests(unittest.TestCase):
         write_pickle(root / FIXTURE_PATHS["trf_embeddings"], {
             "sql": [1.0, 0.0], "skill": [0.0, 1.0]
         })
+        trf_metadata(root / FIXTURE_PATHS["trf_input"], root / FIXTURE_PATHS["trf_embeddings"], decision_path)
         cfg = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
         cfg["model"]["name"] = "qwen-test"
         cfg["generation"].update(max_tokens=128, timeout_seconds=1, max_retries=1)
         cfg["provider"]["name"] = "qwen"
+        cfg.pop("aggregation")
+        cfg.pop("consensus_schema")
         write_json(root / "config/self_annotator_qwen.json", cfg)
 
     def test_input_paths_required_and_embedding_match_can_be_overridden(self) -> None:
@@ -991,7 +994,7 @@ class TrfRunTests(unittest.TestCase):
                     if sentence == "SQL":
                         assert released.wait(5)
                     if sentence == "SQL failed":
-                        raise RuntimeError("fake-secret")
+                        raise TimeoutError("fake-secret")
                     if len(messages) > 1:
                         assert sentence in messages[1]["content"]
                     response = {

@@ -205,7 +205,7 @@ Helpfulness 使用自己的六条原始消息，工作区先展示 Helpfulness �
 
 - **对应代码模块：**[trf_interaction](../code/trf_interaction)，使用 `multi_sample` 模式。
 - **运行入口：**[runner.py](../code/trf_interaction/runner.py)，参数为 `--variant multi_sample`，通过 `--samples` 指定采样次数。
-- **核心代码块：**[sampling_runner.py](../code/trf_interaction/sampling_runner.py) 的 `run()` 进入采样流程；[sampling_lifecycle.py](../code/common/sampling_lifecycle.py) 的 `execute_sampling()` 调度独立采样；[AskQwen_trf.py](../code/trf_inference/AskQwen_trf.py) 的 `run_conversation()` 执行单次 Stage 1–3；[voting.py](../code/trf_interaction/voting.py) 的 `vote_samples()` 汇总预测。
+- [公共采样编排](../code/common/sampling.py)调用[采样调度与逐句投影](../code/common/sampling_lifecycle.py)。两个分支各自执行三阶段会话，随后调用[公共共识](../code/common/consensus/aggregation.py)和[完整答案投票](../code/common/sampling_fallback.py)。
 
 **输出目录：**`E:/research/extractor/extractor-1030/output/trf_interaction/<run-id>/multi_sample_all/`
 
@@ -251,21 +251,29 @@ flowchart TB
     OMIT -.-> G
     CN -->|"预测 Pₙ"| G
 
-    G["统计有效回答数 V 并计算跨度共识<br/>共识不足时投票，V 为 0 时检查基线"]
-    G --> F["最终技能抽取结果"]
+    G["按有效人数判断存在性并锁定精确跨度<br/>按直接支持人数预筛，必要时赋权一次"]
+    G --> Q{"原始共识通过？"}
+    Q -- 是 --> F["合法预测，含空答案"]
+    Q -- 否 --> V{"有效回答数大于零？"}
+    V -- 是 --> W["完整答案投票"] --> F
+    V -- 否 --> B{"基线有合法预测？"}
+    B -- 是 --> F
+    B -- 否 --> X["technical_error，保留未覆盖原因"]
+    F --> P["按相同索引发布预测、状态和投票审计"]
+    X --> P
 ```
 
 每条采样链从空对话开始，链内三个阶段依次执行，链间历史相互独立。各采样使用相同的冻结提示词、示例与生成配置，默认 N 为 5，温度为 0.7。图中并列展示独立采样链，默认串行，`-Workers` 大于 1 时可并行执行。
 
-图中省略中间采样链及失败分支；所有 N 个采样位置至少尝试一次后，才统一汇总结果。Stage 3 解析得到每次采样的技能跨度预测，聚合过程无需额外模型调用。
+每句本轮全部位置提交后重新聚合，包含失败位置。补采尚未齐备时保留 `pending`。聚合不请求模型。
 
 TRF 和 Helpfulness 采用以下汇总规则。
 
-1. **跨度共识。** 两个分支与[自我标注器](self_annotator.md#16-存在性投票与跨度共识)共用投票规则。状态为 `complete` 的回答计入 V，包括合法的无技能回答。`V≥3` 时，有技能票、精确跨度、家族和边界支持的门槛为 `ceil(0.6V)`，无技能票门槛为 `ceil(0.8V)`。优先接受精确跨度，再处理剩余重叠家族。字符区间 IoU 达到 0.4 记一张边界支持票，按边界支持票数、平均 IoU、精确票数依次比较。拆分与合并冲突、边界支持不足或完全平票时，家族未解决。
+1. **跨度共识。** [自标注和两条采样分支](self_annotator.md#16-存在性投票与跨度共识)等权判定存在性和精确支持，锁定后按直接支持人数预筛剩余簇。仅需裁决时对全部完整正回答赋权一次。重要冲突或精确权重平票时整句未决。
 2. **完整答案投票。** 仅有 1～2 份有效回答、共识不足、达标家族未解决或最终跨度冲突时，选择最高票完整答案。平票时依次比较与所有有效采样的平均跨度集合 Jaccard、最早 `sample_id`。
 3. **全部采样失败。** `V=0` 时使用已完成且合法的来源基线。没有合法基线则输出 `null` 并标记 `technical_error`。
 
-恢复时跳过成功采样，失败或未执行的采样从 Stage 1 重跑；同一个 sample_id 最多贡献一票。
+恢复只补失败和未执行的位置，按最新证据重算来源、覆盖率及错误数。预测、状态、投票审计的索引一致。完整断点与增量记录能证明本轮终态且源目录已停止写入时，允许离线恢复至新目录。
 
 ### 3.1 提示词结构
 

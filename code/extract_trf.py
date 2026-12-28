@@ -10,10 +10,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from common.consensus.config import consensus_scope
 from common.io_utils import (
     atomic_write_json,
     load_json,
-    read_jsonl,
     resolve_project_path,
     sha256_file,
     validate_run_id,
@@ -91,7 +91,7 @@ def validate_decisions(
                 or type(end) is not int
                 or not isinstance(text, str)
                 or not 0 <= start < end <= len(sentence)
-                or sentence[start:end] != text
+                or not text.strip() or sentence[start:end] != text
             ):
                 raise ValueError(f"Accepted span does not match the sentence for idx={idx}")
             ranges.append((start, end))
@@ -229,6 +229,7 @@ def extract_trfs(
     }
 
 
+@consensus_scope()
 def run(
     input_path: Path,
     decisions_path: Path,
@@ -240,11 +241,14 @@ def run(
 ) -> dict[str, Any]:
     if output_path.resolve() in {input_path.resolve(), decisions_path.resolve()}:
         raise ValueError("Output path must differ from input paths")
-    manifest = load_json(decisions_path.parent.parent / "manifest.json")
-    if manifest.get("status") not in ("completed", "completed_with_errors"):
-        raise ValueError("Expected completed self-annotation decisions")
-    sentences = validate_sources(load_json(input_path))
-    decisions = validate_decisions(read_jsonl(decisions_path), sentences)
+    from self_annotator.records import annotation_source
+    from common.provenance import annotation_origin, check_dataset
+    manifest, rows = annotation_source(decisions_path)
+    origin = annotation_origin(manifest)
+    raw = load_json(input_path)
+    sentences = validate_sources(raw)
+    check_dataset(origin, input_path, raw)
+    decisions = validate_decisions(rows, sentences)
     result = extract_trfs(
         sentences,
         decisions,
@@ -252,7 +256,7 @@ def run(
         num_per_domain=num_per_domain,
         min_positive_documents=min_positive_documents,
     )
-    # Record the files actually used for this extraction, independent of upstream metadata.
+    result["annotation"] = origin
     result["inputs"] = {
         "sentences": str(input_path.resolve()),
         "sentences_sha256": sha256_file(input_path),

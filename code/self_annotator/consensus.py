@@ -1,37 +1,16 @@
-"""Aggregate validated self-annotation and inference samples into span consensus."""
-
-from __future__ import annotations
+"""Adapt five parsed self-annotation samples to the public consensus API."""
 
 from collections import defaultdict
-from itertools import combinations
 from pathlib import Path
 from typing import Any
 
-from common.io_utils import atomic_write_jsonl
-from self_annotator.hard_span_matcher import (
-    hard_match_family,
-    positive_overlap,
-)
-
+from common.consensus import Sample, aggregate_consensus, canonical_prediction
+from common.consensus.config import prepare_aggregation
+from common.io_utils import atomic_write_jsonl, require
 
 EXPECTED_SAMPLE_INDEXES = list(range(5))
 VOTE_BASIS = "valid_votes"
-AGGREGATION_OUTPUT_VERSION = 3
-VOTE_THRESHOLDS = (
-    "min_has_skill_votes", "min_no_skill_votes",
-    "min_exact_candidate_votes", "min_exact_accept_votes",
-    "min_family_candidate_votes", "hard_match_family_votes",
-)
-
-
-def _valid_vote_thresholds(aggregation: dict[str, Any], valid_count: int) -> dict[str, Any]:
-    """Scale the six vote thresholds only after validating all answers."""
-    # Every branch expresses its rates as counts out of five, regardless of N.
-    planned = len(EXPECTED_SAMPLE_INDEXES)
-    return {
-        key: round(aggregation[key] * valid_count / planned, 1)
-        for key in VOTE_THRESHOLDS
-    }
+AGGREGATION_OUTPUT_VERSION = 4
 
 
 def _group_samples(records: list[dict[str, Any]]) -> list[tuple[int, str, list[dict[str, Any]]]]:
@@ -64,345 +43,49 @@ def _group_samples(records: list[dict[str, Any]]) -> list[tuple[int, str, list[d
     return result
 
 
-def _validated_annotation(
-    sample: dict[str, Any], sentence: str, idx: int
-) -> tuple[dict[str, Any] | None, str | None]:
-    if sample.get("request_status") == "failed":
-        return None, str(sample.get("parse_error") or "request_failed")
-    if sample.get("parse_status") not in {"ok", "recovered"}:
-        return None, str(sample.get("parse_error") or "parse_failed")
-    annotation = sample.get("annotation")
-    if not isinstance(annotation, dict):
-        return None, "valid parse status without annotation"
-    has_skill = annotation.get("has_skill")
-    spans = annotation.get("spans")
-    if isinstance(has_skill, bool) or has_skill not in (0, 1):
-        return None, "annotation.has_skill must be 0 or 1"
-    if not isinstance(spans, list):
-        return None, "annotation.spans must be a list"
-    derived_has_skill = 1 if spans else 0
-    if has_skill != derived_has_skill:
-        return None, "annotation.has_skill disagrees with annotation.spans"
-
-    validated: list[dict[str, Any]] = []
-    ranges: set[tuple[int, int]] = set()
-    for position, span in enumerate(spans):
-        if not isinstance(span, dict):
-            return None, f"annotation.spans[{position}] must be an object"
-        text, start, end = span.get("text"), span.get("start"), span.get("end")
-        if not isinstance(text, str) or not text:
-            return None, f"annotation.spans[{position}].text must be non-empty"
-        if any(isinstance(value, bool) or not isinstance(value, int) for value in (start, end)):
-            return None, f"annotation.spans[{position}] offsets must be integers"
-        if start < 0 or end <= start or end > len(sentence):
-            return None, f"annotation.spans[{position}] offsets are out of range"
-        if sentence[start:end] != text:
-            return None, f"annotation.spans[{position}] does not match the sentence"
-        if (start, end) in ranges:
-            return None, f"annotation.spans[{position}] duplicates an exact range"
-        ranges.add((start, end))
-        validated.append(
-            {
-                "label_id": f"span:{idx}:{start}:{end}",
-                "text": text,
-                "start": start,
-                "end": end,
-            }
-        )
-    validated.sort(key=lambda item: (item["start"], item["end"]))
-    for left, right in zip(validated, validated[1:]):
-        if positive_overlap(left, right):
-            return None, "spans within one sample cannot overlap"
-    return {"has_skill": derived_has_skill, "spans": validated}, None
+def annotation_sample(row, sentence):
+    index = row["sample_index"]
+    request, parsed = row.get("request_status"), row.get("parse_status")
+    require(request in ("ok", "failed") and parsed in ("ok", "recovered", "failed"),
+            "Invalid request or parse status")
+    if request == "failed" or parsed == "failed":
+        require(row.get("annotation") is None and parsed == "failed", "Failed sample has an answer")
+        return Sample(index, error=row.get("parse_error") or "parse_failed")
+    value = row.get("annotation")
+    flag = value.get("has_skill") if isinstance(value, dict) else None
+    if type(flag) is not int or flag not in (0, 1):
+        return Sample(index, error="annotation.has_skill must be 0 or 1")
+    try:
+        pred = canonical_prediction(sentence, {"has_skill": bool(flag), "spans": value.get("spans")})
+    except ValueError as exc:
+        return Sample(index, error=str(exc))
+    return Sample(index, pred)
 
 
-def _label_evidence(
-    valid_samples: list[tuple[int, dict[str, Any]]]
-) -> list[dict[str, Any]]:
-    evidence: dict[tuple[int, int], dict[str, Any]] = {}
-    for sample_index, annotation in valid_samples:
-        for span in annotation["spans"]:
-            key = (span["start"], span["end"])
-            label = evidence.setdefault(
-                key,
-                {
-                    "label_id": span["label_id"],
-                    "text": span["text"],
-                    "start": span["start"],
-                    "end": span["end"],
-                    "sample_indexes": [],
-                },
-            )
-            label["sample_indexes"].append(sample_index)
-    labels = []
-    for label in evidence.values():
-        label["sample_indexes"].sort()
-        label["exact_votes"] = len(label["sample_indexes"])
-        labels.append(label)
-    return sorted(labels, key=lambda item: (item["start"], item["end"]))
-
-
-def _overlap_components(labels: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    unseen = set(range(len(labels)))
-    components: list[list[dict[str, Any]]] = []
-    while unseen:
-        seed = min(unseen)
-        unseen.remove(seed)
-        stack = [seed]
-        component = [seed]
-        while stack:
-            current = stack.pop()
-            neighbors = [
-                candidate
-                for candidate in sorted(unseen)
-                if positive_overlap(labels[current], labels[candidate])
-            ]
-            for neighbor in neighbors:
-                unseen.remove(neighbor)
-                stack.append(neighbor)
-                component.append(neighbor)
-        components.append([labels[index] for index in sorted(component)])
-    return sorted(
-        components,
-        key=lambda component: min((item["start"], item["end"]) for item in component),
+def aggregate_sentence(idx, sentence, samples, aggregation, *, include_audit=True):
+    result = aggregate_consensus(
+        idx=idx, sentence=sentence, samples=[annotation_sample(s, sentence) for s in samples],
+        total_samples=5, config=aggregation, include_audit=include_audit,
     )
-
-
-def _span_details(label: dict[str, Any]) -> dict[str, Any]:
-    """Publish vote totals without duplicating per-sample membership."""
-    return {
-        "label_id": label["label_id"],
-        "text": label["text"],
-        "start": label["start"],
-        "end": label["end"],
-        "exact_votes": label["exact_votes"],
-    }
-
-
-def _uncertainty_record(
-    idx: int,
-    valid_samples: list[tuple[int, dict[str, Any]]],
-) -> dict[str, Any]:
-    """Keep the sample evidence needed to score demonstrations against consensus."""
-    ordered = sorted(valid_samples, key=lambda item: item[0])
-    return {
-        "idx": idx,
-        "valid_sample_indexes": [index for index, _ in ordered],
-        "sample_label_ids": {
-            str(index): sorted(span["label_id"] for span in annotation["spans"])
-            for index, annotation in ordered
-        },
-    }
-
-
-def _base_consensus(
-    idx: int,
-    sentence: str,
-    status: str,
-    has_skill: int | None,
-    reasons: list[str],
-    existence: dict[str, Any],
-) -> dict[str, Any]:
-    return {
-        "idx": idx,
-        "sentence": sentence,
-        "status": status,
-        "has_skill": has_skill,
-        "spans": [],
-        "existence_consensus": existence,
-        "accepted_span_details": [],
-        "reasons": reasons,
-    }
-
-
-def aggregate_sentence(
-    idx: int,
-    sentence: str,
-    samples: list[dict[str, Any]],
-    aggregation: dict[str, Any],
-    *, total_samples: int = 5, include_audit: bool = True,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    valid_samples: list[tuple[int, dict[str, Any]]] = []
-    invalid_samples: list[dict[str, Any]] = []
-    for sample in samples:
-        annotation, error = _validated_annotation(sample, sentence, idx)
-        sample_index = sample["sample_index"]
-        if annotation is None:
-            invalid_samples.append({"sample_index": sample_index, "reason": error})
-        else:
-            valid_samples.append((sample_index, annotation))
-
-    return _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregation,
-                                total_samples, include_audit)
-
-
-def aggregate_predictions(idx, sentence, predictions, aggregation, *, total_samples):
-    """Aggregate already parsed (or checkpoint-validated) predictions without audit work."""
-    valid_samples = [
-        (sample_index, {"has_skill": int(prediction["has_skill"]), "spans": [
-            {"label_id": f"span:{idx}:{span['start']}:{span['end']}", **span}
-            for span in prediction["spans"]]})
-        for sample_index, prediction in predictions
-    ]
-    return _aggregate_validated(idx, sentence, valid_samples, [], aggregation,
-                                total_samples, False)[0]
-
-
-def _aggregate_validated(idx, sentence, valid_samples, invalid_samples, aggregation,
-                         total_samples, include_audit):
-    valid_count = len(valid_samples)
-    thresholds = _valid_vote_thresholds(aggregation, valid_count)
-    aggregation = {**aggregation, **thresholds}
-    has_votes = sum(annotation["has_skill"] == 1 for _, annotation in valid_samples)
-    no_votes = valid_count - has_votes
-    if include_audit:
-        existence = {
-            "valid_votes": valid_count,
-            "invalid_votes": len(invalid_samples),
-            "has_skill_votes": has_votes,
-            "no_skill_votes": no_votes,
-            "outcome": None,
-        }
-        audit: dict[str, Any] = {
-            "idx": idx,
-            "min_valid_samples": aggregation["min_valid_samples"],
-            "vote_thresholds": thresholds,
-            "invalid_samples": invalid_samples,
-            "exact_labels": [],
-            "explained_variants": [],
-            "families": [],
-            "accepted_span_conflicts": [],
-        }
-
-    status, has_skill, reason = None, None, None
-    if valid_count < aggregation["min_valid_samples"]:
-        status, reason = "abstained", "insufficient_valid_samples"
-    elif no_votes >= aggregation["min_no_skill_votes"]:
-        status, has_skill, reason = "negative", 0, "high_confidence_no_skill"
-    elif has_votes < aggregation["min_has_skill_votes"]:
-        status, reason = "unsolved", "has_skill_no_consensus"
-    if status is not None:
-        if not include_audit:
-            return {"status": status, "accepted_span_details": []}, {}, {}
-        existence["outcome"] = status
-        consensus = _base_consensus(idx, sentence, status, has_skill, [reason], existence)
-        return consensus, audit, _uncertainty_record(idx, valid_samples)
-
-    if include_audit:
-        existence["outcome"] = "positive"
-    labels = _label_evidence(valid_samples)
-    exact_accepted = [
-        label for label in labels
-        if label["exact_votes"] >= aggregation["min_exact_accept_votes"]
-    ]
-    accepted: list[dict[str, Any]] = [
-        {**_span_details(label), "accepted_by": "exact_vote"} if include_audit else label
-        for label in exact_accepted
-    ]
-    if include_audit:
-        audit["exact_labels"] = [
-            {
-                **_span_details(label),
-                "is_candidate": label["exact_votes"] >= aggregation["min_exact_candidate_votes"],
-                "is_accepted": label in exact_accepted,
-            }
-            for label in labels
-        ]
-
-    residual: list[dict[str, Any]] = []
-    for label in labels:
-        if label in exact_accepted:
-            continue
-        explained_by = ([accepted_label["label_id"] for accepted_label in exact_accepted
-                         if positive_overlap(label, accepted_label)] if include_audit else
-                        any(positive_overlap(label, accepted_label) for accepted_label in exact_accepted))
-        if explained_by:
-            if include_audit:
-                audit["explained_variants"].append(
-                    {"label_id": label["label_id"], "explained_by_label_ids": explained_by}
-                )
-        else:
-            residual.append(label)
-
-    unresolved_reasons: set[str] = set()
-    for family_index, members in enumerate(_overlap_components(residual)):
-        sample_indexes = sorted(
-            {sample_index for member in members for sample_index in member["sample_indexes"]}
-        )
-        support = len(sample_indexes)
-        if include_audit:
-            family = {
-                "family_id": f"family:{idx}:{family_index}", "support": support,
-                "sample_indexes": sample_indexes,
-                "members": [member["label_id"] for member in members],
-                "outcome": "audit_noise", "winner_label_id": None, "hard_match": None,
-            }
-        reason = None
-        if support >= aggregation["hard_match_family_votes"]:
-            result = hard_match_family(
-                members, sample_indexes=sample_indexes, valid_sample_count=valid_count,
-                exact_accept_votes=aggregation["min_exact_accept_votes"],
-                min_family_support=aggregation["hard_match_family_votes"],
-                config=aggregation["hard_match"], total_samples=total_samples,
-                include_audit=include_audit, validated=not include_audit,
-            )
-            if include_audit:
-                family["hard_match"] = result
-            if result["accepted"]:
-                winner = next(member for member in members if member["label_id"] == result["winner_label_id"])
-                accepted.append({**_span_details(winner), "accepted_by": "family_hard_match"}
-                                if include_audit else winner)
-                if include_audit:
-                    family.update(outcome="accepted", winner_label_id=winner["label_id"])
-            else:
-                reason = result["reason"]
-        elif support >= aggregation["min_family_candidate_votes"]:
-            reason = "unresolved_span_family"
-        if reason is not None:
-            unresolved_reasons.add(reason)
-            if include_audit:
-                family.update(outcome="unresolved", reason=reason)
-        if include_audit:
-            audit["families"].append(family)
-
-    accepted.sort(key=lambda item: (item["start"], item["end"]))
-    if not include_audit:
-        complete = bool(accepted) and not unresolved_reasons and not any(
-            positive_overlap(left, right) for left, right in zip(accepted, accepted[1:]))
-        return {"status": "accepted" if complete else "unsolved",
-                "accepted_span_details": accepted if complete else []}, {}, {}
-    conflicts = [
-        [left["label_id"], right["label_id"]]
-        for left, right in combinations(accepted, 2)
-        if positive_overlap(left, right)
-    ]
-    audit["accepted_span_conflicts"] = conflicts
-
-    reasons = sorted(unresolved_reasons)
-    if conflicts:
-        reasons.append("accepted_span_conflict")
-    if not accepted:
-        reasons.append("positive_without_stable_span")
-    if reasons:
-        consensus = _base_consensus(idx, sentence, "unsolved", None, reasons, existence)
-    else:
-        consensus = _base_consensus(
-            idx, sentence, "accepted", 1, ["all_span_families_resolved"], existence
-        )
-        consensus["spans"] = [item["text"] for item in accepted]
-        consensus["accepted_span_details"] = accepted
-    uncertainty = _uncertainty_record(idx, valid_samples)
-    return consensus, audit, uncertainty
+    row = {"idx": idx, "sentence": sentence, "status": result.status,
+           "has_skill": int(result.has_skill) if result.has_skill is not None else None,
+           "spans": [s["text"] for s in result.accepted_span_details],
+           "existence_consensus": result.existence_consensus, "reasons": result.reasons,
+           "accepted_span_details": result.accepted_span_details}
+    return row, result.audit, result.uncertainty
 
 
 def aggregate_records(
-    records: list[dict[str, Any]], aggregation: dict[str, Any]
+    records: list[dict[str, Any]], aggregation: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     consensus_records: list[dict[str, Any]] = []
     audit_records: list[dict[str, Any]] = []
     uncertainty_records: list[dict[str, Any]] = []
+    rules = prepare_aggregation(aggregation)
     for idx, sentence, samples in _group_samples(records):
-        consensus, audit, uncertainty = aggregate_sentence(idx, sentence, samples, aggregation)
+        consensus, audit, uncertainty = aggregate_sentence(
+            idx, sentence, samples, rules,
+        )
         consensus_records.append(consensus)
         audit_records.append(audit)
         uncertainty_records.append(uncertainty)

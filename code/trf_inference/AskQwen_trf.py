@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from common.qwen_client import expected_request_error
 from common.failed_responses import format_failure, request_failure
 from common.io_utils import redact_secrets, utc_now
 from common.run_contract import STAGES
@@ -40,6 +41,8 @@ def run_conversation(
                 max_tokens=int(generation["max_tokens"]),
             )
         except Exception as error:
+            if not expected_request_error(error):
+                raise
             if not include_audit:
                 return {**request_failure(stage, error, secrets), "prediction": None}
             result["status"] = "request_error"
@@ -59,7 +62,7 @@ def run_conversation(
                 )
                 if include_audit:
                     parsed[stage] = {**prediction, "reconstruction": reconstruction}
-            except (ValueError, TypeError) as error:
+            except ValueError as error:
                 if not include_audit:
                     return {**format_failure(stage, error, raw.get("content"), secrets), "prediction": None}
                 result["status"] = "format_error"

@@ -1,60 +1,19 @@
 """Current annotation configuration and identity checks."""
 
+import json
 from pathlib import Path
 from typing import Any
 
+from common.consensus.config import SCHEMA, aggregation_digest, consensus_scope, current_rules, unique_fields
 from common.io_utils import build_self_annotation_run_paths, load_json, resolve_project_path
-from common.run_contract import require_run
 from common.qwen_runtime import resolve_provider
 
 ANNOTATION_SCHEMA = "skill-inline-span-v1"
-CONSENSUS_SCHEMA = "span-xmlc-majority-iou-v3"
 MODEL_FIELDS = {"model", "generation", "provider"}
 CONFIG_FIELDS = MODEL_FIELDS | {
     "schema_version", "module", "annotation_schema", "consensus_schema",
     "prompt", "aggregation", "output",
 }
-
-
-def validate_aggregation(aggregation: dict[str, Any]) -> None:
-    """Validate the five-answer reference rates shared by all three branches."""
-    vote_fields = {
-        "min_valid_samples": 3,
-        "min_has_skill_votes": 3,
-        "min_no_skill_votes": 4,
-        "min_exact_candidate_votes": 3,
-        "min_exact_accept_votes": 3,
-        "min_family_candidate_votes": 3,
-        "hard_match_family_votes": 3,
-    }
-    for field, expected in vote_fields.items():
-        if type(aggregation.get(field)) is not int or aggregation[field] != expected:
-            raise ValueError(f"aggregation.{field} must be exactly {expected}")
-
-    hard_match = aggregation.get("hard_match")
-    if not isinstance(hard_match, dict):
-        raise TypeError("aggregation.hard_match must be an object")
-    expected_hard_match_fields = {"overlap_metric", "selection_rule", "iou_threshold"}
-    if set(hard_match) != expected_hard_match_fields:
-        raise ValueError(
-            "aggregation.hard_match fields must be exactly "
-            f"{sorted(expected_hard_match_fields)}"
-        )
-    if hard_match["overlap_metric"] != "character_iou":
-        raise ValueError("aggregation.hard_match.overlap_metric must be 'character_iou'")
-    if hard_match["selection_rule"] != "overlap_votes":
-        raise ValueError("aggregation.hard_match.selection_rule must be 'overlap_votes'")
-    threshold = hard_match["iou_threshold"]
-    if type(threshold) not in (int, float) or not 0 < threshold <= 1:
-        raise ValueError("aggregation.hard_match.iou_threshold must be in (0, 1]")
-
-
-def default_aggregation() -> dict[str, Any]:
-    """Read only the voting policy. No model or provider settings are needed."""
-    path = Path(__file__).resolve().parents[2] / "config" / "annotation_defaults.json"
-    aggregation = load_json(path)["aggregation"]
-    validate_aggregation(aggregation)
-    return aggregation
 
 
 def validate_structure(config: dict[str, Any]) -> None:
@@ -73,33 +32,44 @@ def validate_structure(config: dict[str, Any]) -> None:
         raise ValueError("prompt requires a template path")
     if config["annotation_schema"] != ANNOTATION_SCHEMA:
         raise ValueError("Invalid annotation schema")
-    if config["consensus_schema"] != CONSENSUS_SCHEMA:
-        raise ValueError("Invalid consensus schema")
+    if current_rules().digest != aggregation_digest(config):
+        raise ValueError("Invalid consensus configuration")
 
 
+def _model_config(path):
+    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(value, dict):
+        raise TypeError("Expected a configuration object")
+    if {"consensus_schema", "aggregation", "aggregation_sha256"} & value.keys():
+        raise ValueError("Consensus settings belong only in config/consensus.json")
+    return value
+
+
+@consensus_scope()
 def load_config(path: Path) -> dict[str, Any]:
     """Expand one sibling defaults file. The effective settings define the run."""
-    config = load_json(path)
-    if not isinstance(config, dict):
-        raise TypeError("Expected a configuration object")
+    config = _model_config(path)
     if "defaults" in config:
-        defaults = load_json(path.with_name(config.pop("defaults")))
-        if not isinstance(defaults, dict):
-            raise TypeError("Expected a defaults object")
+        defaults = _model_config(path.with_name(config.pop("defaults")))
         for key, value in config.items():
             if isinstance(value, dict) and isinstance(defaults.get(key), dict):
                 value = {**defaults[key], **value}
             defaults[key] = value
         config = defaults
+    config.update(consensus_schema=SCHEMA, aggregation=dict(current_rules().raw))
     validate_structure(config)
     resolve_provider(config)
     return config
 
 
+@consensus_scope()
 def load_annotation_run(project_root: Path, config_path: Path, run_id: str):
+    from self_annotator.records import verify_publication
+
     config = load_config(resolve_project_path(project_root, config_path))
     paths = build_self_annotation_run_paths(project_root, config["output"], run_id)
-    manifest = require_run(load_json(paths.manifest), "self_annotation")
+    manifest = load_json(paths.manifest)
+    verify_publication(manifest)
     if manifest.get("run_id") != run_id:
         raise ValueError("Run ID differs from the annotation manifest")
     settings = manifest["settings"]

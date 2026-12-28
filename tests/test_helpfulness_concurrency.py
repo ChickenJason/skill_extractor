@@ -140,7 +140,7 @@ def test_sampling_stable_order_independent_histories_and_offline_revoting(source
     assert [(r["idx"], r["sample_id"]) for r in states] == [
         (i, n) for i in (1, 3) for n in range(1, 6)
     ]
-    assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error", "checkpoint_sha256"} for r in states)
+    assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error", "checkpoint_sha256", "round_id"} for r in states)
     assert len(clients) == 4
     for client in clients:
         assert [len(m) for m in client.messages] == [1, 3, 5] * client.sample_number
@@ -157,7 +157,7 @@ def test_sampling_stable_order_independent_histories_and_offline_revoting(source
                                             str(group.parent)]))
     serial = runner.run(sampling.args(source, "--run-id", "serial", "--limit", "2"),
                         client_factory=lambda **_: sampling.FakeClient())
-    for filename in ("predictions.jsonl", "statuses.jsonl", "checkpoints.jsonl"):
+    for filename in ("predictions.jsonl", "statuses.jsonl", "checkpoints.jsonl", "voting_audit.jsonl"):
         expected = comparable_bytes(group / filename)
         assert comparable_bytes(sampling.group(revote) / filename) == expected
         assert comparable_bytes(sampling.group(serial) / filename) == expected
@@ -165,7 +165,7 @@ def test_sampling_stable_order_independent_histories_and_offline_revoting(source
 
 def test_retry_waits_for_all_failed_slots_before_republishing(source, monkeypatch):
     result = runner.run(sampling.args(source, "--samples", "3"), client_factory=lambda **_:
-                        sampling.FakeClient({1: RuntimeError("x"), 2: RuntimeError("y")}))
+                        sampling.FakeClient({1: TimeoutError("x"), 2: TimeoutError("y")}))
     group = sampling.group(result)
     assert read_jsonl(group / "predictions.jsonl")[0]["prediction"] == sampling.POSITIVE
     saved = checkpoint_log.append_jsonl
@@ -207,7 +207,7 @@ def test_preview_no_client_and_reject_workers_for_offline_voting(source, monkeyp
 
 def test_resume_without_credentials_preserves_published_vote(source, monkeypatch):
     result = runner.run(sampling.args(source, "--samples", "2"),
-                        client_factory=lambda **_: sampling.FakeClient({1: RuntimeError("bad")}))
+                        client_factory=lambda **_: sampling.FakeClient({1: TimeoutError("bad")}))
     group = sampling.group(result)
     original = {p: p.read_bytes() for p in group.glob("*.jsonl")}
 

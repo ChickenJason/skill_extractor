@@ -33,7 +33,7 @@ def add_conversations(source):
             for item in record["example_id_map"]
         ]}
         actual = {**record["prompts"], "stage1": record["prompts"]["stage1"] + f"\nSource idx={record['idx']}",
-                  "stage3": build_stage3_prompt(record, record["retrieval"], ratings)}
+                  "stage3": build_stage3_prompt(record)}
         prompts.append({"idx": record["idx"], "prompts": actual})
         processes.append({
             "idx": record["idx"], "retrieval": deepcopy(record["retrieval"]),
@@ -499,13 +499,18 @@ def test_missing_credentials_leaves_prepared_run_and_model_overrides(setup, monk
 @pytest.mark.parametrize("extra", [
     ["--reflection-rounds", "2"], ["--model", "changed"], ["--max-tokens", "1"],
     ["--limit", "2"], ["--helpfulness-run", "changed"], ["--variant", "multi_sample"],
-    ["--samples", "2"], ["--temperature", "0.7"], ["--iou-threshold", "0.6"],
+    ["--samples", "2"], ["--temperature", "0.7"],
 ])
 def test_resume_rejects_conflicting_execution_options(setup, extra):
     _, source = setup
     runner.run(args(source), client_factory=lambda **_: ReflectionClient())
     with pytest.raises(ValueError):
         runner.run(resume_args(*extra))
+
+
+def test_resume_rejects_retired_iou_argument_at_parse_time():
+    with pytest.raises(SystemExit):
+        resume_args("--iou-threshold", "0.6")
 
 
 @pytest.mark.parametrize("damage", ["duplicate", "missing", "position", "stage3_prompt", "prediction"])

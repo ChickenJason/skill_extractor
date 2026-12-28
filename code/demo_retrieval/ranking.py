@@ -95,7 +95,7 @@ def _set_score(sample: set[str], final: set[str], rule: str) -> Fraction:
 
 
 def _check_audit_identity(decision: dict[str, Any], audit: dict[str, Any]) -> None:
-    """Join by idx and cross-check redundant fields when reading older runs."""
+    """Join by idx and cross-check redundant fields."""
     idx = decision["idx"]
     if (type(audit.get("idx")) is not int or audit["idx"] != idx
             or any(key in audit and audit[key] != decision.get(key) for key in ("sentence", "status"))):
@@ -166,10 +166,20 @@ def load_span_scores(
         raise ValueError("Uncertainty audit does not cover every example idx")
     scores = {}
     for idx, decision in decisions.items():
-        # Older or external decisions may not enforce the self-annotator's minimum.
+        # Never promote an abstention or a decision below the minimum to an example.
         if (decision["status"] in {"accepted", "negative"}
                 and _vote(decision.get("existence_consensus"), "valid_votes", idx) >= MIN_VALID_VOTES):
-            scores[idx] = score_span_sets(decision, audits[idx], rule)
+            audit = audits[idx]
+            scores[idx] = score_span_sets(decision, audit, rule)
+            votes = decision["existence_consensus"]
+            if (votes["valid_votes"] + votes["invalid_votes"] != 5
+                    or any(i >= 5 for i in audit["valid_sample_indexes"])):
+                raise ValueError(f"Invalid five-sample audit positions for idx={idx}")
+            label_sets = list(audit["sample_label_ids"].values())
+            for span in decision["accepted_span_details"]:
+                exact = sum(span["label_id"] in labels for labels in label_sets)
+                if not exact or ("exact_votes" in span and _vote(span, "exact_votes", idx) != exact):
+                    raise ValueError(f"Uncertainty audit disagrees with exact_votes for idx={idx}")
         else:
             _check_audit_identity(decision, audits[idx])
     return scores

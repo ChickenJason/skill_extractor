@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from common.qwen_client import expected_request_error
 from common.failed_responses import format_failure, request_failure
 from common.io_utils import redact_secrets, utc_now
 from common.run_contract import STAGES
@@ -17,6 +18,9 @@ def run_conversation(
     include_audit: bool = True,
 ) -> dict[str, Any]:
     """Run an isolated conversation, optionally returning only the sample outcome."""
+    from helpfulness_inference.core import MAX_REASON_WORDS
+    if type(prompt_record.get("max_reason_words")) is not int or prompt_record["max_reason_words"] != MAX_REASON_WORDS:
+        raise ValueError("Invalid max_reason_words")
     messages: list[dict[str, str]] = []
     responses = dict.fromkeys(STAGES) if include_audit else None
     parsed = dict.fromkeys(STAGES) if include_audit else None
@@ -42,6 +46,8 @@ def run_conversation(
                 max_tokens=int(generation["max_tokens"]),
             )
         except Exception as error:
+            if not expected_request_error(error):
+                raise
             if not include_audit:
                 return {**request_failure(stage, error, secrets), "prediction": None}
             result["status"] = "request_error"
@@ -63,7 +69,7 @@ def run_conversation(
             elif stage == "stage2":
                 stage2_result = parse_stage2(
                     content, prompt_record["example_id_map"],
-                    max_reason_words=prompt_record.get("max_reason_words"),
+                    max_reason_words=prompt_record["max_reason_words"],
                 )
                 if include_audit:
                     parsed[stage] = stage2_result
@@ -74,7 +80,7 @@ def run_conversation(
                 if include_audit:
                     parsed[stage] = {**prediction, "reconstruction": reconstruction}
                 result["prediction"] = prediction
-        except (ValueError, TypeError) as error:
+        except ValueError as error:
             if stage == "stage1":
                 parsed[stage] = {
                     "validation_status": "invalid",

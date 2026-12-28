@@ -183,7 +183,7 @@ class ExtractTrfTests(unittest.TestCase):
                         run(source, decisions, output, min_positive_documents=1)
                     self.assertEqual(output.read_text(encoding="utf-8"), "previous result\n")
 
-    def test_extraction_uses_only_completion_status_from_manifest(self) -> None:
+    def test_extraction_rejects_unverified_completion(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "sentences.json"
@@ -211,17 +211,15 @@ class ExtractTrfTests(unittest.TestCase):
                 with self.subTest(status=header["status"]):
                     manifest.write_text(json.dumps(header), encoding="utf-8")
                     output = root / f"{header['status']}.json"
-                    result = run(source, decisions, output, min_positive_documents=1)
-                    self.assertEqual([word["word"] for word in result["trfs"]], ["sql"])
-                    self.assertEqual(result["corpus"]["excluded_sentences"], 1)
-                    self.assertEqual(result["inputs"]["decisions_sha256"], sha256_file(decisions))
-                    self.assertEqual(result["inputs"]["sentences_sha256"], sha256_file(source))
+                    with self.assertRaises(ValueError):
+                        run(source, decisions, output, min_positive_documents=1)
+                    self.assertFalse(output.exists())
 
             for header in ({}, {"status": "running"}, {"status": "failed"}):
                 with self.subTest(header=header):
                     manifest.write_text(json.dumps(header), encoding="utf-8")
                     output = root / "unfinished.json"
-                    with self.assertRaisesRegex(ValueError, "completed self-annotation"):
+                    with self.assertRaises(ValueError):
                         run(source, decisions, output)
                     self.assertFalse(output.exists())
 

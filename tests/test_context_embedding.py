@@ -5,6 +5,7 @@ import pickle
 import sys
 import tempfile
 import unittest
+from tests.run_fixtures import origin
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -165,7 +166,7 @@ class EmbedTrfsTests(unittest.TestCase):
             input_path = root / "trf.json"
             output_path = root / "trf.pkl"
             input_path.write_text(
-                json.dumps({"schema_version": RUN_SCHEMA, "mode": "trf", "trfs": [{"rank": rank, "word": f"word-{rank}"} for rank in range(23, 0, -1)]}),
+                json.dumps({"schema_version": RUN_SCHEMA, "mode": "trf", "annotation": origin(), "trfs": [{"rank": rank, "word": f"word-{rank}"} for rank in range(23, 0, -1)]}),
                 encoding="utf-8",
             )
             fake = FakeClient()
@@ -186,14 +187,14 @@ class EmbedTrfsTests(unittest.TestCase):
         ]
         for trfs in invalid_lists:
             with self.subTest(trfs=trfs), self.assertRaises(ValueError):
-                validate_trfs({"schema_version": RUN_SCHEMA, "mode": "trf", "trfs": trfs})
+                validate_trfs({"schema_version": RUN_SCHEMA, "mode": "trf", "annotation": origin(), "trfs": trfs})
 
     def test_api_failure_does_not_change_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             input_path = root / "trf.json"
             output_path = root / "trf.pkl"
-            input_path.write_text(json.dumps({"schema_version": RUN_SCHEMA, "mode": "trf", "trfs": [{"rank": 1, "word": "word-1"}]}), encoding="utf-8")
+            input_path.write_text(json.dumps({"schema_version": RUN_SCHEMA, "mode": "trf", "annotation": origin(), "trfs": [{"rank": 1, "word": "word-1"}]}), encoding="utf-8")
             output_path.write_bytes(b"previous result")
             with self.assertRaisesRegex(RuntimeError, "API unavailable"):
                 run_trfs(input_path, output_path, client=FakeClient(malformed="api_error"))
@@ -204,7 +205,7 @@ class EmbedTrfsTests(unittest.TestCase):
             root = Path(directory)
             input_path = root / "trf.json"
             output_path = root / "trf.pkl"
-            input_path.write_text(json.dumps({"schema_version": RUN_SCHEMA, "mode": "trf", "trfs": []}), encoding="utf-8")
+            input_path.write_text(json.dumps({"schema_version": RUN_SCHEMA, "mode": "trf", "annotation": origin(), "trfs": []}), encoding="utf-8")
             fake = FakeClient()
             self.assertEqual(run_trfs(input_path, output_path, client=fake), 0)
             with output_path.open("rb") as handle:
