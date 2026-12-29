@@ -4,6 +4,13 @@
 
 ## 直接检索的输入与校验
 
+[排序协议](../code/common/provenance.py)为每条[评分规则](../code/demo_retrieval/ranking.py)指定唯一有效的版本与同分顺序。检索快照、基线读取和交互都按相同规则检查。使用 v2 集合评分的归档只能查阅，需重新检索才能参与新实验。
+
+| 规则 | `ranking_version` | 分数相同时的排序 |
+| --- | --- | --- |
+| `exact_votes` | `skill-trf-ranking-v2` | 相似度降序，再按 `idx` 升序 |
+| `span_f1`、`span_jaccard` | `skill-trf-ranking-v3` | 有效票数降序、相似度降序，再按 `idx` 升序 |
+
 在项目根目录运行。创建快照和两个分支直接检索都需要显式指定以下三项。
 
 | 参数 | 输入 | 校验要点 |
@@ -30,6 +37,8 @@
 两种集合规则在选近邻前排除有效回答不足 3 次的示例。两边均为空集时记 1 分，无效回答不计入平均。默认读取决策所属运行的 `aggregated/uncertainty_audit.jsonl`，可用 `--uncertainty-audit` 指定同一批次的审计文件。审计与决策按 `idx` 一一对应。`exact_votes` 不接受该参数。详见[评分实现](../code/demo_retrieval/ranking.py)。
 
 每条示例的 `pseudo_annotation` 来自第一层自标注。正例取 `accepted_span_details` 中互不重叠的连续跨度，满足 `sentence[start:end] == text`。负例的 `spans` 为空列表。
+
+检索仍排除目标句自身。快照的 `records.json` 另存 `query_decision`，由编号和原句完全匹配的自标注决策生成，包含状态和按位置排序的跨度。未决和弃权句不参与示例排序。未决目标另存五个采样位置的有效跨度和存在性共识，来自同次发布的 `parsed/samples.jsonl`。弃权目标保留原状态，供基线续跑时核对补标。示例集未覆盖的测试句对应 `null`，两路基线通过 `--query-decisions` 指定测试集决策。目标句决策和示例伪标注分别使用，详见[基线共用目标句初判](../README.md#基线共用目标句初判)。
 
 ## 一次生成，两分支读取
 

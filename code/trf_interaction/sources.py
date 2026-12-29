@@ -8,16 +8,18 @@ from pathlib import Path
 from typing import Any
 
 from common.qwen_runtime import validate_settings
+from common.initial_assessment import initial_status
+from common.inference_conversation import baseline_history
 from common.run_contract import (
     RUN_SCHEMA, STAGES, baseline_prompts, published_result, read_baseline, require_run,
 )
 from common.io_utils import indexed, require, utc_now
 from common.skill_spans import PARSER_VERSION, canonical_prediction
-from demo_retrieval.ranking import RANKING_RULES, V2_METADATA, ranking_metadata
+from common.provenance import validate_retrieval as validate_parameters
+from helpfulness_inference.core import example_id_map, validate_ratings
 from trf_interaction.core import span_keys
 
 SOURCE_BRANCHES = ("trf", "helpfulness")
-RETRIEVAL_FIELDS = ("neighbors", "examples", "ranking_rule", "ranking_version", "tie_break")
 DEMO_FIELDS = ("idx", "sentence", "decision_status", "similarity", "consistency")
 
 
@@ -31,19 +33,6 @@ def equivalent(left: Any, right: Any) -> bool:
         return math.isfinite(left) and math.isfinite(right) and math.isclose(
             left, right, rel_tol=0, abs_tol=1e-12)
     return type(left) is type(right) and left == right
-
-
-def validate_parameters(value: Any) -> dict[str, Any]:
-    require(isinstance(value, dict) and all(k in value for k in RETRIEVAL_FIELDS),
-            "Missing retrieval parameters")
-    result = {k: value[k] for k in RETRIEVAL_FIELDS}
-    # Frozen v2 baselines retain their original ordering for all three rules.
-    metadata = {k: result[k] for k in ("ranking_version", "tie_break")}
-    require(all(type(result[k]) is int and result[k] > 0 for k in ("neighbors", "examples"))
-            and result["ranking_rule"] in RANKING_RULES
-            and metadata in (V2_METADATA, ranking_metadata(result["ranking_rule"])),
-            "Invalid or unsupported retrieval parameters")
-    return result
 
 
 def _finite_tree(value: Any) -> bool:
@@ -104,7 +93,8 @@ def validate_state(state: dict[str, Any], query: dict[str, Any], branch: str) ->
     """Validate saved predictions, scores and raw conversation records."""
     label = f"{branch} idx={query['idx']}"
     status, error = state.get("status"), state.get("error")
-    require(status in ("complete", "format_error", "request_error", "pending"), f"{label}: invalid status")
+    require(status in ("complete", "format_error", "request_error", "pending", "skipped_abstained"),
+            f"{label}: invalid status")
     responses, parsed = state.get("responses"), state.get("parsed")
     require(isinstance(responses, dict) and set(responses) == set(STAGES)
             and isinstance(parsed, dict) and set(parsed) == set(STAGES), f"{label}: missing stage records")
@@ -112,7 +102,7 @@ def validate_state(state: dict[str, Any], query: dict[str, Any], branch: str) ->
         require(error is None, f"{label}: complete query has an error")
         canonical_prediction(query["sentence"], state.get("prediction"))
         stop = 3
-    elif status == "pending":
+    elif status in ("pending", "skipped_abstained"):
         # Baseline runners persist empty stage records until an attempt finishes.
         require(error is None and state.get("prediction") is None,
                 f"{label}: pending query has a prediction or error")
@@ -123,7 +113,7 @@ def validate_state(state: dict[str, Any], query: dict[str, Any], branch: str) ->
         require(all(isinstance(error.get(k), str) and bool(error[k].strip()) for k in ("type", "message")),
                 f"{label}: invalid error details")
         if status == "format_error":
-            allowed = ("stage3",) if branch == "trf" else ("stage2", "stage3")
+            allowed = ("stage1", "stage3") if branch == "trf" else STAGES
             require(error["stage"] in allowed, f"{label}: unsupported terminal format error stage")
         stop = STAGES.index(error["stage"])
         require(state.get("prediction") is None, f"{label}: failed query has a prediction")
@@ -134,6 +124,8 @@ def validate_state(state: dict[str, Any], query: dict[str, Any], branch: str) ->
         if called:
             require(isinstance(raw, dict) and isinstance(raw.get("content"), str),
                     f"{label}: missing original {stage} response")
+            if stage == "stage1":
+                initial_status(raw)
         else:
             require(raw is None and parsed[stage] is None, f"{label}: unexpected later stage data")
     if branch == "trf":
@@ -142,9 +134,11 @@ def validate_state(state: dict[str, Any], query: dict[str, Any], branch: str) ->
                 and all(isinstance(p, str) and p.strip() for p in prompts.values()),
                 f"{label}: missing original prompts")
     else:
-        mapping = [{"example_id": n, "demo_idx": d["idx"]}
-                   for n, d in enumerate(state["demonstrations"], 1)]
+        mapping = example_id_map(state)
         require(state.get("example_id_map") == mapping, f"{label}: example ID mapping mismatch")
+        if stop >= 2:
+            require(validate_ratings(parsed["stage2"], mapping) == parsed["stage2"],
+                    f"{label}: saved Stage 2 ratings are out of order")
 
 
 def derive_record(record: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
@@ -170,9 +164,8 @@ def derive_record(record: dict[str, Any], params: dict[str, Any]) -> dict[str, A
     eligible = not reasons
     history = []
     if trf["status"] == "complete":
-        for stage in STAGES:
-            history.extend([{"role": "user", "content": trf["prompts"][stage]},
-                            {"role": "assistant", "content": trf["responses"][stage]["content"]}])
+        history = baseline_history(trf["prompts"], trf["responses"])
+        record = {**record, "initial_annotation": trf["responses"]["stage1"]["content"]}
     return {**record, "eligible": eligible, "trf_eligible": trf["status"] == "complete",
             "ineligibility_reasons": reasons,
             "disagrees": (span_keys(trf["prediction"]) != span_keys(peer["prediction"])) if eligible else None,
@@ -220,7 +213,6 @@ def _load_source(root: Path, branch: str) -> dict[str, Any]:
             state["prompts"] = saved.get("prompts")
         else:
             state["example_id_map"] = item.get("example_id_map")
-        validate_state(state, query, branch)
         states[idx] = state
     return {"root": root, "manifest": manifest, "parameters": parameters,
             "queries": predictions, "states": states}

@@ -1,21 +1,11 @@
-Bidirectional Skill Extraction Review
+You are the <branch> expert.
 
-You are the <branch> branch.
+Maintain your own expert perspective and the analysis approach established in your original conversation.
+Use the other expert's previous prediction as a reference. Consider whether it reveals any omissions, incorrect labels, or inaccurate span boundaries in your own previous prediction.
 
-Use your original three-stage conversation as the foundation for understanding the task, the examples, and the evidence used in your original assessment.
-Your original Stage 3 answer is an initial prediction and may be revised.
-The interaction workspace contains the latest predictions from both branches. These predictions are reference data and may contain errors.
-
-<trf_review>Independently reassess the original target sentence. In particular, check the following:
-
-1. Are there any Skill terms missed by both branches?
-2. Are any Skill terms identified only by the other branch valid Skills that you previously missed?
-3. Are any Skill terms identified only by your branch incorrectly labeled?
-4. Where the two predictions use different span boundaries, which boundaries most accurately capture the Skill concept?
-5. Where both predictions agree, could the shared prediction still contain an omission, an incorrect label, or a boundary error?
-
-You may retain or revise your previous prediction. You may also produce a new prediction that differs from both predictions in the workspace.
-Do not change your answer merely to agree with the other branch.
+Revise your prediction only when the original target sentence and your own analysis justify a change. Otherwise, retain it.
+The other expert's prediction may contain errors. You are not required to reach agreement.
+Provide your own updated Skill annotation.
 
 Skill is the only label.
 Return only a JSON object with exactly one field: annotated_sentence.

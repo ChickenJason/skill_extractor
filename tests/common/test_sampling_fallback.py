@@ -160,7 +160,7 @@ def test_t15_internal_errors_stop_before_persisting_a_bad_sample(branch, monkeyp
 def test_t29_retries_replace_coverage_and_failure_counts(branch):
     module, source, opts, client, root = branch
     pending_baseline(source)
-    for i, (failed, calls, origin) in enumerate(((3, 3, None), (2, 5, "answer_vote"), (0, 6, "consensus"))):
+    for i, (failed, calls, origin) in enumerate(((3, 3, None), (2, 4, "answer_vote"), (0, 4, "consensus"))):
         api = client({k+1: TimeoutError("timeout") for k in range(failed)})
         result = module.runner.run(opts if i == 0 else module.resume_args(), client_factory=lambda **_: api)
         audit, = read_jsonl(root/lifecycle.GROUP/"voting_audit.jsonl")
@@ -247,7 +247,7 @@ def test_t10_three_entry_points_keep_the_same_raw_decision(branch, workers, conf
 
     class Replies(client):
         def chat(self, messages, **kwargs):
-            if len(messages) != 5:
+            if len(messages) != 3:
                 return super().chat(messages, **kwargs)
             intervals = answers.popleft()
             if intervals is None:

@@ -1,0 +1,2 @@
+Add missed Skills, remove incorrect labels, and adjust, split or merge spans as needed. Keep correct spans unchanged.
+Return only JSON with exactly annotated_sentence (string). Copy the entire target and only insert <skill>...</skill> around Skill spans. Tags must be balanced, nonempty, nonnested and nonoverlapping. Preserve every character, including spaces, punctuation and case. Removing tags must reproduce the target exactly. If no Skill, return the full untagged sentence. No explanation.

@@ -55,7 +55,7 @@ def check_settings(settings, branch):
 
 def _check_selection(settings):
     require(type(settings.get("source_count")) is int and type(settings.get("selected_count")) is int
-            and settings["source_count"] >= settings["selected_count"] > 0
+            and settings["source_count"] >= settings["selected_count"] >= 0
             and settings["selected_count"] == min(settings["source_count"],
                                                   settings["limit"] or settings["source_count"])
             and valid_digest(settings.get("selected_indexes_sha256"))
@@ -172,9 +172,9 @@ def _prepare(branch, root, args, project_root, preview):
     inherited = source_manifest["settings"]
     model, generation = inherited_request(inherited, args, default_temperature=0.7)
     count = 5 if args.samples is None else args.samples
-    check_inference_source(inherited, branch.name)
     settings = {
         "variant": "multi_sample", "scope": "all", "limit": args.limit, "samples": count,
+        "stage1_max_tokens": inherited["stage1_max_tokens"],
         "model": model, "generation": generation, **frozen_consensus(),
         "prompt_schema": inherited["prompt_schema"], "upstream": inherited["upstream"],
         "baseline_run_id": source_manifest["run_id"], "baseline_sha256": _baseline_identity(source_manifest),

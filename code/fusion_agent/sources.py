@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from common.consensus.config import consensus_scope
+from common.provenance import PROMPT_SCHEMA
 from common.io_utils import sha256_json
 from common.run_contract import (VOTING_VERSION, check_identity, published_result, valid_digest)
 from common.sampling import check_settings
@@ -18,7 +19,7 @@ from fusion_agent.aggregation import aligned_records
 GROUPS = {"inference": "", "multi_sample": "multi_sample_all",
           "self_reflection": "self_reflection_all"}
 STATUSES = {"complete", "pending", "format_error", "request_error",
-            "skipped_source_invalid", "technical_error"}
+            "skipped_abstained", "skipped_source_invalid", "technical_error"}
 
 
 def _unique_fields(pairs):
@@ -52,7 +53,6 @@ def _check_manifest(branch, manifest):
     require_run_header(manifest, mode, None if shared else branch)
     settings = manifest["settings"]
     if mode == "multi_sample":
-        require(valid_digest(manifest.get("input_sha256")), "Missing sampling input identity")
         check_identity(manifest)
         check_settings(settings, branch)
         require(manifest.get("status") in ("completed", "completed_with_errors"),
@@ -192,6 +192,7 @@ def freeze_sources(project_root: Path, config_path: Path, limit: int | None = No
         sources[branch] = {
             "mode": mode, "path": str(root), "run_id": manifest["run_id"],
             "parser_version": PARSER_VERSION, "schema_version": RUN_SCHEMA,
+            "prompt_schema": PROMPT_SCHEMA[branch],
         }
         if mode == "multi_sample":
             sources[branch].update(settings=settings[branch], config_sha256=manifest["config_sha256"],

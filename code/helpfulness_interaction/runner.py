@@ -20,6 +20,8 @@ def mode_option_error(args, variant):
         return "--samples and --temperature require multi_sample"
     if variant == "multi_sample" and args.reflection_rounds is not None:
         return "--reflection-rounds requires --variant self_reflection"
+    if variant != "self_reflection" and args.reflection_workspace is not None:
+        return "--reflection-workspace requires --variant self_reflection"
     return None
 
 
@@ -35,7 +37,9 @@ def parse_args(argv=None):
     parser.add_argument("--workers", type=int,
                         help="Maximum simultaneous sampling or reflection conversations (default: 1)")
     parser.add_argument("--reflection-rounds", type=int,
-                        help="Additional three-stage reflection rounds (default: 1; 0 keeps baseline)")
+                        help="Additional Stage 2 and 3 rounds (default: 1; 0 keeps baseline)")
+    parser.add_argument("--reflection-workspace", choices=("latest", "revision_focus"),
+                        help="Reflection context (default: latest, resume: frozen strategy)")
     parser.add_argument("--temperature", type=float, help="Sampling temperature (default: 0.7)")
     parser.add_argument("--limit", type=int, help="First N queries in idx order")
     parser.add_argument("--model")
@@ -57,7 +61,7 @@ def parse_args(argv=None):
                          "multi_sample variant and --no-progress")
     elif not args.resume and not args.helpfulness_run:
         parser.error("New runs require --helpfulness-run")
-    if not args.resume and not args.reaggregate_from:
+    if not args.reaggregate_from and (not args.resume or args.variant is not None):
         error = mode_option_error(args, args.variant or "multi_sample")
         if error:
             parser.error(error)
@@ -86,7 +90,7 @@ def run(args, *, client_factory=None, progress=None, preview=False):
         from helpfulness_interaction import reflection_runner
         return reflection_runner.run(
             args, project_root=PROJECT_ROOT, client_factory=client_factory,
-            progress=progress, preview=preview,
+            progress=progress, preview=preview, saved_manifest=saved,
         )
     return sampling_runner.run(
         args, project_root=PROJECT_ROOT, client_factory=client_factory,

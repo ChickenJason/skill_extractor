@@ -10,11 +10,11 @@ from common.failed_responses import FailedResponses
 from common.io_utils import atomic_write_json
 from common.qwen_runtime import create_client
 from common.reflection_checkpoints import commit_stage, publish_groups
-from common.run_contract import STAGES
+from common.run_contract import REFLECTION_STAGES
 
 
 def _remaining(state):
-    return len(STAGES) * state.rounds - len(state.responses)
+    return len(REFLECTION_STAGES) * state.rounds - len(state.responses)
 
 
 class ReflectionPerformance(Performance):

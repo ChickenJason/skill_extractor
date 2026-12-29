@@ -15,7 +15,8 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header, publish_results, use_legacy_prompt_header
+from tests.run_fixtures import header, inference_source, publish_results
+from common.provenance import PROMPT_SCHEMA
 from common.skill_spans import PARSER_VERSION
 from common.run_contract import RUN_SCHEMA
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
@@ -88,7 +89,7 @@ class FusionTests(unittest.TestCase):
             atomic_write_json(root / "manifest.json", {
                 **header(branch=branch), "run_id": root.name,
                 "provider": {"resolved": "openai" if branch == "trf" else "qwen"},
-                "settings": self.settings(branch + "-model"),
+                "settings": {**inference_source(branch), **self.settings(branch + "-model")},
             })
             self.write_predictions(root, values)
             self.configure(branch, root)
@@ -113,7 +114,7 @@ class FusionTests(unittest.TestCase):
         branches = {"trf": trf, "helpfulness": helpfulness}
         atomic_write_json(root / "manifest.json", {
             **header("bidirectional"), "run_id": root.name, "provider": {"resolved": "openai"},
-            "sources": {b: {"path": f"unavailable/{b}"} for b in branches},
+            "sources": {b: {"path": f"unavailable/{b}", "prompt_schema": PROMPT_SCHEMA[b]} for b in branches},
             "settings": {"branches": {b: self.settings(f"{b}_both") for b in branches}},
         })
         for branch, values in branches.items():
@@ -174,6 +175,7 @@ class FusionTests(unittest.TestCase):
                 for branch, mode in (("trf", trf), ("helpfulness", helpfulness)):
                     source = manifest["sources"][branch]
                     self.assertEqual(source["mode"], mode)
+                    self.assertEqual(source["prompt_schema"], PROMPT_SCHEMA[branch])
                     self.assertEqual(source["path"], str(roots[branch][mode].resolve()))
                     self.assertEqual(source["run_id"], roots[branch][mode].name)
                     self.assertNotIn("sampling_version", source)
@@ -400,18 +402,26 @@ class FusionTests(unittest.TestCase):
         self.assertEqual(workspace, {"sentence": SENTENCE, "TRF": prediction(FIRST)["spans"],
                                      "Helpfulness": prediction(SECOND)["spans"]})
         system, legend, task = (" ".join(m["content"].split()) for m in messages)
-        self.assertIn("TRF expert first identifies possible Skill terms", system)
-        self.assertIn("infers relevant corpus-level terms (TRFs)", system)
-        self.assertIn("contextual cues and its initial assessment", system)
-        self.assertIn("Helpfulness expert first identifies possible Skill terms", system)
-        self.assertIn("how helpful each retrieved example and its pseudo-labels are", system)
-        self.assertIn("ratings and their reasons to reconsider", system)
+        self.assertIn("independent Skill extraction adjudicator", system)
+        self.assertIn("self-annotation consensus or shared adjudication", system)
+        self.assertIn("TRF expert uses relevant corpus-level terms (TRFs)", system)
+        self.assertIn("Helpfulness expert evaluates the usefulness of retrieved examples", system)
+        self.assertIn("agreement between them does not guarantee correctness", system)
+        self.assertIn("without automatically favoring either expert", system)
+        self.assertIn("object, domain, tool, or method", system)
         self.assertIn("An empty list means the expert identified no Skill.", legend)
         self.assertIn("A null value means the expert's prediction is unavailable.", legend)
-        for number in range(1, 6):
-            self.assertIn(f"{number}. ", task)
-        self.assertIn("Do not automatically favor either expert", task)
+        headings = [line for line in messages[2]["content"].splitlines() if line[:1].isdigit()]
+        self.assertEqual(headings, [
+            "1. Skill Validation", "2. Missing Skill Identification", "3. Span Boundary Refinement",
+        ])
+        self.assertIn("including Skills identified by both experts", task)
+        self.assertIn("even when all available predictions are empty", task)
+        self.assertIn("overlapping, split, or merged expressions", task)
+        self.assertIn("boundaries that differ from those proposed by either expert", task)
         self.assertIn('{"annotated_sentence":"..."}', task)
+        self.assertIn("Removing all tags must reproduce the original target sentence exactly", task)
+        self.assertIn("Do not provide explanations", task)
         for forbidden in ("NEVER_SEND", "trf_inference", "multi_sample", "bidirectional",
                           "self_reflection", "sampling", "candidates", "sources", "4/5",
                           "skill-trf-historical", "trf-model"):
@@ -505,16 +515,24 @@ class FusionTests(unittest.TestCase):
         self.assertEqual(self.client.chat.call_args.args[0], prompts[0]["messages"])
         self.assertEqual(read_jsonl(path), prompts)
 
-    def test_legacy_template_metadata_does_not_block_retry(self):
+    def test_resume_rejects_retired_metadata_and_unmarked_sources(self):
         self.client.chat.side_effect = [RuntimeError("retry"), response()]
         self.run_agent()
-        use_legacy_prompt_header(self.root)
-        path = self.root / "prompts.jsonl"
-        prompts = read_jsonl(path)
-        prompts[0]["messages"][0]["content"] = "Revised instructions"
-        atomic_write_jsonl(path, prompts)
-        self.assertFalse(self.run_agent("--resume")["has_errors"])
-        self.assertEqual(self.client.chat.call_args.args[0], prompts[0]["messages"])
+        path = self.root / "manifest.json"
+        original = load_json(path)
+        self.credentials.reset_mock()
+        for field in ("prompts_sha256", "template_sha256", "prompt_schema"):
+            manifest = deepcopy(original)
+            if field == "prompt_schema":
+                manifest["sources"]["trf"].pop(field)
+            else:
+                manifest[field] = "b" * 64
+            atomic_write_json(path, manifest)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "Incompatible fusion"):
+                self.run_agent("--resume")
+            self.assertEqual(load_json(path), manifest)
+        self.credentials.assert_not_called()
+        self.client.chat.assert_called_once()
 
     def test_resume_requires_messages_input_data_and_matching_configuration(self):
         self.run_agent()
@@ -756,6 +774,8 @@ class FusionTests(unittest.TestCase):
         for package in ("fusion_agent", "common", "bidirectional_interaction", "self_annotator"):
             shutil.copytree(CODE_ROOT / package, self.project / "code" / package,
                             ignore=shutil.ignore_patterns("__pycache__"))
+        (self.project / "config").mkdir()
+        shutil.copyfile(CODE_ROOT.parent / "config/consensus.json", self.project / "config/consensus.json")
         target = self.project / "scripts/fusion_agent"
         shutil.copytree(CODE_ROOT.parent / "scripts/fusion_agent", target)
         cmd = [shell, "-NoProfile", "-File", str(target / "run.ps1"), "-Preview",

@@ -1,3 +1,4 @@
-Self-reflection. Update your judgments from the latest structured results in the workspace; do not review a full preceding conversation. Skill is the only label. <example_guidance>
+<context>
+<example_guidance>
 <examples>
 Target sentence: <sentence_json>

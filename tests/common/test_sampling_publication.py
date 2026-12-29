@@ -47,10 +47,13 @@ def calls(monkeypatch):
 
 def case_run(branch, monkeypatch, answers, *, workers=1, unavailable=()):
     """Use fixed local predictions, preserving the real scheduler, checkpoints and publication."""
+    from common.initial_assessment import build_initial_prompt
     module, source, opts, client, _ = branch
     opts.limit, opts.samples, opts.workers = len(answers), 5, workers
     template = load_json(source / "prompts/records.json")[0]
     prompts = [dict(template, idx=idx, sentence=SENTENCE) for idx in reversed(answers)]
+    for record in prompts:
+        record["prompts"]["stage1"] = build_initial_prompt(record)
     atomic_write_json(source / "prompts/records.json", prompts)
     manifest = load_json(source / "manifest.json")
     manifest["input_sha256"] = sha256_json(run_contract.inference_inputs(prompts))
@@ -253,7 +256,7 @@ def test_s04_retry_only_revotes_changed_sentence_after_all_replies(branch, calls
 
     api = Retry({1: TimeoutError()} if fails_again else {})
     result = module.runner.run(module.resume_args(), client_factory=lambda **_: api)
-    assert len(api.messages) == (1 if fails_again else 3)
+    assert len(api.messages) == (1 if fails_again else 2)
     assert result["has_errors"] is fails_again
     assert result["summary"]["sentences_with_errors"] == int(fails_again)
     assert calls() == ({1: 2, unchanged["idx"]: 1}, 3, 0, 2)

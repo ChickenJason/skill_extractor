@@ -22,7 +22,7 @@ from trf_interaction import core, runner, reflection, sources
 
 def test_normal_inference_guidance_and_literal_output_contract():
     sentence = "Experience in project planning is required."
-    prompts = inference.build_prompts({"idx": 0, "sentence": sentence}, {"demonstrations": []})
+    prompts = inference.build_prompts({"idx": 0, "sentence": sentence, "query_decision": {"status": "negative", "spans": []}}, {"demonstrations": []})
     assert "TRF" not in prompts["stage1"]
     assert "a Skill itself, part of a longer Skill expression" in prompts["stage2"]
     assert "a Skill is more likely to occur nearby" in prompts["stage2"]
@@ -51,10 +51,9 @@ def test_trf_review_guidance_is_scoped_to_the_expert(fixture):
     for variant in ("evidence", "evidence_answer"):
         task = core.build_stage4_prompt(record, variant)
         assert TRF_ROLES in task and TRF_REVIEW_GUIDANCE in task
-    trf = build_task("trf", record["sentence"])
-    peer = build_task("helpfulness", record["sentence"])
-    assert TRF_ROLES in trf and TRF_REVIEW_GUIDANCE in trf
-    assert TRF_ROLES not in peer and TRF_REVIEW_GUIDANCE not in peer
+    for branch in ("trf", "helpfulness"):
+        task = build_task(branch, record["sentence"])
+        assert TRF_ROLES not in task and TRF_REVIEW_GUIDANCE not in task
     system, workspace, task = render_messages({
         "sentence": record["sentence"], "predictions": {"trf": [], "helpfulness": []},
     })
@@ -71,12 +70,12 @@ def test_sampling_copies_source_without_rewriting(sampling_fixture, already_pres
         mutate_json(path, lambda rows: rows[0]["prompts"].update(stage3="Unverified text"))
     saved = load_json(path)[0]["prompts"]
     source_before = file_hashes(source)
-    client = SamplingClient({3: QwenRequestError("failure", attempts=1, retriable=True)})
+    client = SamplingClient({2: QwenRequestError("failure", attempts=1, retriable=True)})
     result = runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: client)
     snapshot = Path(result["run_root"]) / "input_snapshot.json"
     actual = load_json(snapshot)["records"][0]["prompts"]
     assert actual["stage1"] == saved["stage1"] and actual["stage2"] == saved["stage2"]
-    assert TRF_STAGE2_SELECTION in client.messages[1][-1]["content"]
+    assert TRF_STAGE2_SELECTION in client.messages[0][-1]["content"]
     assert actual["stage3"].count(TRF_STAGE3_BOUNDARY_GUIDANCE.strip()) == int(already_present)
     assert actual["stage3"] == saved["stage3"]
     assert client.messages[-1][-1]["content"] == actual["stage3"]
@@ -100,7 +99,7 @@ def test_every_reflection_round_uses_guidance_and_keeps_original_history(fixture
         options.variant, options.scope, options.helpfulness_run = "all", "all", str(roots["helpfulness"])
     # The first reflection Stage 3 fails; resume must use exactly its frozen prompt.
     offset = 2 if variant == "all" else 0
-    actions = {3 + offset: QwenRequestError("failure", attempts=1, retriable=True)}
+    actions = {2 + offset: QwenRequestError("failure", attempts=1, retriable=True)}
     if offset:
         actions.update({i: '{"annotated_sentence":"Use <skill>SQL</skill> ."}' for i in (1, 2)})
     client = ReflectionClient(actions)
@@ -115,17 +114,16 @@ def test_every_reflection_round_uses_guidance_and_keeps_original_history(fixture
         assert "Target sentence:" not in prompts["stage3"]
         assert prompts["stage3"].count("Return only") == 1
         assert "Review the preceding conversation" not in prompts["stage3"]
-        assert all(TRF_STAGE3_BOUNDARY_GUIDANCE.strip() not in prompts[s] for s in ("stage1", "stage2"))
+        assert set(prompts) == {"stage2", "stage3"}
+        assert TRF_STAGE3_BOUNDARY_GUIDANCE.strip() not in prompts["stage2"]
     for messages in client.messages[offset:]:
         assert len(messages) == 3
         assert [item["role"] for item in messages] == ["system", "user", "user"]
         assert messages[0]["content"] == prefix
         assert "Target sentence:" in prefix
         assert messages[-1]["content"] in (
-            frozen["reflection_prompts"][0]["stage1"],
             frozen["reflection_prompts"][0]["stage2"],
             frozen["reflection_prompts"][0]["stage3"],
-            frozen["reflection_prompts"][1]["stage1"],
             frozen["reflection_prompts"][1]["stage2"],
             frozen["reflection_prompts"][1]["stage3"],
         )
@@ -136,8 +134,8 @@ def test_every_reflection_round_uses_guidance_and_keeps_original_history(fixture
     retry = ReflectionClient()
     runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]), client_factory=lambda **_: retry)
     assert retry.messages[0] == client.messages[-1]
-    for position in (0, 3):
-        assert retry.messages[position][-1]["content"] == frozen["reflection_prompts"][position // 3]["stage3"]
+    for position in (0, 2):
+        assert retry.messages[position][-1]["content"] == frozen["reflection_prompts"][position // 2]["stage3"]
     manifest = load_json(root / "manifest.json")
     assert not {"template_sha256", "prompts_sha256"} & manifest.keys()
 

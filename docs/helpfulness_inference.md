@@ -18,9 +18,9 @@ prompts/records.json     固定检索结果、编号映射和三段提示词
         ├─ preview.py    离线预览到此结束
         ▼
 AskQwen_helpfulness.py   每个目标句独立开启一段对话
-        ├─ Stage 1       初判目标句的技能词，格式有误时记录错误并继续
+        ├─ Stage 1       复用目标句自标注，只裁决未决句，跳过弃权句
         ├─ Stage 2       逐例给出 1～5 分及理由，校验失败则停止该句
-        └─ Stage 3       结合前两轮对话中的初判、示例和评分标注目标句
+        └─ Stage 3       结合对话中的初判、示例和评分标注目标句
         │
         ▼
 skill_spans.py           去标签核对原句，生成零基字符跨度
@@ -53,8 +53,8 @@ inference_outputs.py     按 idx 导出预测、实际提示词、状态、过�
 
 #### Process
 
-- PowerShell 把参数转发给 `runner.py`。公共运行流程加载配置和检索结果，生成每句的提示词记录。每句执行一条三阶段对话，温度固定为 `0.0`，不执行自标注器的五次采样和投票。
-- [共享配置](../config/annotation_defaults.json)中的 `max_tokens` 为 1024。Helpfulness 需要在一次回答中列出所有示例的评分和理由，默认将上限提高到 4096。这个上限对三次请求分别生效。显式传入 `-MaxTokens 2048` 时，每个阶段的上限都变成 2048。
+- PowerShell 把参数转发给 `runner.py`。公共运行流程加载配置和检索结果，生成每句的提示词记录。目标句初判来自已有自标注或共享裁决。弃权句整句跳过。其余句子的评分和最终标注各请求一次，温度固定为 `0.0`。
+- [共享配置](../config/annotation_defaults.json)中的 `max_tokens` 为 1024。Helpfulness 需要在一次回答中列出所有示例的评分和理由，默认将上限提高到 4096。显式传入 `-MaxTokens 2048` 时，Stage 2 和 3 的上限都变成 2048。两路共享的裁决沿用配置文件中的上限。
 - 默认配置展开后的主要参数如下。每阶段最多尝试 5 次，含首次请求。客户端仅对可重试的请求错误重试，收到回答后的格式校验由各阶段处理。
 
 ```text
@@ -93,7 +93,7 @@ generation.max_retries=5
 
 #### Process
 
-**直接检索必须指定示例集、测试集和自标注决策文件。** 句子向量默认按文件名查找。缺少自标注结果或向量时，按需执行下面的在线命令。
+**直接检索必须指定示例集、测试集和自标注决策文件。** 示例决策未覆盖目标句时，直接检索和快照检索均需额外指定测试集自标注的 `-QueryDecisions`（Python 用 `--query-decisions`）。 句子向量默认按文件名查找。缺少自标注结果或向量时，按需执行下面的在线命令。
 
 ```powershell
 # 缺少完整决策时，先在线标注全部示例。不要用 -Limit 截断示例集
@@ -187,7 +187,7 @@ $$
 
 ### 1.5 Stage 1 初判目标句的技能词
 
-**[skill_prompts.py](../code/common/skill_prompts.py)**、**[core.py](../code/helpfulness_inference/core.py)**、**[AskQwen_helpfulness.py](../code/helpfulness_inference/AskQwen_helpfulness.py)**
+**[initial_assessment.py](../code/common/initial_assessment.py)**、**[core.py](../code/helpfulness_inference/core.py)**、**[AskQwen_helpfulness.py](../code/helpfulness_inference/AskQwen_helpfulness.py)**
 
 #### Input
 
@@ -195,14 +195,16 @@ $$
 
 #### Process
 
-第一轮只发送目标句和技能词初判要求，与 TRF 共用提示词。此时模型看不到示例，不需要复制原句或给出字符位置。
+[初判模块](../code/common/initial_assessment.py)按编号和原句核对目标句的 `query_decision`。正例按原文顺序保留每个已接受的技能词，负例使用空列表。程序把初步标注和评分任务合并成第一条用户消息。以下是初标部分的示例。
 
 ```text
-Task: identify possible Skill terms in the target sentence. Skill is the only label. List each
-possible skill term, or represent None with has_skill=false and skills=[]. Return only a JSON
-object with boolean has_skill and string-list skills. If has_skill=true, skills must be nonempty.
+The following is a preliminary Skill annotation from self-annotation consensus.
 Target sentence: "Work in a way that is patient-centred and inclusive ."
+Preliminary annotation: {"has_skill": true, "skills": ["patient-centred", "inclusive"]}
+Use it as a reference. It may omit Skills or contain incorrect spans.
 ```
+
+仅 `unsolved` 使用[五次采样裁决提示词](../code/common/prompt_template/adjudicate_stage1.txt)。两路共用有效裁决，失败时保留错误并停止本句。`abstained` 跳过整句，补齐五次有效回答后可[续跑](../README.md#trf-和-helpfulness-基线断点恢复)。
 
 #### Output
 
@@ -221,15 +223,15 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 #### Process
 
 - **整理伪标注。** 先按原文起止位置排序，再从 `pseudo_annotation.spans` 依次取 `text`。同名技能出现多次就保留多次，例如 `SQL and SQL` 中两处都被接受时，数组为 `["SQL","SQL"]`。负例为 `[]`。
-- **逐例评分。** 依据当前目标句及第一轮初判，每例给出 1～5 的整数分，并用不超过 16 个英文单词的一句话说明理由。1 表示最少帮助，5 表示最多帮助。示例答案来自模型自标注，模型也可以在理由中指出它认为的漏标或误标。
+- **逐例评分。** 依据当前目标句及初步标注，每例给出 1～5 的整数分，并用不超过 16 个英文单词的一句话说明理由。1 表示最少帮助，5 表示最多帮助。示例答案来自模型自标注，模型也可以在理由中指出它认为的漏标或误标。
 - **校验并对齐。** `parse_stage2()` 按 `example_id_map` 检查编号，收到乱序评分后会恢复到入选顺序。编号漏报、重复、越界或字段不合规都会触发 `format_error`，保留原始回答，停止该句，不调用 Stage 3。
 
 <details>
 <summary>查看 Stage 2 实际提示词节选（保留示例 1 和 4，用 [...] 标出省略部分）</summary>
 
 ```text
-Assess how helpful each example is for extracting Skill spans from the target sentence. Use the
-earlier preliminary Skill-term assessment. The example answers below are model pseudo-labels and
+Assess how helpful each example is for extracting Skill spans from the target sentence. Consider the preliminary Skill
+annotation, including possible omissions and incorrect boundaries. Check the entire target even if the list is empty. The example answers below are model pseudo-labels and
 may be wrong. Score each example exactly once from 1 (least helpful) to 5 (most helpful), and
 give a short reason. Do not treat retrieval consistency as a helpfulness score.
 Example 1:
@@ -258,7 +260,7 @@ never in a key. Check the keys and IDs silently before sending.
 | `reason` | 须为非空字符串，每条理由按 `len(reason.split())` 计 1～16 词。提示词要求一句话，程序不另做断句或语言识别 |
 | 没有示例 | 返回 `{"helpfulness":[]}`，继续执行 Stage 3 |
 
-**计词与失败处理。** 连续空格、制表符和换行均作分隔，`problem-solving` 计 1 词。恰好 16 词通过。任一条达到 17 词，整份评分记为 `format_error`，不进入 Stage 3。错误信息包含 `example_id`、上限和实际词数。`attempts.jsonl` 保留原始回答，程序不截断理由。基线续跑从该句的 Stage 1 重试。
+**计词与失败处理。** 连续空格、制表符和换行均作分隔，`problem-solving` 计 1 词。恰好 16 词通过。任一条达到 17 词，整份评分记为 `format_error`，不进入 Stage 3。错误信息包含 `example_id`、上限和实际词数。`attempts.jsonl` 保留原始回答，程序不截断理由。基线续跑沿用初判，从该句的 Stage 2 重试。
 
 **冻结结构。** [core.py](../code/helpfulness_inference/core.py) 要求 `max_reason_words=16`，核对示例映射和 Stage 2 的输出要求。只检查任务区域，示例内容中出现类似字样不影响判断。
 
@@ -278,8 +280,8 @@ never in a key. Check the keys and IDs silently before sending.
 
 #### Process
 
-1. **沿用对话历史。** 与 TRF 相同，第三次请求包含五条消息 `[U1, A1, U2, A2, U3]`。U 表示提示词，A 表示模型回答。A1 是初判，U2 列出示例和伪标注，A2 是通过校验的原始评分和理由。即使评分顺序不同，模型也可按 `example_id` 对应示例。
-2. **追加固定任务。** U3 只包含标注要求、输出格式和目标原句。检索示例及其伪标注、评分与理由只在第二轮问答中出现。所有示例都可参考，帮助度没有硬性分数门槛。模型可以修改初判。
+1. **沿用对话历史。** 已有共识时，Stage 3 请求包含三条消息 `[初标与 U2, A2, U3]`。未决句还带上共享裁决问答，共五条消息 `[U1, A1, U2, A2, U3]`。U2 列出示例和伪标注，A2 是通过校验的原始评分和理由。即使评分顺序不同，模型也可按 `example_id` 对应示例。
+2. **追加固定任务。** U3 只包含标注要求、输出格式和目标原句。检索示例及其伪标注、评分与理由只在 Stage 2 的问答中出现。所有示例都可参考，帮助度没有硬性分数门槛。模型可以修改初判。
 3. **保存实际提示词。** 新运行在 `prompts/records.json` 中保存完整的 U3，预览与执行使用同一段文字。若 Stage 2 校验失败，程序不发送 U3，导出的 `prompts.jsonl` 中 `prompts.stage3` 为 `null`。
 
 <details>
@@ -287,8 +289,8 @@ never in a key. Check the keys and IDs silently before sending.
 
 ```text
 Use the earlier Skill-term assessment and the Stage 2 helpfulness scores and reasons to mark
-Skill spans in the target sentence. Match each rating to its example by example_id. The
-initial assessment may be revised. Pseudo-labels may be wrong. Use helpfulness as guidance
+Skill spans in the target sentence. Match each rating to its example by example_id. Revise
+the initial assessment as needed, including adding missed skills to an empty list. Pseudo-labels may be wrong. Use helpfulness as guidance
 without a hard score cutoff.
 Copy the target sentence character for character. Only insert <skill> and </skill> around
 exact, contiguous Skill spans. In slash or coordinated phrases, never repeat a shared word to
@@ -303,7 +305,7 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 
 </details>
 
-**恢复。** 基线与多次采样共用结构校验。预览、续跑或离线读取时拒绝缺失字段、旧评分占位符和不合规的三段任务。模板更新后仍使用原快照。
+**恢复。** 基线清单要求 `settings.prompt_schema=helpfulness-adjudication-v1`。基线与多次采样共用结构校验，反思也使用同一个[评分解析器](../code/helpfulness_inference/core.py)。`max_reason_words` 必须是整数 16，缺失、置空或修改都会导致校验失败。还原基线会话时必须能识别[初判来源](../README.md#基线共用目标句初判)。旧评分占位符和不合规的任务会在请求前被拒绝。模板更新后仍使用符合当前协议的冻结任务。
 
 #### Output
 
@@ -350,10 +352,11 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 
 | `statuses.jsonl` 中的状态 | 含义 | `prediction` | 续跑行为 |
 | --- | --- | --- | --- |
-| `complete` | 三次请求均成功，Stage 2 和 Stage 3 校验通过 | 含技能的预测或有效的空跨度列表 | 校验后跳过 |
-| `request_error` | 任一阶段请求失败，保留已收到的响应 | `null` | 从 Stage 1 重试 |
-| `format_error` | Stage 2 评分无效，或 Stage 3 回答无法解析或还原 | `null` | 从 Stage 1 重试 |
-| `pending` | 当前没有已提交的整句尝试 | `null` | 从 Stage 1 开始 |
+| `complete` | 初判可用，Stage 2 和 Stage 3 校验通过 | 含技能的预测或有效的空跨度列表 | 校验后跳过 |
+| `request_error` | 任一阶段请求失败，保留已收到的响应 | `null` | 复用有效初判，缺失时裁决，再从 Stage 2 重试 |
+| `format_error` | 裁决或评分无效，或 Stage 3 回答无法解析或还原 | `null` | 复用有效初判，缺失时裁决，再从 Stage 2 重试 |
+| `skipped_abstained` | 弃权，整句未调用模型 | `null` | 补齐五次有效回答后按新决策执行 |
+| `pending` | 当前没有已提交的整句尝试 | `null` | 读取目标句决策，按需裁决 |
 
 #### Output
 

@@ -8,21 +8,24 @@ import sys
 
 from common.consensus.config import consensus_scope
 from common.checkpoint_log import CheckpointLog
+from common.initial_assessment import SharedAdjudication, build_initial_prompt, validate_initial_evidence
 from common.concurrent_executor import Conversation, Performance, execute_conversations
 from common.inference_outputs import (
-    attempt_identity, latest_attempts, outputs_intact, same_resume_settings, write_result_artifacts,
+    attempt_identity, finished, latest_attempts, outputs_intact, same_resume_settings, write_result_artifacts,
 )
 from common.io_utils import atomic_write_json, resolve_project_path, sha256_json, utc_now, validate_run_id
 from common.qwen_runtime import apply_resolved_provider, require_resume_provider, resolve_provider
 from common.run_contract import (
-    RUN_SCHEMA, baseline_prompts, bind_checkpoint, checkpoint_identity, inference_inputs, read_baseline, track_attempts,
+    RUN_SCHEMA, apply_query_update, baseline_prompts, bind_checkpoint, checkpoint_identity,
+    inference_inputs, read_baseline, track_attempts,
 )
 from common.skill_spans import PARSER_VERSION
 from demo_retrieval.cli import check_inputs
-from demo_retrieval.core import load_sentences
+from demo_retrieval.core import load_sentences, query_decisions, validate_query_decision
 from demo_retrieval.ranking import RANKING_RULES
 from self_annotator.config import load_config
-from common.provenance import PROMPT_SCHEMA, check_inference_source, validate_prompt
+from self_annotator.records import annotation_source
+from common.provenance import PROMPT_SCHEMA, annotation_origin, check_inference_source, validate_prompt
 
 
 def parse_inference_args(argv, description, branch):
@@ -41,6 +44,8 @@ def parse_inference_args(argv, description, branch):
         "--decisions",
         help="Self-annotation decisions JSONL, required for direct retrieval",
     )
+    parser.add_argument("--query-decisions", help="Published target decisions, including a new "
+                        "publication for previously abstained targets on --resume")
     if branch == "trf":
         parser.add_argument("--trf-input")
         parser.add_argument("--trf-embeddings")
@@ -78,8 +83,8 @@ def prompt_records(inputs, args, progress, prepare):
     records = []
     for position, query in enumerate(queries, 1):
         idx = query["idx"]
-        records.append({"idx": idx, "sentence": query["sentence"],
-                        **prepare(query, inputs["by_idx"][idx])})
+        target = {**query, "query_decision": validate_query_decision(query, inputs["query_decisions"][idx])}
+        records.append({**target, **prepare(target, inputs["by_idx"][idx])})
         if progress and (position == 1 or position == total or position % interval == 0):
             progress(f"Prompts/retrieval {position}/{total} idx={idx}")
     return records
@@ -96,6 +101,7 @@ def _settings(args, branch, config, config_path):
         tokens = args.max_tokens if args.max_tokens is not None else max(4096, tokens)
     return {
         "config_path": str(config_path),
+        "stage1_max_tokens": int(generation["max_tokens"]),
         "model": model, "limit": args.limit,
         "generation": {"temperature": 0.0, "max_tokens": tokens,
                        "timeout_seconds": float(generation["timeout_seconds"]),
@@ -104,11 +110,40 @@ def _settings(args, branch, config, config_path):
 
 
 def _has_explicit_inputs(args, branch):
-    fields = ("demo_input", "query_input", "decisions", "retrieval_input",
+    fields = ("demo_input", "query_input", "decisions", "query_decisions", "retrieval_input",
               "demo_embeddings", "query_embeddings", "uncertainty_audit")
     if branch == "trf":
         fields = (*fields, "trf_input", "trf_embeddings")
     return any(getattr(args, field, None) is not None for field in fields)
+
+
+def _refresh_abstentions(project_root, args, manifest, prompts):
+    """Promote only previously skipped records. Never rebuild the shared demonstration set."""
+    deferred = [p for p in prompts if p["query_decision"]["status"] == "abstained"]
+    if not deferred:
+        return
+    saved = manifest["settings"]["inputs"]
+    original = next(saved[k]["path"] for k in ("query_decisions", "decisions", "snapshot_decisions")
+                    if k in saved)
+    path = resolve_project_path(project_root, args.query_decisions or original).resolve()
+    if not args.query_decisions and not path.is_file():
+        return  # Portable snapshot. The caller can supply an updated publication later.
+    publication, rows = annotation_source(path)
+    decisions = query_decisions(deferred, rows, path, publication, require_five=True)
+    origin = annotation_origin(publication)
+    for prompt in deferred:
+        idx = prompt["idx"]
+        decision = decisions[idx]
+        if decision is None or decision["status"] == "abstained":
+            continue
+        stage1 = build_initial_prompt({**prompt, "query_decision": decision})
+        update = bind_checkpoint({
+            "idx": idx, "sentence": prompt["sentence"], "decision": decision, "stage1": stage1,
+            "valid_votes": 5, "origin": origin, "source": str(path),
+            "parsed_sha256": publication["parsed_sha256"],
+        }, manifest["config_sha256"], "query_update")
+        manifest.setdefault("query_updates", {})[str(idx)] = update
+        apply_query_update(prompt, update, manifest)
 
 
 def _check_resume_overrides(project_root, args, branch, manifest, prompts, config, config_path,
@@ -125,6 +160,8 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
             raise ValueError("Resume settings differ. Use a new run-id.")
     if args.config is not None:
         expected = _settings(args, branch, config, config_path)
+        if expected["stage1_max_tokens"] != saved["stage1_max_tokens"]:
+            raise ValueError("Resume settings differ. Use a new run-id.")
         if args.model is None and expected["model"] != saved["model"]:
             raise ValueError("Resume settings differ. Use a new run-id.")
         if (branch != "helpfulness" or args.max_tokens is None) and (
@@ -139,7 +176,18 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
         if args.trf_top_k != saved_retrieval.get("trf_top_k"):
             raise ValueError("Resume settings differ. Use a new run-id.")
 
-    if not _has_explicit_inputs(args, branch):
+    deferred_run = manifest.get("query_updates") or any(
+        p["query_decision"]["status"] == "abstained" for p in prompts)
+    if deferred_run:
+        # Re-publishing the same self-annotation run can change both its hashes and
+        # the pool of eligible examples. Keep retrieval frozen for every target.
+        for name in ("query_input", "demo_input", "decisions", "retrieval_input", "demo_embeddings",
+                     "query_embeddings", "uncertainty_audit", "trf_input", "trf_embeddings"):
+            requested = getattr(args, name, None)
+            if requested is not None and str(resolve_project_path(project_root, requested).resolve()) != (
+                    saved["inputs"].get(name, {}).get("path")):
+                raise ValueError("Resume inputs differ. Use --query-decisions for repaired targets.")
+    if deferred_run or not _has_explicit_inputs(args, branch):
         # Even without CLI flags, if the original query file still sits on disk and was
         # edited in place, reject resuming with stale frozen queries.
         raw_query = saved.get("inputs", {}).get("query_input", {}).get("path")
@@ -166,7 +214,7 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
         getattr(effective, k) is not None for k in ("demo_input", "decisions", "demo_embeddings", "uncertainty_audit")
     ):
         effective.retrieval_input = saved_inputs["retrieval_input"]["path"]
-    field_map = ("query_input", "demo_input", "decisions", "demo_embeddings",
+    field_map = ("query_input", "demo_input", "decisions", "query_decisions", "demo_embeddings",
                  "query_embeddings", "uncertainty_audit")
     if branch == "trf":
         field_map = (*field_map, "trf_input", "trf_embeddings")
@@ -180,6 +228,7 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
 
     current_settings = _settings(effective, branch, config, config_path)
     if args.config is None:
+        current_settings["stage1_max_tokens"] = saved["stage1_max_tokens"]
         # Preserve frozen model/generation when --config/--model/--max-tokens were omitted.
         if args.model is None:
             current_settings["model"] = saved["model"]
@@ -197,6 +246,10 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
                             retrieval=retrieval)
     if not same_resume_settings(saved, current_settings):
         raise ValueError("Resume settings differ. Use a new run-id.")
+    if inputs["queries"][:effective.limit] != [
+        {"idx": p["idx"], "sentence": p["sentence"]} for p in prompts
+    ]:
+        raise ValueError("Resume queries or retrieval evidence differ. Use a new run-id.")
     generated = generate(inputs, effective, render=False)
     if not same_inputs(inference_inputs(prompts), generated):
         raise ValueError("Resume queries or retrieval evidence differ. Use a new run-id.")
@@ -235,14 +288,15 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, same_inp
         else:
             provider = manifest["provider"]["resolved"]
         model = {**model_dict, "provider": provider}
-        check_inference_source(saved_settings, branch)
         prompts = baseline_prompts(root, manifest)
         for record in prompts:
             validate_prompt(record, branch)
+            validate_initial_evidence(record)
         _check_resume_overrides(
             project_root, args, branch, manifest, prompts, config, path,
             load_inputs=load_inputs, generate=generate, same_inputs=same_inputs,
         )
+        _refresh_abstentions(project_root, args, manifest, prompts)
         return execute_inference(
             root, prompts, manifest, workers=args.workers, resume=True,
             credentials=lambda: require_credentials(model),
@@ -275,10 +329,11 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, same_inp
     generated = generate(inputs, args, progress)
     for record in generated:
         validate_prompt(record, branch)
-    credentials = require_credentials(model)
+    credentials = (require_credentials(model) if any(
+        r["query_decision"]["status"] != "abstained" for r in generated) else None)
     prompts, manifest = prepare_inference(
         root, branch, generated, settings, inputs, model, config,
-        base_url=credentials[1], workers=args.workers,
+        base_url=credentials[1] if credentials else None, workers=args.workers,
     )
     return execute_inference(
         root, prompts, manifest, workers=args.workers, resume=False,
@@ -297,7 +352,7 @@ def inference_main(argv, label, parse_args, run):
 
         result = run(args, progress=None if args.no_progress else report)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return int(result["statuses"].get("complete") != result["expected_queries"])
+        return int(not finished(result["statuses"], result["expected_queries"]))
     except Exception as error:
         print(f"{label} inference failed: {error}", file=sys.stderr)
         return 1
@@ -337,7 +392,8 @@ def execute_inference(root, prompts, manifest, *, workers, resume=False, credent
     """Share commit, recovery and output timing across TRF and Helpfulness."""
     log = CheckpointLog(root, filename="attempts.jsonl", append=append_attempt)
     latest, attempts = latest_attempts(log.path, prompts, manifest)
-    pending = [Conversation(p) for p in prompts if latest.get(p["idx"], {}).get("status") != "complete"]
+    active = [p for p in prompts if p["query_decision"]["status"] != "abstained"]
+    pending = [Conversation(p) for p in active if latest.get(p["idx"], {}).get("status") != "complete"]
     manifest_path = root / "manifest.json"
 
     def report(message):
@@ -349,25 +405,26 @@ def execute_inference(root, prompts, manifest, *, workers, resume=False, credent
         summary = write_result_artifacts(root, prompts, attempts, latest, manifest=manifest)
         manifest["summary"] = summary
         if not interrupted:
-            complete = summary["statuses"].get("complete", 0) == len(prompts)
+            complete = finished(summary["statuses"], len(prompts))
             manifest["status"] = "completed" if complete else "completed_with_errors"
             if pending or "completed_at" not in manifest:
                 manifest["completed_at"] = utc_now()
         atomic_write_json(manifest_path, manifest)
 
     ready_message = (f"Online inference: total={len(prompts)}, "
-                     f"already_complete={len(prompts) - len(pending)}, pending={len(pending)}")
+                     f"already_complete={len(active) - len(pending)}, pending={len(pending)}, "
+                     f"skipped_abstained={len(prompts) - len(active)}")
     if not pending:
         report(ready_message)
         if resume and outputs_intact(root, manifest, len(prompts)):
-            report(f"All queries already complete; output={root}")
+            report(f"No eligible queries pending; output={root}")
             return {"run_root": str(root), **manifest["summary"]}
         # A previous process may have died after its last append or midway through
         # publishing. No credentials or clients are needed to repair the outputs.
         if resume:
             manifest["resumed_at"] = utc_now()
         publish()
-        report(f"All queries already complete; output={root}")
+        report(f"No eligible queries pending; output={root}")
         return {"run_root": str(root), **manifest["summary"]}
 
     api_key, base_url = credentials()
@@ -387,6 +444,8 @@ def execute_inference(root, prompts, manifest, *, workers, resume=False, credent
         if attempt["idx"] != idx:
             raise ValueError(f"Unexpected attempt for idx={idx}")
         attempt.update(attempt_identity(manifest))
+        if "query_update_sha256" in task.record:
+            attempt["query_update_sha256"] = task.record["query_update_sha256"]
         with log.commit(bind_checkpoint(attempt, manifest["config_sha256"])):
             attempts.append(attempt)
             latest[idx] = attempt
@@ -397,9 +456,11 @@ def execute_inference(root, prompts, manifest, *, workers, resume=False, credent
 
     with log.compact_on_exit(finish):
         report(ready_message)
+        adjudication = SharedAdjudication(root.parent.parent / "shared_stage1", manifest, latest)
         execute_conversations(
             pending, create_client=partial(create_client, api_key=api_key, base_url=base_url),
-            run_conversation=run_conversation, generation=manifest["settings"]["generation"],
+            run_conversation=partial(run_conversation, initial=adjudication),
+            generation=manifest["settings"]["generation"],
             secrets=[api_key], progress=progress, performance=performance, commit=commit,
         )
     summary = manifest["summary"]

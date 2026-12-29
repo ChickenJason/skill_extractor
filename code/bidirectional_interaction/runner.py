@@ -1,4 +1,4 @@
-"""Review TRF/Helpfulness predictions using private prefixes and a one-round workspace."""
+"""Let TRF and Helpfulness refine their own predictions using the previous round's answers."""
 
 from __future__ import annotations
 
@@ -128,10 +128,7 @@ def _prepare(args, preview):
         snapshot = load_json(root / "input_snapshot.json")
         records = indexed(snapshot["records"], "Frozen inputs")
         require(bool(records), "Empty frozen inputs")
-        digest = input_digest(snapshot["records"])
-        # Legacy input_sha256 included prompt text and only identifies the old checkpoints.
-        if "prompts_sha256" not in manifest:
-            require(digest == manifest.get("input_sha256"), "Frozen inputs changed")
+        require(input_digest(snapshot["records"]) == manifest.get("input_sha256"), "Frozen inputs changed")
         saved = required_jsonl(root, "checkpoints.jsonl")
         require(saved.keys() == records.keys(), "Checkpoint queries differ from frozen inputs")
         identity = check_identity(manifest)

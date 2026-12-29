@@ -11,7 +11,7 @@ from common.provenance import check_origin
 from common.io_utils import sha256_file, sha256_json, require
 from common.io_utils import atomic_write_json, load_json, utc_now
 from demo_retrieval.core import (
-    CLOSE_TAG, OPEN_TAG, load_sentences, retrieve, validate_pseudo_annotation,
+    CLOSE_TAG, OPEN_TAG, load_sentences, retrieve, validate_pseudo_annotation, validate_query_decision,
 )
 from demo_retrieval.ranking import RANKING_RULES, ranking_metadata
 
@@ -48,6 +48,8 @@ def save_snapshot(
     metadata = ranking_metadata(params["ranking_rule"])
     records = [retrieve(query, inputs, neighbors=params["neighbors"],
                         examples=params["examples"]) for query in inputs["queries"]]
+    for record in records:
+        record["query_decision"] = inputs["query_decisions"][record["idx"]]
     selected_ids = {item["idx"] for record in records for item in record["demonstrations"]}
     vectors = {str(idx): list(inputs["demo_vectors"][idx]) for idx in sorted(selected_ids)}
     check_origin(inputs["annotation"])
@@ -122,6 +124,7 @@ def load_snapshot(
         raise ValueError("Retrieval snapshot query count differs from test set")
     same = manifest.get("same_dataset") is True
     selected_ids: set[int] = set()
+    decisions = {}
     for query, record in zip(queries, records):
         if OPEN_TAG in query["sentence"] or CLOSE_TAG in query["sentence"]:
             raise ValueError(
@@ -130,6 +133,11 @@ def load_snapshot(
         if (not isinstance(record, dict) or type(record.get("idx")) is not int
                 or record["idx"] != query["idx"] or record.get("sentence") != query["sentence"]):
             raise ValueError(f"Retrieval snapshot query idx/sentence differs at idx={query['idx']}")
+        require("query_decision" in record, "Missing query_decision. Rebuild the retrieval snapshot.")
+        decision = record.pop("query_decision")
+        if same or decision is not None:
+            validate_query_decision(query, decision)
+        decisions[query["idx"]] = decision
         selected = record.get("demonstrations")
         if not isinstance(record.get("nearest"), list) or not isinstance(selected, list):
             raise ValueError(f"Retrieval snapshot requires example lists at idx={query['idx']}")
@@ -157,5 +165,6 @@ def load_snapshot(
             raise ValueError(f"Retrieval snapshot vector idx={idx} is not normalized")
         vectors[idx] = tuple(float(v) for v in value)
     return {"manifest": manifest, "parameters": params, "queries": queries,
+            "query_decisions": decisions,
             "records": records, "by_idx": {r["idx"]: r for r in records},
             "demo_vectors": vectors, "dimension": dimension}

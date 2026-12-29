@@ -7,10 +7,10 @@ import json
 from typing import Any
 
 from common.prompt_templates import render_template
-from common.run_contract import STAGES as STAGES  # Preserve the public stage order for callers.
+from common.run_contract import REFLECTION_STAGES
 from common.skill_prompts import (
     NO_EXAMPLES, TRF_EXAMPLE_GUIDANCE, TRF_REVIEW_GUIDANCE, TRF_ROLES, TRF_STAGE2_SELECTION,
-    TRF_STAGE3_BOUNDARY_GUIDANCE, build_reflection_stage1_prompt,
+    REFLECTION_STAGE3_OUTPUT, TRF_STAGE3_BOUNDARY_GUIDANCE, reflection_context,
 )
 
 VARIANTS = ("evidence", "evidence_answer", "self_reflection")
@@ -62,7 +62,7 @@ def cohort(records: list[dict[str, Any]], selected_groups: list[str], reflection
     eligible = [r["idx"] for r in records if r["eligible"]]
     disagree = [r["idx"] for r in records if r["disagrees"]]
     selected = {g: [r["idx"] for r in records if schedule(r, g) == "pending"] for g in selected_groups}
-    planned = {g: len(ids) * (3 * reflection_rounds if g.startswith("self_reflection_") else 1)
+    planned = {g: len(ids) * (len(REFLECTION_STAGES) * reflection_rounds if g.startswith("self_reflection_") else 1)
                for g, ids in selected.items()}
     return {
         "selected_queries": [r["idx"] for r in records],
@@ -126,7 +126,7 @@ def build_reflection_prefix(record: dict[str, Any]) -> str:
             trfs_json=json.dumps([item["word"] for item in trfs], ensure_ascii=False),
         ))
     return render_template(
-        __file__, "reflection_prefix", example_guidance=TRF_EXAMPLE_GUIDANCE,
+        __file__, "reflection_prefix", context=reflection_context(record), example_guidance=TRF_EXAMPLE_GUIDANCE,
         examples="\n".join(blocks) or NO_EXAMPLES,
         sentence_json=json.dumps(record["sentence"], ensure_ascii=False),
     )
@@ -138,13 +138,12 @@ def build_reflection_prompts(record: dict[str, Any], round_number: int) -> dict[
     if not record["trf_eligible"]:
         raise ValueError("Cannot reflect on an incomplete TRF source")
     return {
-        "stage1": build_reflection_stage1_prompt(round_number),
         "stage2": render_template(
             __file__, "reflection_stage2", round_number=round_number, selection=TRF_STAGE2_SELECTION,
         ) + "\n",
         "stage3": render_template(
             __file__, "reflection_stage3", round_number=round_number,
-            boundary_guidance=TRF_STAGE3_BOUNDARY_GUIDANCE,
+            boundary_guidance=TRF_STAGE3_BOUNDARY_GUIDANCE, output=REFLECTION_STAGE3_OUTPUT,
         ) + "\n",
     }
 

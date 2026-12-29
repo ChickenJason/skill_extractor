@@ -1,3 +1,3 @@
 Self-reflection round <round_number>.
-Using this round's Stage 1 assessment and the fixed examples, reassess relevant TRFs in the target sentence. Remove irrelevant cues and look for overlooked words that could signal nearby Skills. <selection>
+Using the fixed examples, reassess relevant TRFs in the target sentence. Compare the previous cues with the current annotation. Remove irrelevant cues and look for overlooked words that could signal nearby Skills, including outside the marked spans. <selection>
 Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["term"]}; use {"trfs":[]} if none. No explanation.

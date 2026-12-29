@@ -30,21 +30,22 @@ def make_baseline(runner, tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(runner, "require_credentials", lambda *_: ("secret", "https://invalid.local"))
     flags = fixture.REQUIRED_CLI if runner is trf else fixture.REQUIRED_CLI[:6]
+    from tests.run_fixtures import publish_targets
+    flags = [*flags, "--query-decisions", str(publish_targets(tmp_path / fixture.FIXTURE_PATHS["query_input"]))]
     root = tmp_path / "output" / runner.__package__ / "base"
     calls = []
 
     def run(*extra, fail=None, progress=None):
         class Client:
             def chat(self, messages, **kwargs):
-                sentence = json.loads(messages[0]["content"].split("Target sentence: ")[-1])
+                sentence = json.loads(messages[0]["content"].split("Target sentence: ")[1].splitlines()[0])
                 idx = int(sentence[-1])
-                stage = (len(messages) + 1) // 2
+                stage = (len(messages) + 3) // 2
                 calls.append((idx, stage))
                 if (idx, stage) == fail:
                     raise TimeoutError("secret")
-                if stage == 1:
-                    reply = {"has_skill": True, "skills": ["SQL"]}
-                elif stage == 2:
+                assert 'Preliminary annotation: {"has_skill": true, "skills": ["SQL"]}' in messages[0]["content"]
+                if stage == 2:
                     reply = {"trfs": ["sql"]} if runner is trf else {"helpfulness": [
                         {"example_id": n, "score": n, "reason": sentence} for n in (1, 2)]}
                 else:
@@ -91,7 +92,7 @@ def test_each_conversation_syncs_but_only_one_full_publication(baseline, monkeyp
     monkeypatch.setattr(runner, "append_jsonl", track)
     result = run("--workers", workers)
     assert result["statuses"] == {"complete": 4}
-    assert len(calls) == 12 and len(stored) == 4
+    assert len(calls) == 8 and len(stored) == 4
     assert not (root / "checkpoint_updates.jsonl").exists()
     assert writes == Counter({"records.json": 1, "manifest.json": 2, "summary.json": 1,
                               **{name: 1 for name in RESULT_FILE_NAMES}})
@@ -101,7 +102,7 @@ def test_each_conversation_syncs_but_only_one_full_publication(baseline, monkeyp
     assert manifest["summary"] == load_json(root / "summary.json")
     assert manifest["performance"]["checkpoint_writes"] == 4
     assert manifest["performance"]["checkpoint_seconds"] >= 0
-    assert manifest["summary"]["usage_all_attempts"]["total_tokens"] == 84
+    assert manifest["summary"]["usage_all_attempts"]["total_tokens"] == 56
     if runner is helpfulness:
         by_idx = {row["idx"]: row["stage3_prompt"] for row in stored}
         for row in read_jsonl(root / "prompts.jsonl"):
@@ -132,15 +133,15 @@ def test_resume_only_missing_conversations_preserves_permanent_log(baseline, mon
         patch.setattr(runner, "append_jsonl", crash)
         with pytest.raises(OSError, match="disk fault"):
             run()
-    assert len(calls) == 6 and not (root / "summary.json").exists()
+    assert len(calls) == 4 and not (root / "summary.json").exists()
     prefix = path.read_bytes().splitlines(keepends=True)[0]
     calls.clear()
     result = run("--resume", "--workers", "2")
     first_missing = 3 if stop in ("after", "no_newline") else 2
-    assert sorted(calls) == [(i, j) for i in range(first_missing, 5) for j in (1, 2, 3)]
+    assert sorted(calls) == [(i, j) for i in range(first_missing, 5) for j in (2, 3)]
     assert path.read_bytes().startswith(prefix) and path.read_bytes().endswith(b"\n")
     assert sorted(r["idx"] for r in read_jsonl(path)) == [1, 2, 3, 4]
-    assert result["attempt_records"] == 4 and result["usage_all_attempts"]["total_tokens"] == 84
+    assert result["attempt_records"] == 4 and result["usage_all_attempts"]["total_tokens"] == 56
 
 
 @pytest.mark.parametrize("bad", [b'{"idx":\n', b'{"idx":777}\n', b'{"idx":2,"status":"complete"}\n'])
@@ -176,14 +177,14 @@ def test_ctrl_c_during_append_publishes_aligned_rows_and_resumes_failed_query(ba
     assert [r["status"] for r in read_jsonl(root / "statuses.jsonl")] == [
         "request_error", "complete", "pending", "pending"]
     summary = load_json(root / "summary.json")
-    assert summary["attempt_records"] == 2 and summary["successful_stage_calls"] == 4
+    assert summary["attempt_records"] == 2 and summary["successful_stage_calls"] == 2
     assert load_json(root / "manifest.json")["summary"] == summary
     calls.clear()
     result = run("--resume")
-    assert calls == [(i, j) for i in (1, 3, 4) for j in (1, 2, 3)]
+    assert calls == [(i, j) for i in (1, 3, 4) for j in (2, 3)]
     assert [r["idx"] for r in read_jsonl(root / "attempts.jsonl")] == [1, 2, 1, 3, 4]
     assert result["statuses"] == {"complete": 4}
-    assert result["attempt_records"] == 5 and result["usage_all_attempts"]["total_tokens"] == 91
+    assert result["attempt_records"] == 5 and result["usage_all_attempts"]["total_tokens"] == 56
 
 
 def test_last_append_survives_partial_output_failure_without_online_retry(baseline, monkeypatch):
@@ -270,7 +271,7 @@ def test_foreign_attempts_refused_before_repair(baseline, damage):
     with pytest.raises(ValueError):
         run("--resume")
     assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
-    assert len(calls) == 12
+    assert len(calls) == 8
 
 
 def test_resume_reuses_all_three_saved_prompts(baseline, monkeypatch):
@@ -285,7 +286,7 @@ def test_resume_reuses_all_three_saved_prompts(baseline, monkeypatch):
     monkeypatch.setattr(module, "build_prompts", lambda *_: pytest.fail("Unexpected re-render"))
     monkeypatch.setattr(core, "build_stage3_prompt", lambda *_: pytest.fail("Unexpected re-render"))
     assert run("--resume")["statuses"] == {"complete": 4}
-    assert calls[12:] == [(1, 1), (1, 2), (1, 3)]
+    assert calls[8:] == [(1, 2), (1, 3)]
     published = read_jsonl(root / "prompts.jsonl")
     assert published[0]["prompts"] == records[0]["prompts"]
     assert published[1]["prompts"] == records[1]["prompts"]
@@ -304,7 +305,7 @@ def test_pending_helpfulness_legacy_slots_are_not_sent_on_resume(tmp_path, monke
     before = path.read_bytes()
     with pytest.raises(ValueError, match="Stage 3 task"):
         run("--resume")
-    assert len(calls) == 12
+    assert len(calls) == 8
     assert path.read_bytes() == before
 
 
@@ -331,7 +332,7 @@ def test_saved_reason_limit_is_required_and_applies_on_replay(tmp_path, monkeypa
     attempt["responses"]["stage2"]["content"] = json.dumps(ratings)
     with pytest.raises(ValueError, match="non-empty"):
         _validate_attempt(bind_checkpoint(attempt, manifest["config_sha256"]), records[0], manifest)
-    assert len(calls) == 12
+    assert len(calls) == 8
 
 
 def test_legacy_prompt_hashes_cannot_replace_current_input_digest(baseline):
@@ -353,21 +354,25 @@ def test_legacy_prompt_hashes_cannot_replace_current_input_digest(baseline):
 
     with pytest.raises(ValueError, match="Baseline queries|Incompatible"):
         run("--resume")
-    assert len(calls) == 12
+    assert len(calls) == 8
     assert path.read_bytes() == committed
     assert load_json(root/"manifest.json") == manifest
 
 
-def test_rejects_retired_metadata_inside_settings(baseline):
+@pytest.mark.parametrize("field", ["prompts.jsonl", "prompt_version", "prompt_sha256", "prompt_input_sha256"])
+def test_rejects_retired_prompt_metadata_even_with_current_input_digest(baseline, field):
     _, root, run, calls = baseline
     run()
     path = root / "manifest.json"
     manifest = load_json(path)
-    manifest["settings"]["prompt_version"] = "retired"
+    if field == "prompts.jsonl":
+        manifest["results_sha256"][field] = "a" * 64
+    else:
+        manifest["settings"][field] = "retired"
     io_utils.atomic_write_json(path, manifest)
     with pytest.raises(ValueError, match="Incompatible"):
         run("--resume")
-    assert load_json(path) == manifest and len(calls) == 12
+    assert load_json(path) == manifest and len(calls) == 8
 
 
 @pytest.mark.parametrize("baseline", [helpfulness], indirect=True)
@@ -387,7 +392,7 @@ def test_stage3_requires_prompt_and_valid_ratings(baseline, damage):
     io_utils.atomic_write_jsonl(log, rows)
     with pytest.raises(ValueError, match="Invalid attempt"):
         run("--resume")
-    assert len(calls) == 12
+    assert len(calls) == 8
     assert rows == read_jsonl(log)
 
 
@@ -427,7 +432,7 @@ def test_same_run_and_prompts_cannot_import_other_model_attempts(baseline, tmp_p
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     with pytest.raises(ValueError, match="Invalid attempt"):
         run("--model", "A", "--resume")
-    assert len(calls) == 12
+    assert len(calls) == 8
     assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
@@ -440,7 +445,7 @@ def test_first_response_is_bound_even_when_final_spans_match(baseline):
     io_utils.atomic_write_jsonl(path, rows)
     with pytest.raises(ValueError, match="Invalid attempt"):
         run("--resume")
-    assert len(calls) == 12
+    assert len(calls) == 8
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -455,7 +460,7 @@ def test_lost_permanent_attempts_block_tail_repair_and_requests(baseline, missin
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     with pytest.raises(ValueError, match="checkpoint progress"):
         run("--resume")
-    assert len(calls) == 12
+    assert len(calls) == 8
     assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
@@ -470,10 +475,9 @@ def test_resume_without_input_flags_skips_vectors_and_completed_resume_is_readon
         client_factory=lambda **_: type("C", (), {
             "chat": lambda self, messages, **kw: {
                 "content": json.dumps(
-                    {"has_skill": True, "skills": ["SQL"]} if len(messages) == 1
-                    else ({"trfs": ["sql"]} if module is trf else {"helpfulness": [
+                    ({"trfs": ["sql"]} if module is trf else {"helpfulness": [
                         {"example_id": n, "score": n, "reason": "Use SQL 2"} for n in (1, 2)]})
-                    if len(messages) == 3
+                    if len(messages) == 1
                     else {"annotated_sentence": "Use <skill>SQL</skill> 2"}
                 ),
                 "usage": {"total_tokens": 7},

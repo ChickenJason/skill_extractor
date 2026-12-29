@@ -18,7 +18,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import publish_decisions, trf_metadata
+from tests.run_fixtures import publish_decisions, publish_targets, trf_metadata
 from common.run_contract import STAGES
 from common.run_contract import RUN_SCHEMA
 from common.io_utils import read_jsonl, sha256_file  # noqa: E402
@@ -83,7 +83,6 @@ def write_pickle(path: Path, value: object) -> None:
 class FakeClient:
     def __init__(self, responses: list[str] | None = None, fail_at: int | None = None) -> None:
         self.responses = responses or [
-            '{"has_skill": true, "skills": ["SQL"]}',
             '{"trfs": ["sql"]}',
             '{"annotated_sentence": "<skill>SQL</skill>"}',
         ]
@@ -293,17 +292,17 @@ class TrfCoreTests(unittest.TestCase):
 
     def test_stage3_prompt_uses_inline_tags_and_one_field_json(self) -> None:
         prompts = core.build_prompts(
-            {"idx": 1, "sentence": "Use SQL ."}, {"demonstrations": []}
+            {"idx": 1, "sentence": "Use SQL .", "query_decision": {"status": "negative", "spans": []}}, {"demonstrations": []}
         )
         self.assertIn("<skill>", prompts["stage3"])
         self.assertIn("annotated_sentence", prompts["stage3"])
         self.assertNotIn("\"start\"", prompts["stage3"])
         self.assertNotIn("\"end\"", prompts["stage3"])
 
-    def test_three_message_histories_and_error_retention(self) -> None:
-        prompt = {"idx": 1, "sentence": "SQL", "prompts": {
-            "stage1": "one", "stage2": "two", "stage3": "three"
-        }}
+    def test_consensus_history_and_error_retention(self) -> None:
+        prompt = {"idx": 1, "sentence": "SQL"}
+        prompt["query_decision"] = {"status": "accepted", "spans": [{"start": 0, "end": 3, "text": "SQL"}]}
+        prompt["prompts"] = core.build_prompts(prompt, {"demonstrations": []})
         generation = {"temperature": 0, "max_tokens": 100}
         client = FakeClient()
         stages: list[str] = []
@@ -311,27 +310,27 @@ class TrfCoreTests(unittest.TestCase):
             client, prompt, generation, on_stage=stages.append
         )
         self.assertEqual(result["prediction"]["spans"][0]["text"], "SQL")
-        self.assertEqual(stages, ["stage1", "stage2", "stage3"])
-        self.assertEqual([len(history) for history in client.messages], [1, 3, 5])
-        self.assertEqual(client.call_parameters, [(0.0, 100)] * 3)
-        self.assertEqual([message["role"] for message in client.messages[2]],
-                         ["user", "assistant", "user", "assistant", "user"])
+        self.assertEqual(stages, ["stage2", "stage3"])
+        self.assertEqual([len(history) for history in client.messages], [1, 3])
+        self.assertEqual(client.call_parameters, [(0.0, 100)] * 2)
+        self.assertEqual([message["role"] for message in client.messages[1]],
+                         ["user", "assistant", "user"])
         malformed = FakeClient(responses=[
-            "not JSON stage1", "not JSON stage2",
+            "not JSON stage2",
             '{"annotated_sentence":"<skill>SQL</skill>"}',
         ])
         result = AskQwen_trf.run_conversation(malformed, prompt, generation)
         self.assertEqual(result["status"], "complete")
-        self.assertEqual(result["responses"]["stage1"]["content"], "not JSON stage1")
+        self.assertEqual(result["responses"]["stage1"]["source"], "self_annotation")
         self.assertEqual(result["responses"]["stage2"]["content"], "not JSON stage2")
-        self.assertIsNone(result["parsed"]["stage1"])
+        self.assertEqual(result["parsed"]["stage1"]["skills"], ["SQL"])
         self.assertIsNone(result["parsed"]["stage2"])
         self.assertEqual(result["prediction"]["spans"][0]["text"], "SQL")
-        self.assertEqual(len(malformed.messages), 3)
-        self.assertEqual(malformed.messages[2][1]["content"], "not JSON stage1")
-        self.assertEqual(malformed.messages[2][3]["content"], "not JSON stage2")
+        self.assertEqual(len(malformed.messages), 2)
+        self.assertIn('Preliminary annotation: {"has_skill": true, "skills": ["SQL"]}', malformed.messages[1][0]["content"])
+        self.assertEqual(malformed.messages[1][1]["content"], "not JSON stage2")
         bad_span = FakeClient(responses=[
-            '{"has_skill":true,"skills":["SQL"]}', '{"trfs":[]}',
+            '{"trfs":[]}',
             '{"annotated_sentence":"<skill>SQL</skill> altered"}',
         ])
         result = AskQwen_trf.run_conversation(bad_span, prompt, generation)
@@ -339,7 +338,7 @@ class TrfCoreTests(unittest.TestCase):
         self.assertEqual(result["error"]["stage"], "stage3")
         self.assertIsNone(result["prediction"])
         self.assertIsNotNone(result["responses"]["stage3"])
-        failing = FakeClient(fail_at=2)
+        failing = FakeClient(fail_at=1)
         result = AskQwen_trf.run_conversation(failing, prompt, generation)
         self.assertEqual(result["status"], "request_error")
         self.assertEqual(result["error"]["stage"], "stage2")
@@ -772,9 +771,10 @@ class TrfRunTests(unittest.TestCase):
                 result = runner.run(online, client_factory=lambda **_: client,
                                     progress=events.append)
                 self.assertEqual(result["statuses"], {"complete": 1})
-                self.assertEqual(len(client.messages), 3)
-                self.assertTrue(any("Stage 1/3" in event for event in events))
-                self.assertEqual(result["usage_all_attempts"]["total_tokens"], 15)
+                self.assertEqual(len(client.messages), 2)
+                self.assertFalse(any("Stage 1/3" in event for event in events))
+                self.assertTrue(any("Stage 2/3" in event for event in events))
+                self.assertEqual(result["usage_all_attempts"]["total_tokens"], 10)
                 self.assertEqual(
                     read_jsonl(run_root / "predictions.jsonl")[0]["prediction"],
                     {"has_skill": True,
@@ -867,7 +867,6 @@ class TrfRunTests(unittest.TestCase):
             }):
                 args = self.args("--run-id", "failure", "--limit", "1")
                 invalid = FakeClient(responses=[
-                    '{"has_skill":true,"skills":["SQL"]}',
                     '{"trfs":["sql"]}',
                     '{"annotated_sentence":"<skill>SQL</skill> altered"}',
                 ])
@@ -889,9 +888,9 @@ class TrfRunTests(unittest.TestCase):
                 retry = FakeClient()
                 second = runner.run(resumed, client_factory=lambda **_: retry)
                 self.assertEqual(second["statuses"], {"complete": 1})
-                self.assertEqual([len(history) for history in retry.messages], [1, 3, 5])
+                self.assertEqual([len(history) for history in retry.messages], [1, 3])
                 self.assertEqual(second["attempt_records"], 2)
-                self.assertEqual(second["usage_all_attempts"]["total_tokens"], 30)
+                self.assertEqual(second["usage_all_attempts"]["total_tokens"], 20)
                 self.assertEqual(len(read_jsonl(run_root / "attempts.jsonl")), 2)
                 self.assertEqual(
                     read_jsonl(run_root / "statuses.jsonl")[0]["status"], "complete"
@@ -910,12 +909,13 @@ class TrfRunTests(unittest.TestCase):
             annotated = json.dumps({
                 "annotated_sentence": "Use <skill>SQL</skill> • now"
             })
-            client = FakeClient(responses=["stage1 text", "stage2 text", annotated])
+            client = FakeClient(responses=["stage2 text", annotated])
             with patch.object(runner, "PROJECT_ROOT", root), patch.dict("os.environ", {
                 "DASHSCOPE_API_KEY": "test", "DASHSCOPE_BASE_URL": "https://example.invalid"
             }):
                 result = runner.run(
-                    self.args("--run-id", "mojibake-recovery", "--limit", "1"),
+                    self.args("--run-id", "mojibake-recovery", "--limit", "1",
+                              "--query-decisions", str(publish_targets(root / FIXTURE_PATHS["query_input"]))),
                     client_factory=lambda **_: client,
                 )
             self.assertEqual(result["statuses"], {"complete": 1})
@@ -926,7 +926,7 @@ class TrfRunTests(unittest.TestCase):
             })
             process = read_jsonl(run_root / "process.jsonl")[0]
             self.assertEqual(process["responses"]["stage3"]["content"], annotated)
-            self.assertIsNone(process["parsed"]["stage1"])
+            self.assertEqual(process["parsed"]["stage1"]["skills"], ["SQL"])
             self.assertIsNone(process["parsed"]["stage2"])
             self.assertEqual(process["parsed"]["stage3"]["reconstruction"], {
                 "status": "projected",
@@ -954,7 +954,7 @@ class TrfRunTests(unittest.TestCase):
             }):
                 result = runner.run(
                     self.args("--run-id", "request-failure", "--limit", "1"),
-                    client_factory=lambda **_: FakeClient(fail_at=2),
+                    client_factory=lambda **_: FakeClient(fail_at=1),
                 )
             run_root = root / "output/trf_inference/request-failure"
             self.assertEqual(result["statuses"], {"request_error": 1})
@@ -962,7 +962,7 @@ class TrfRunTests(unittest.TestCase):
             status = read_jsonl(run_root / "statuses.jsonl")[0]
             process = read_jsonl(run_root / "process.jsonl")[0]
             self.assertEqual(status["error"]["stage"], "stage2")
-            self.assertEqual(process["responses"]["stage1"]["response_id"], "id-1")
+            self.assertEqual(process["responses"]["stage1"]["source"], "self_annotation")
             self.assertIsNone(process["responses"]["stage2"])
 
     def test_concurrent_inference_writes_in_completion_order_and_resumes_serially(self):
@@ -990,7 +990,7 @@ class TrfRunTests(unittest.TestCase):
 
                 def chat(self, messages, **kwargs):
                     assert get_ident() == self.owner
-                    sentence = json.loads(messages[0]["content"].split("Target sentence: ")[1])
+                    sentence = json.loads(messages[0]["content"].split("Target sentence: ")[1].splitlines()[0])
                     if sentence == "SQL":
                         assert released.wait(5)
                     if sentence == "SQL failed":
@@ -998,16 +998,16 @@ class TrfRunTests(unittest.TestCase):
                     if len(messages) > 1:
                         assert sentence in messages[1]["content"]
                     response = {
-                        1: {"has_skill": True, "skills": [sentence]},
-                        3: {"trfs": [sentence]},
-                        5: {"annotated_sentence": f"<skill>{sentence}</skill>"},
+                        1: {"trfs": [sentence]},
+                        3: {"annotated_sentence": f"<skill>{sentence}</skill>"},
                     }[len(messages)]
                     return {"content": json.dumps(response), "usage": {"total_tokens": 5}}
 
             with patch.object(runner, "PROJECT_ROOT", root), patch.object(
                 runner, "require_credentials", return_value=("fake-secret", "https://invalid.local")
             ), patch.object(runner, "append_jsonl", save):
-                argv = ["--run-id", "parallel"]
+                argv = ["--run-id", "parallel", "--query-decisions",
+                        str(publish_targets(root / FIXTURE_PATHS["query_input"]))]
                 result = runner.run(self.args(*argv, "--workers", "2"), client_factory=Client)
                 path = Path(result["run_root"])
                 self.assertEqual(result["statuses"], {"complete": 2, "request_error": 1})
@@ -1019,15 +1019,15 @@ class TrfRunTests(unittest.TestCase):
                 self.assertNotIn("workers", manifest["settings"])
                 stats = manifest.pop("performance")
                 self.assertEqual((stats["workers"], stats["completed_tasks"],
-                                  stats["failed_tasks"], stats["total_tokens"]), (2, 2, 1, 30))
+                                  stats["failed_tasks"], stats["total_tokens"]), (2, 2, 1, 20))
                 # A pre-concurrency manifest has no performance block.
                 write_json(path / "manifest.json", manifest)
                 retry = FakeClient()
                 retry.responses[-1] = '{"annotated_sentence":"<skill>SQL</skill> failed"}'
                 resumed = runner.run(self.args(*argv, "--resume"), client_factory=lambda **_: retry)
                 self.assertEqual(resumed["statuses"], {"complete": 3})
-                self.assertEqual(resumed["usage_all_attempts"]["total_tokens"], 45)
-                self.assertEqual(len(retry.messages), 3)
+                self.assertEqual(resumed["usage_all_attempts"]["total_tokens"], 30)
+                self.assertEqual(len(retry.messages), 2)
                 stats = json.loads((path / "manifest.json").read_text())["performance"]
                 self.assertEqual((stats["workers"], stats["completed_tasks"]), (1, 1))
 

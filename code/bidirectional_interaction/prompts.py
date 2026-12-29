@@ -1,10 +1,9 @@
-"""Render a private three-stage prefix, the last pair of answers and a fixed review task."""
+"""Combine each expert's baseline, the previous predictions and a shared interaction task."""
 
 from copy import deepcopy
 import json
 
 from common.prompt_templates import render_template
-from common.skill_prompts import TRF_REVIEW_GUIDANCE, TRF_ROLES
 
 BRANCHES = ("trf", "helpfulness")
 BRANCH_NAMES = {"trf": "TRF", "helpfulness": "Helpfulness"}
@@ -43,13 +42,8 @@ def build_workspaces(sentence, round_number, total_rounds, source):
 
 
 def build_task(branch, sentence):
-    trf_review = ""
-    if branch == "trf":
-        trf_review = render_template(
-            __file__, "trf_review", trf_roles=TRF_ROLES, review_guidance=TRF_REVIEW_GUIDANCE,
-        ) + "\n\n"
     return render_template(
-        __file__, "task", branch=BRANCH_NAMES[branch], trf_review=trf_review,
+        __file__, "task", branch=BRANCH_NAMES[branch],
         sentence_json=json.dumps(sentence, ensure_ascii=False),
     )
 

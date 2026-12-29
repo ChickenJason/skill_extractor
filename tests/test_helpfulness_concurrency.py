@@ -10,7 +10,7 @@ from threading import Barrier, Event, get_ident
 
 import pytest
 
-from tests.run_fixtures import comparable_bytes
+from tests.run_fixtures import comparable_bytes, publish_targets
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "code"))
@@ -43,7 +43,7 @@ def test_out_of_order_inference_and_resume_with_different_workers(tmp_path, monk
     paths["query_embeddings"].write_bytes(pickle.dumps({i: [3., 0.] for i in sentences}))
     monkeypatch.setattr(inference, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(inference, "require_credentials", lambda *_: ("secret", "https://invalid"))
-    argv = ["--run-id", "base"]
+    argv = ["--run-id", "base", "--query-decisions", str(publish_targets(paths["query_input"]))]
     for key, path in paths.items():
         flag = {"demo_input": "example-set", "query_input": "test-set"}.get(key, key.replace("_", "-"))
         argv.extend(["--" + flag, str(path)])
@@ -65,21 +65,20 @@ def test_out_of_order_inference_and_resume_with_different_workers(tmp_path, monk
 
         def chat(self, messages, **kwargs):
             assert self.owner == get_ident()
-            sentence = json.loads(messages[0]["content"].split("Target sentence: ")[1])
+            sentence = json.loads(messages[0]["content"].split("Target sentence: ")[1].splitlines()[0])
             if len(messages) == 1:
                 if sentence == "Use SQL":
                     assert released.wait(5)
                 if sentence == "Study SQL":
                     raise QwenRequestError("secret", attempts=3, retriable=True)
-                content = {"has_skill": True, "skills": ["SQL"]}
-            elif len(messages) == 3:
+                assert '"skills": ["SQL"]' in messages[0]["content"]
                 content = {"helpfulness": [{"example_id": i, "score": i, "reason": sentence}
                                             for i in (1, 2)]}
             else:
                 assert all(item["reason"] == sentence for item in
-                           json.loads(messages[3]["content"])["helpfulness"])
-                assert messages[4]["content"].endswith(f'Target sentence: "{sentence}"')
-                assert "Reason:" not in messages[4]["content"]
+                           json.loads(messages[1]["content"])["helpfulness"])
+                assert messages[2]["content"].endswith(f'Target sentence: "{sentence}"')
+                assert "Reason:" not in messages[2]["content"]
                 content = {"annotated_sentence": sentence.replace("SQL", "<skill>SQL</skill>")}
             return {"content": json.dumps(content), "usage": {"total_tokens": 7}}
 
@@ -92,10 +91,9 @@ def test_out_of_order_inference_and_resume_with_different_workers(tmp_path, monk
         assert [r["idx"] for r in read_jsonl(root / name)] == [4, 5, 6]
     stats = load_json(root / "manifest.json")["performance"]
     assert (stats["workers"], stats["completed_tasks"], stats["failed_tasks"]) == (2, 2, 1)
-    assert stats["total_tokens"] == 42 and stats["retry_count"] == 2
+    assert stats["total_tokens"] == 28 and stats["retry_count"] == 2
 
     retry = baseline.FakeClient([
-        '{"has_skill":true,"skills":["SQL"]}',
         '{"helpfulness":[{"example_id":1,"score":1,"reason":"A"},'
         '{"example_id":2,"score":2,"reason":"B"}]}',
         '{"annotated_sentence":"Study <skill>SQL</skill>"}',
@@ -103,11 +101,11 @@ def test_out_of_order_inference_and_resume_with_different_workers(tmp_path, monk
     resumed = inference.run(inference.parse_args([*argv, "--resume"]),
                             client_factory=lambda **_: retry)
     assert resumed["statuses"] == {"complete": 3}
-    assert resumed["usage_all_attempts"]["total_tokens"] == 57
-    assert len(retry.histories) == 3
+    assert resumed["usage_all_attempts"]["total_tokens"] == 38
+    assert len(retry.histories) == 2
     manifest = load_json(root / "manifest.json")
     assert manifest["performance"]["workers"] == 1
-    assert manifest["performance"]["total_tokens"] == 15
+    assert manifest["performance"]["total_tokens"] == 10
     assert "workers" not in manifest["settings"]
 
 
@@ -143,15 +141,15 @@ def test_sampling_stable_order_independent_histories_and_offline_revoting(source
     assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error", "checkpoint_sha256", "round_id"} for r in states)
     assert len(clients) == 4
     for client in clients:
-        assert [len(m) for m in client.messages] == [1, 3, 5] * client.sample_number
+        assert [len(m) for m in client.messages] == [1, 3] * client.sample_number
         for n in range(client.sample_number):
-            first, second, third = client.messages[3*n:3*n+3]
-            assert first == second[:1] and second == third[:3]
-            assert f"Sample {n+1}:" in third[3]["content"]
-            assert "Sample " not in third[4]["content"]
+            second, third = client.messages[2*n:2*n+2]
+            assert second == third[:1]
+            assert f"Sample {n+1}:" in third[1]["content"]
+            assert "Sample " not in third[2]["content"]
     manifest = load_json(group.parent / "manifest.json")
     assert "workers" not in manifest["settings"]
-    assert manifest["performance"]["total_tokens"] == 210
+    assert manifest["performance"]["total_tokens"] == 140
     assert manifest["performance"]["completed_tasks"] == 10
     revote = runner.run(runner.parse_args(["--run-id", "revote", "--reaggregate-from",
                                             str(group.parent)]))

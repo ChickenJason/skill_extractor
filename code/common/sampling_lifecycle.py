@@ -2,11 +2,13 @@
 
 from collections import Counter
 from dataclasses import dataclass
+from functools import partial
 
 from common.consensus import Sample, aggregate_consensus, canonical_prediction
 from common.checkpoint_log import CheckpointLog, UPDATES, replay_updates
 from common.concurrent_executor import Conversation, Performance, execute_conversations
 from common.failed_responses import FailedResponses
+from common.initial_assessment import SharedAdjudication, validate_initial_evidence
 from common.io_utils import atomic_write_json, atomic_write_jsonl, indexed, read_jsonl, require, sha256_json
 from common.provenance import validate_prompt
 from common.qwen_runtime import create_client
@@ -25,6 +27,7 @@ def sampling_inputs(source, manifest):
     statuses = published_result(source, manifest, "statuses.jsonl")
     snapshot = baseline_prompts(source, manifest)
     prompts = indexed(snapshot, "Baseline prompts")
+    require(bool(prompts), "Empty sampling source")
     require(prompts.keys() == predictions.keys() == statuses.keys(), "Baseline source indices differ")
     for idx in sorted(prompts):
         query, saved = predictions[idx], prompts[idx]
@@ -32,24 +35,30 @@ def sampling_inputs(source, manifest):
         require(sentence == query.get("sentence"), f"Prompt sentence differs idx={idx}")
         require("prediction" in query, f"Missing baseline prediction field idx={idx}")
         baseline = statuses[idx]
+        if baseline.get("status") == "skipped_abstained":
+            require(query["prediction"] is None and saved["query_decision"]["status"] == "abstained",
+                    f"Invalid skipped target idx={idx}")
+            continue
         require(baseline.get("sentence", sentence) == sentence
                 and ((baseline.get("status") in ("complete", "pending") and baseline.get("error") is None)
                      or (baseline.get("status") in ("request_error", "format_error")
                          and isinstance(baseline.get("error"), dict))),
                 f"Baseline status differs idx={idx}")
         yield {"idx": idx, "sentence": sentence, "prompts": saved.get("prompts"),
+               "query_decision": saved["query_decision"],
+               **({"updated_annotation": saved["updated_annotation"]} if "updated_annotation" in saved else {}),
                "baseline_status": baseline["status"], "baseline_prediction": query["prediction"],
                "retrieval": saved.get("retrieval")}, saved
 
 
 def validate_inputs(records, branch):
     by_idx = indexed(records, "Sampling inputs")
-    require(bool(by_idx), "Empty sampling inputs")
     for idx, record in by_idx.items():
         sentence = record.get("sentence")
         require(isinstance(sentence, str) and sentence.strip(), f"Missing target sentence idx={idx}")
         checked_baseline(record)
         validate_prompt(record, branch)
+        validate_initial_evidence(record)
     return [by_idx[idx] for idx in sorted(by_idx)]
 
 
@@ -237,7 +246,7 @@ def summary(outputs, states, manifest, records):
     settings = manifest["settings"]
     count, n = settings["selected_count"], settings["samples"]
     selected = indexed(records, "Selected sampling inputs")
-    require(count and len(outputs) == count and outputs.keys() == states.keys() == selected.keys()
+    require(len(outputs) == count and outputs.keys() == states.keys() == selected.keys()
             and sha256_json(sorted(outputs)) == settings["selected_indexes_sha256"],
             "Sampling output indices differ")
     sources, original, failures, empty = Counter(), Counter(), Counter(), Counter()
@@ -276,7 +285,7 @@ def summary(outputs, states, manifest, records):
     audits = [row[2] for row in outputs.values()]
     complete = sum(sources.values())
     return dict(selected_count=count, complete_count=complete, technical_error_count=len(missing),
-                pending_count=0, uncovered_indexes=sorted(missing), prediction_coverage=complete/count,
+                pending_count=0, uncovered_indexes=sorted(missing), prediction_coverage=complete/count if count else None,
                 consensus_statuses=dict(original), final_sources=dict(sources),
                 empty_predictions=dict(empty), failures=dict(failures),
                 sentences_with_errors=sum(row[1]["has_errors"] for row in outputs.values()),
@@ -366,6 +375,7 @@ def execute_sampling(branch, root, manifest, records, states, *, verified, previ
     if tasks:
         client_model = {**settings["model"], "provider": manifest["provider"]["resolved"]}
         api_key, base_url = branch.require_credentials(client_model)
+        manifest["provider"]["base_url"] = base_url
 
         def new_client():
             return create_client(
@@ -413,8 +423,10 @@ def execute_sampling(branch, root, manifest, records, states, *, verified, previ
                 atomic_write_json(root / "manifest.json", manifest)
 
         with log.compact_on_exit(compact):
+            adjudication = SharedAdjudication(root.parent.parent / "shared_stage1", manifest, {})
             execute_conversations(
-                tasks, create_client=new_client, run_conversation=branch.run_conversation,
+                tasks, create_client=new_client,
+                run_conversation=partial(branch.run_conversation, initial=adjudication),
                 generation=settings["generation"], secrets=[api_key], progress=progress,
                 performance=performance, commit=commit,
             )

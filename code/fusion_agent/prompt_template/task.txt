@@ -1,24 +1,34 @@
-Independently review the original target sentence and the available expert predictions.
+Determine the final Skill annotation for the target sentence by considering the available expert predictions.
 
-Check the following:
+Perform the following three tasks:
 
-1. Has either expert missed a valid Skill?
-2. Has either expert incorrectly identified a non-Skill expression as a Skill?
-3. Where the experts disagree on boundaries, which span best captures the complete Skill concept?
-4. Where the experts agree, could their shared prediction still contain an omission, an incorrect label, or a boundary error?
-5. Are there any additional Skills that neither expert identified?
+1. Skill Validation
+   Examine each Skill identified by either expert, including Skills identified by both experts.
+   Determine whether each proposed Skill is valid in the context of the original sentence.
+   Remove incorrectly identified Skills.
 
-Base your final judgment on the original sentence.
-Do not automatically favor either expert.
+2. Missing Skill Identification
+   Examine the entire target sentence for valid Skills overlooked by all available experts.
+   Include any such Skills, even when all available predictions are empty.
 
-You may retain, combine, revise, reject, or add Skill spans.
+3. Span Boundary Refinement
+   Determine the most accurate and semantically complete boundaries for each valid Skill.
+   Resolve differences in span boundaries, including overlapping, split, or merged expressions.
+   You may select boundaries that differ from those proposed by either expert.
 
+Produce a single final Skill annotation that reflects your adjudication.
+
+Skill is the only label.
 Return only a JSON object with exactly one field:
 {"annotated_sentence":"..."}
 
-Copy the original sentence character for character.
-Insert <skill>...</skill> around each valid, contiguous Skill span.
+Copy the entire original target sentence and only insert <skill>...</skill> around exact contiguous Skill spans.
 
-Preserve all original words, spaces, punctuation, and capitalization. Tags must be balanced, nonempty, nonnested, and nonoverlapping.
+Preserve all original characters, spaces, punctuation and capitalization. Tags must be balanced, nonempty, nonnested and nonoverlapping.
 
-If no Skill exists, return the original sentence unchanged.
+Do not expand implied text.
+If no Skill is present, return the entire original sentence without tags.
+
+Removing all tags must reproduce the original target sentence exactly.
+
+Do not provide explanations.

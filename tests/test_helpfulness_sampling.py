@@ -47,7 +47,7 @@ def save_source(source, *, sentence="Use SQL .", demos=None):
         ]
     records = []
     for idx in (3, 1):  # The runner must sort before applying --limit.
-        query = {"idx": idx, "sentence": sentence}
+        query = {"idx": idx, "sentence": sentence, "query_decision": {"status": "negative", "spans": []}}
         evidence = {"demonstrations": deepcopy(demos)}
         records.append({**query, **build_prompts(query, evidence),
                         "retrieval": evidence})
@@ -107,8 +107,6 @@ class FakeClient:
             raise action
         if action is None:
             if len(messages) == 1:
-                action = {"has_skill": True, "skills": ["SQL"]}
-            elif len(messages) == 3:
                 numbers = [int(n) for n in re.findall(r"Example (\d+):", messages[-1]["content"])]
                 action = {"helpfulness": [
                     {"example_id": n, "score": (self.sample_number + n) % 5 + 1,
@@ -129,21 +127,22 @@ def test_independent_ratings_in_history_and_minimal_outputs(setup, monkeypatch, 
     result = runner.run(args(source, "--samples", str(count)), client_factory=lambda **_: client)
     output = group(result)
     assert not result["has_errors"]
-    assert [len(m) for m in client.messages] == [1, 3, 5] * count
+    assert [len(m) for m in client.messages] == [1, 3] * count
     for i in range(count):
-        first, second, third = client.messages[3*i:3*i+3]
-        assert second[:1] == first and third[:3] == second
-        examples = third[2]["content"]
+        second, third = client.messages[2*i:2*i+2]
+        assert third[:1] == second
+        examples = third[0]["content"]
+        assert 'Preliminary annotation: {"has_skill": false, "skills": []}' in examples
         assert 'Pseudo-label: ["SQL", "SQL"]' in examples
         assert examples.index("Example 1") < examples.index("Example 2")
-        ratings = json.loads(third[3]["content"])["helpfulness"]
+        ratings = json.loads(third[1]["content"])["helpfulness"]
         assert ratings == [
             {"example_id": n, "score": (i + 1 + n) % 5 + 1,
              "reason": f'Sample {i + 1}: "example {n}".\nHelpful.'}
             for n in (2, 1)
         ]
         prompt = third[-1]["content"]
-        assert prompt == client.messages[2][-1]["content"]
+        assert prompt == client.messages[1][-1]["content"]
         for marker in ("SQL and SQL", "Pseudo-label:", "Sample ", "helpfulness=", "TRFs",
                        "<score from Stage 2>", "<reason from Stage 2>"):
             assert marker not in prompt
@@ -178,39 +177,38 @@ def test_defaults_and_overrides(setup):
     online = runner.run(args(source, "--samples", "1", "--temperature", "0",
                              "--model", "overridden", "--max-tokens", "8192"), client_factory=lambda **_: client)
     settings = load_json(group(online).parent / "manifest.json")["settings"]
-    assert client.parameters == [{"temperature": 0.0, "max_tokens": 8192}] * 3
+    assert client.parameters == [{"temperature": 0.0, "max_tokens": 8192}] * 2
     assert settings["model"]["name"] == "overridden"
     assert settings["aggregation"]["direct_iou"] == .4 and "voting" not in settings
 
 
-@pytest.mark.parametrize("stage1", ["not json", '{"has_skill":false,"skills":[]}', 42])
-def test_sampling_keeps_stage1_history_without_parsing(setup, monkeypatch, stage1):
+def test_sampling_combines_consensus_and_empty_example_task(setup, monkeypatch):
     _, source = setup
     save_source(source, demos=[])
-    monkeypatch.setattr(AskQwen_helpfulness, "parse_stage1", lambda *_: pytest.fail("Unused Stage 1 parse"))
-    client = FakeClient({1: stage1})
+    monkeypatch.setattr("common.inference_conversation.parse_adjudication", lambda *_: pytest.fail("Unused Stage 1 parse"))
+    client = FakeClient()
     result = runner.run(args(source, "--samples", "1"), client_factory=lambda **_: client)
     assert not result["has_errors"]
-    assert [len(m) for m in client.messages] == [1, 3, 5]
-    assert client.messages[-1][1]["content"] == (stage1 if isinstance(stage1, str) else "")
-    assert '"helpfulness": []' in client.messages[-1][3]["content"]
-    assert "No examples are available." in client.messages[-1][2]["content"]
+    assert [len(m) for m in client.messages] == [1, 3]
+    assert 'Preliminary annotation: {"has_skill": false, "skills": []}' in client.messages[0][0]["content"]
+    assert '"helpfulness": []' in client.messages[-1][1]["content"]
+    assert "No examples are available." in client.messages[-1][0]["content"]
     assert "No examples are available." not in client.messages[-1][-1]["content"]
 
 
 @pytest.mark.parametrize("stage,kind", [
-    (1, "request"), (2, "request"), (3, "request"), (2, "format"), (3, "format"),
+    (2, "request"), (3, "request"), (2, "format"), (3, "format"),
 ])
 def test_failed_sample_restarts_without_extra_votes(setup, stage, kind):
     _, source = setup
     action = TimeoutError("fake-secret request failed") if kind == "request" else "bad json"
-    client = FakeClient({stage: action})
+    client = FakeClient({stage - 1: action})
     result = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: client)
     output = group(result)
     rows = read_jsonl(output / "checkpoints.jsonl")
     assert result["has_errors"]
     assert [row["status"] for row in rows] == [kind + "_error", "complete"]
-    assert len(client.messages) == stage + 3
+    assert len(client.messages) == stage + 1
     assert rows[0]["error"]["stage"] == f"stage{stage}"
     assert "fake-secret" not in (output / "checkpoints.jsonl").read_text(encoding="utf-8")
     assert read_jsonl(output / "predictions.jsonl")[0]["prediction"] == POSITIVE
@@ -219,7 +217,7 @@ def test_failed_sample_restarts_without_extra_votes(setup, stage, kind):
         path.unlink()
     retry = FakeClient()
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
-    assert [len(m) for m in retry.messages] == [1, 3, 5]
+    assert [len(m) for m in retry.messages] == [1, 3]
     assert len(read_jsonl(output / "checkpoints.jsonl")) == 2
 
 
@@ -244,10 +242,10 @@ def test_sampling_rejects_legacy_before_request_and_checks_limit_for_current(set
         {"example_id": 1, "score": 5, "reason": "word " * 17},
         {"example_id": 2, "score": 3, "reason": "ok"},
     ]}
-    client = FakeClient({2: ratings})
+    client = FakeClient({1: ratings})
     result = runner.run(args(source, "--samples", "1"), client_factory=lambda **_: client)
-    assert [len(m) for m in client.messages] == [1, 3]
-    assert "at most 16 words" in client.messages[1][-1]["content"]
+    assert [len(m) for m in client.messages] == [1]
+    assert "at most 16 words" in client.messages[0][-1]["content"]
     assert path.read_bytes() == original
     output = group(result)
     assert load_json(output.parent / "input_snapshot.json")["records"][0]["max_reason_words"] == 16
@@ -256,9 +254,9 @@ def test_sampling_rejects_legacy_before_request_and_checks_limit_for_current(set
     rejected = read_jsonl(output.parent / "failed_responses.jsonl")[0]
     assert json.loads(rejected["raw_response"]) == ratings
     ratings["helpfulness"][0]["reason"] = "word " * 16
-    retry = FakeClient({2: ratings})
+    retry = FakeClient({1: ratings})
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
-    assert len(retry.messages) == 3 and retry.messages[1] == client.messages[1]
+    assert len(retry.messages) == 2 and retry.messages[0] == client.messages[0]
 
 
 @pytest.mark.parametrize("rating", [
@@ -271,9 +269,9 @@ def test_sampling_rejects_legacy_before_request_and_checks_limit_for_current(set
 ])
 def test_invalid_ratings_stop_before_stage3(setup, rating):
     _, source = setup
-    client = FakeClient({2: rating})
+    client = FakeClient({1: rating})
     result = runner.run(args(source, "--samples", "1"), client_factory=lambda **_: client)
-    assert len(client.messages) == 2
+    assert len(client.messages) == 1
     assert read_jsonl(group(result) / "checkpoints.jsonl")[0]["status"] == "format_error"
 
 
@@ -310,7 +308,7 @@ def test_one_valid_sample_uses_fallback_without_changing_slot_count(setup, monke
 
     monkeypatch.setattr(voting, "answer_vote", winner)
     result = runner.run(args(source), client_factory=lambda **_: FakeClient(
-        {i: TimeoutError("failed") for i in (4, 5, 6, 7)}, answers=["Use SQL ."],
+        {i: TimeoutError("failed") for i in (3, 4, 5, 6)}, answers=["Use SQL ."],
     ))
     assert counts == [(5, 3)] and fallbacks == [1]
     assert result["has_errors"]
@@ -321,7 +319,7 @@ def test_one_valid_sample_uses_fallback_without_changing_slot_count(setup, monke
 def test_partial_sampling_uses_valid_answers_for_initial_offline_and_resumed_votes(setup):
     _, source = setup
     negative, positive = "Use SQL .", "Use <skill>SQL</skill> ."
-    client = FakeClient({13: TimeoutError("failed")}, answers=[negative, negative, positive, positive])
+    client = FakeClient({9: TimeoutError("failed")}, answers=[negative, negative, positive, positive])
     result = runner.run(args(source), client_factory=lambda **_: client)
     assert result["has_errors"]
     assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == EMPTY
@@ -329,7 +327,7 @@ def test_partial_sampling_uses_valid_answers_for_initial_offline_and_resumed_vot
     assert read_jsonl(group(offline) / "predictions.jsonl")[0]["prediction"] == EMPTY
     retry = FakeClient(answers=[positive])
     resumed = runner.run(resume_args(), client_factory=lambda **_: retry)
-    assert len(retry.messages) == 3 and not resumed["has_errors"]
+    assert len(retry.messages) == 2 and not resumed["has_errors"]
     assert read_jsonl(group(resumed) / "predictions.jsonl")[0]["prediction"] == POSITIVE
 
 
@@ -402,16 +400,16 @@ def test_checkpoint_interruption_and_output_rebuild(setup, monkeypatch, persiste
     retry = FakeClient()
     result = runner.run(resume_args(), client_factory=lambda **_: retry)
     assert not result["has_errors"]
-    assert len(retry.messages) == 3 * (3 - persisted + (not after_commit))
+    assert len(retry.messages) == 2 * (3 - persisted + (not after_commit))
     assert read_jsonl(group(result) / "predictions.jsonl")[0]["prediction"] == POSITIVE
 
 
-@pytest.mark.parametrize("stage", [1, 2, 3])
+@pytest.mark.parametrize("stage", [2, 3])
 def test_interruption_inside_sample_restarts_only_that_sample(setup, stage):
     project, source = setup
     with pytest.raises(KeyboardInterrupt):
         runner.run(args(source, "--samples", "2"),
-                   client_factory=lambda **_: FakeClient({3 + stage: KeyboardInterrupt()}))
+                   client_factory=lambda **_: FakeClient({1 + stage: KeyboardInterrupt()}))
     output = project / "output/helpfulness_interaction/sampling/multi_sample_all"
     assert [row["status"] for row in read_jsonl(output / "checkpoints.jsonl")] == [
         "complete", "pending",
@@ -419,7 +417,7 @@ def test_interruption_inside_sample_restarts_only_that_sample(setup, stage):
     assert read_jsonl(output / "predictions.jsonl")[0]["prediction"] is None
     retry = FakeClient()
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
-    assert [len(m) for m in retry.messages] == [1, 3, 5]
+    assert [len(m) for m in retry.messages] == [1, 3]
 
 
 def test_snapshot_ignores_unused_retrieval_metadata(setup):
@@ -584,7 +582,7 @@ def test_resume_rejects_invalid_checkpoint_error(setup, old_error):
 
 def test_sampling_reuses_frozen_stage3_after_template_change(setup, monkeypatch):
     _, source = setup
-    client = FakeClient({4: TimeoutError("retry")})
+    client = FakeClient({3: TimeoutError("retry")})
     result = runner.run(args(source, "--samples", "2"), client_factory=lambda **_: client)
     assert result["has_errors"]
     root = group(result).parent
@@ -593,8 +591,8 @@ def test_sampling_reuses_frozen_stage3_after_template_change(setup, monkeypatch)
     monkeypatch.setattr(helpful_core, "build_stage3_prompt", lambda *_: pytest.fail("Re-render"))
     retry = FakeClient()
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
-    assert len(retry.messages) == 3
-    assert retry.messages[-1][-1] == client.messages[2][-1]
+    assert len(retry.messages) == 2
+    assert retry.messages[-1][-1] == client.messages[1][-1]
     assert snapshot.read_bytes() == before
 
 

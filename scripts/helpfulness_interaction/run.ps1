@@ -13,10 +13,15 @@ param(
     [string]$ReaggregateFrom,
     [switch]$NoProgress,
     [string]$PythonExecutable = "python",
-    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Workers
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Workers,
+    [ValidateSet("latest", "revision_focus")][string]$ReflectionWorkspace
 )
 
 $ErrorActionPreference = "Stop"
+if ($ReflectionWorkspace -and ($ReaggregateFrom -or $Variant -eq "multi_sample" -or
+    (-not $Resume -and $Variant -ne "self_reflection"))) {
+    throw "-ReflectionWorkspace requires -Variant self_reflection"
+}
 if (-not $Resume -and -not $ReaggregateFrom -and -not $HelpfulnessRun) {
     throw "New runs require -HelpfulnessRun"
 }
@@ -25,7 +30,8 @@ $Runner = Join-Path $ProjectRoot "code\helpfulness_interaction\runner.py"
 $env:PYTHONDONTWRITEBYTECODE = "1"
 $Cli = @("--run-id", $RunId)
 $Optional = @{ "helpfulness-run" = $HelpfulnessRun; "variant" = $Variant;
-    "scope" = $Scope; "model" = $Model; "reaggregate-from" = $ReaggregateFrom }
+    "scope" = $Scope; "model" = $Model; "reaggregate-from" = $ReaggregateFrom;
+    "reflection-workspace" = $ReflectionWorkspace }
 foreach ($Entry in $Optional.GetEnumerator()) {
     if ($Entry.Value) { $Cli += @("--$($Entry.Key)", $Entry.Value) }
 }

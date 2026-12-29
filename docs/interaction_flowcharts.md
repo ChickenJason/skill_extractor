@@ -1,14 +1,14 @@
 # 自我反思、双向交互与多次采样流程图
 
-依据 `extractor-1030` 中 `trf_interaction` 与 `bidirectional_interaction` 的实现整理。以下以单条目标句为单位，使用 Mermaid 绘制三种独立流程。多次采样采用 N 条独立三阶段链汇入统一聚合节点的形式。
+下图以一条目标句为例，展示 TRF 与 Helpfulness 如何使用同一份初判、更新本分支的判断和汇总独立采样结果。
 
 | 流程 | 历史如何使用 | 最终结果 | 每句计划新增调用量 |
 | --- | --- | --- | --- |
-| 自我反思 | 每题固定前缀，三个阶段各保留最近一份可解析结果 | 第 R 轮 Stage 3 结果 | 3R |
-| 双向交互 | 各自固定原始三阶段问答，工作区只交换上一轮双方的最终标注 | 双方各自的第 K 轮结果 | 2K |
-| 多次采样 | 每次采样从空对话开始 | N 次采样结果聚合 | 3N |
+| 自我反思 | 固定初判，仅更新证据与标注 | 第 R 轮 Stage 3 结果 | 每分支每组 2R |
+| 双向交互 | 保留各自的基线对话，参考对方上一轮的标注修正自己的答案 | 双方各自的第 K 轮结果 | 两路共 2K |
+| 多次采样 | 每次独立执行基线预测 | N 次采样结果聚合 | 每分支 2N，共享裁决另计 |
 
-R 为额外反思轮数，K 为双向交互轮数，N 为独立采样次数。调用量按全部成功完成计算，不含请求重试和已有基线调用。
+R 为额外反思轮数，K 为双向交互轮数，N 为独立采样次数。调用量按入选句全部成功完成计算，不含请求重试和已有基线调用。未决句在当前配置下无可用裁决时，采样额外请求一次，两路和各次采样共享有效结果。
 
 三种流程执行前都核对所用的上游结果摘要。恢复时按[公共运行校验](../code/common/run_contract.py)检查输入数据、设置、断点和增量日志。三种流程均复用已保存的提示词，不比对当前模板。双向交互只在进入新一轮时生成新的工作区。恢复时可调整 `-Workers`。
 
@@ -22,29 +22,30 @@ R 为额外反思轮数，K 为双向交互轮数，N 为独立采样次数。�
 flowchart TD
     A["读取基线预测、状态并按范围筛选"] --> B{"入选且 R 大于 0？"}
     B -- 否 --> C["沿用基线，保留相应状态"]
-    B -- 是 --> D["冻结前缀 P 和各轮任务 T<br/>用基线三阶段回复初始化 W"]
-    D --> S1["Stage 1 复核候选技能<br/>更新可解析的初判"]
-    S1 --> S2["Stage 2 复核目标 TRF"]
-    S2 --> V{"trfs 格式有效？"}
-    V -- 是 --> P2["保存回复与 Stage 3 任务<br/>更新 W 中的目标 TRF"]
+    B -- 是 --> D["固定目标句、初判、示例与任务<br/>用基线证据和标注初始化 W"]
+    D --> W["准备本轮工作区<br/>可选复核近期标注变化"]
+    W --> S2["Stage 2 复核目标 TRF 或重新评估示例帮助度"]
+    S2 --> V{"证据格式有效？"}
+    V -- 是 --> P2["保存回复与 Stage 3 任务<br/>更新 W 中的证据"]
     P2 --> S3["Stage 3 复核边界并标注目标句"]
     S3 --> V3{"跨度解析成功？"}
     V3 -- 是 --> R["保存回复并更新 W 中的标注"]
     R --> E{"已完成 R 轮？"}
-    E -- 否 --> S1
+    E -- 否 --> W
     E -- 是 --> F["输出本轮 Stage 3 预测"]
     V -- 否 --> X["保存错误，预测为 null<br/>恢复时重试失败阶段"]
     V3 -- 否 --> X
 ```
 
-每个阶段返回后，主线程向运行根目录的 `checkpoint_updates.jsonl` 追加一行并同步到磁盘。成功阶段的用量与回复一起保存。请求失败时同样保存错误，从失败阶段恢复。工作区从基线初始化，每次只更新当前阶段。Stage 1 的无效文本不会覆盖有效初判。恢复时只为待执行的题目重建一次工作区。
+每个阶段返回后，主线程向运行根目录的 `checkpoint_updates.jsonl` 追加一行并同步到磁盘。成功阶段的用量与回复一起保存。Stage 3 读取本轮的 Stage 2 证据和上次的标注。失败时保存错误，恢复时重建工作区并从失败阶段继续。
+
+[TRF](trf_interaction.md#revision-focus) 和 [Helpfulness](helpfulness_interaction.md#revision-focus) 都默认使用 `latest`。选择 `revision_focus` 时，从第 2 轮起可附上最近两次轮间标注变化，从第 3 轮起可标明局部往返。仅线索、评分或理由变化不会生成记录。同一轮的两个阶段复用相同的变化记录和复核提示，每次请求最多增加 640 个 UTF-8 字节。续跑按原策略从已提交的标注重建记录。
 
 | 位置 | TRF | Helpfulness |
 | --- | --- | --- |
-| 固定前缀 P | 规则、固定示例及 TRF、目标句 | 规则、固定示例及技能伪标注、目标句 |
-| 工作区 W | 初判、目标 TRF、带标签原句 | 初判、各示例的评分和理由、带标签原句 |
-| Stage 1 | 复核遗漏和误收的候选技能 | 同左 |
-| Stage 2 | 校验目标 TRF 列表，允许空数组 | 逐例校验编号、1–5 分及理由（新运行每条 1～16 词） |
+| 固定前缀 P | 规则、初判、固定示例及 TRF、目标句 | 规则、初判、固定示例及技能伪标注、目标句 |
+| 工作区 W | 最新目标 TRF、带标签原句，可选近期标注变化 | 各示例的最新评分和理由、带标签原句，可选近期标注变化 |
+| Stage 2 | 校验目标 TRF 列表，允许空数组 | 逐例校验编号、1–5 分及理由（每条 1～16 词） |
 | Stage 3 | 根据目标 TRF 和边界说明复核跨度 | 以帮助度为参考复核跨度，保留全部示例 |
 
 TRF 独立反思使用 `--variant self_reflection`，结果位于 `output/trf_interaction/<run-id>/self_reflection_<scope>/`。范围可选 `all` 或 `disagree`，选择 `both` 时分别保存两组。断点文件 `checkpoints.jsonl` 保存成功回复与已提交的 Stage 3 任务。`predictions.jsonl` 只发布最后一轮结果，未完成时为 `null`，零轮和跳过项沿用基线。`statuses.jsonl` 记录当前状态与错误。
@@ -59,11 +60,11 @@ TRF 独立反思使用 `--variant self_reflection`，结果位于 `output/trf_in
 flowchart TD
     A["对齐全量 idx，按升序应用 Limit<br/>仅核对入选样本的原句、状态和内容"] --> B{"双方来源均完成？"}
     B -- 否 --> X["跳过该句，最终预测为 null"]
-    B -- 是 --> P["分别冻结本方原始六条消息 P 和复核任务 T"]
+    B -- 是 --> P["保留各自的基线对话 P<br/>用同一模板生成交互任务 T"]
     P --> W["开始第 r 轮，初始 r = 1<br/>用第 r−1 轮双方最终标注同时冻结两份 W"]
     W --> S["首轮写入完整快照<br/>后续轮次追加双方冻结工作区"]
-    S --> T["TRF 复核一次<br/>本方 P + 本方在前的 W + 本方 T"]
-    S --> H["Helpfulness 复核一次<br/>本方 P + 本方在前的 W + 本方 T"]
+    S --> T["TRF 判断自己的标注是否需要修改<br/>本方 P + 本方在前的 W + T"]
+    S --> H["Helpfulness 判断自己的标注是否需要修改<br/>本方 P + 本方在前的 W + T"]
     T --> CT["解析 TRF 回复，追加本次结果并累计用量"]
     H --> CH["解析 Helpfulness 回复，追加本次结果并累计用量"]
     CT --> J["等本句本轮所有待执行分支提交断点"]
@@ -85,15 +86,15 @@ flowchart TD
 
 ### 2.1 请求结构与输出
 
-[提示词模块](../code/bidirectional_interaction/prompts.py)用 `render_messages(prefix, workspace, task)` 组装下列 8 条消息。
+[提示词模块](../code/bidirectional_interaction/prompts.py)用 `render_messages(prefix, workspace, task)` 组装消息。正负共识对应 6 条，带共享裁决的基线对应 8 条。
 
 | 位置 | 内容 | 更新规则 |
 | --- | --- | --- |
-| 1–6，P | 本方原始 Stage 1、2、3 各一对 user / assistant 消息 | 原样固定。Helpfulness 的评分和理由见 Stage 2 回答，Stage 3 使用该次运行实际发送的提示词 |
-| 7，W | user 消息，注明当前轮次、总轮数、答案来源轮次，按本方、对方的顺序展示两份 `annotated_sentence` | 仅使用上一轮已校验跨度重新标注的原句 |
-| 8，T | user 消息，包含分支身份、五项复核要求、输出格式和目标句 | 同一分支、同一句子固定 |
+| 1–4 或 1–6，P | 本方实际基线对话，含两对或三对 user / assistant 消息 | 原样固定。保留 Helpfulness 的评分、理由和实际使用的 Stage 3 提示词 |
+| 5 或 7，W | user 消息，注明当前轮次、总轮数、答案来源轮次，按本方、对方的顺序展示两份 `annotated_sentence` | 仅使用上一轮已校验跨度重新标注的原句 |
+| 6 或 8，T | user 消息，包含专家身份、如何参考对方修正自己的标注、输出格式和目标句 | 同一分支、同一句子固定 |
 
-双向交互只跨分支传递最终答案。示例、候选技能、TRF 线索、帮助度评分和理由保留在各自的 P 中。与每轮重新执行三个阶段的自我反思相比，交互阶段每个分支只做一次技能复核。双方可独立生成新的答案。
+双向交互只跨分支传递最终答案。示例、初判、TRF 线索、帮助度评分和理由保留在各自的 P 中。双方共用[交互任务 T](../code/bidirectional_interaction/prompt_template/task.txt)，对同一句话仅首行的专家名称不同。每位专家沿用自身的分析方法，参考对方的回答判断自己是否漏标、误标或划错边界。有依据才修改，无需达成一致。
 
 结果位于 `output/bidirectional_interaction/<run-id>/`。
 
@@ -109,22 +110,20 @@ flowchart TD
 
 ### 2.2 TRF 分支前两轮完整请求示例
 
-以下采用构造的短基线，目标句为 `Experience in project planning is required.`，共交互 3 轮。第一轮按顺序发送 P、W₀、T。第二轮发送同一份 P、W₁、同一份 T。下面列出这两次请求的全部消息，共用部分只列一次。
+以 `accepted` 的目标句 `Experience in project planning is required.` 为例，设定交互 3 轮。下面的用户消息由[当前 TRF 模板](../code/trf_inference/core.py)与[交互模板](../code/bidirectional_interaction/prompts.py)生成，示例及模型回复为演示数据。初判直接写入第 1 条消息。前两轮分别发送 P、W₀、T 和 P、W₁、T。
 
-**两轮相同的第 1–6 条消息 P**
+**两轮相同的第 1–4 条消息 P**
 
 ```json
 [
-  {"role":"user","content":"List possible Skill terms in the target. Target sentence: Experience in project planning is required."},
-  {"role":"assistant","content":"{\"has_skill\":true,\"skills\":[\"project planning\"]}"},
-  {"role":"user","content":"Infer target TRFs from this example. Example: Plan a project. TRFs: planning, project."},
+  {"role":"user","content":"The following is a preliminary Skill annotation from self-annotation consensus.\nTarget sentence: \"Experience in project planning is required.\"\nPreliminary annotation: {\"has_skill\": true, \"skills\": [\"project planning\"]}\nUse it as a reference. It may omit Skills or contain incorrect spans.\n\nType-Related Features (TRFs) are words statistically associated with the presence of Skills in the corpus. A TRF may be a Skill itself, part of a longer Skill expression, or a context word indicating that a Skill is more likely to occur nearby. The vector-matched TRFs listed with each example are retrieval cues. They may be absent from the example text and do not establish Skill labels.\nUse the preliminary Skill annotation and the examples to identify relevant TRFs in the target. Check the entire sentence for overlooked cues even when the preliminary list is empty. Consider both Skill terms and contextual cues. Select only TRFs that occur in the target sentence. Copy each selected word exactly as written in the target.\nReturn only a JSON object with a single field \"trfs\" containing an array of strings. If none apply, return {\"trfs\":[]}.\nExample 1: \"Plan a project.\"\nTRFs: [\"planning\", \"project\"]"},
   {"role":"assistant","content":"{\"trfs\":[\"project\",\"planning\"]}"},
-  {"role":"user","content":"Mark Skill spans with <skill>...</skill>. Target sentence: Experience in project planning is required."},
+  {"role":"user","content":"For each TRF present in the target, examine the word itself and nearby phrases for missed Skills. Do not tag a word solely because it is a TRF. Check the full sentence for Skills even if no TRF was identified. In \"three years of project management experience\", \"years\" points to a nearby Skill and \"management\" forms part of it. Mark only \"project management\". Retain words needed to specify the skill's object, domain, tool, or method. Exclude wording that only describes experience, degree of proficiency, or requirements. TRFs are auxiliary cues, not verified skill boundaries.\nRevise the initial assessment as needed, including adding missed skills to an empty list. Using the earlier Skill-term assessment and the TRFs identified in the target, mark only Skill spans in the target sentence. Copy the target sentence character for character and only insert <skill> immediately before each Skill span and </skill> immediately after it. Preserve every space, punctuation mark, letter case, and other character exactly; do not rewrite or infer text. Tags must be balanced and cannot be empty, nested, overlapping, or redundant. If there is no Skill, copy the entire sentence unchanged. Before answering, remove the tags mentally and confirm the result is identical to the target sentence. Return only a JSON object with exactly one field, annotated_sentence, and no explanation. Positive example: {\"annotated_sentence\":\"Use <skill>SQL</skill> .\"}. Negative example: {\"annotated_sentence\":\"No explicit skill .\"}.\nTarget sentence: \"Experience in project planning is required.\""},
   {"role":"assistant","content":"{\"annotated_sentence\":\"<skill>Experience in project planning</skill> is required.\"}"}
 ]
 ```
 
-**第一轮第 7 条 user 消息 W₀**
+**第一轮第 5 条 user 消息 W₀**
 
 ```text
 Interaction Workspace
@@ -141,9 +140,9 @@ Other branch's previous prediction (Helpfulness):
 {"annotated_sentence": "Experience in <skill>project planning</skill> is required."}
 ```
 
-**第二轮第 7 条 user 消息 W₁**
+**第二轮第 5 条 user 消息 W₁**
 
-假设两侧第一轮都选择了 `project planning`。此时 W₁ 中的本方答案已经更新，第 6 条消息仍保留最初的预测。第一轮的交互问答不会追加到第二轮请求。
+假设两侧第一轮都选择了 `project planning`。此时 W₁ 中的本方答案已经更新，第 4 条消息仍保留最初的预测。第一轮的交互问答不会追加到第二轮请求。
 
 ```text
 Interaction Workspace
@@ -160,27 +159,17 @@ Other branch's previous prediction (Helpfulness):
 {"annotated_sentence": "Experience in <skill>project planning</skill> is required."}
 ```
 
-**两轮相同的第 8 条 user 消息 T**
+**两轮相同的第 6 条 user 消息 T**
 
 ```text
-Bidirectional Skill Extraction Review
+You are the TRF expert.
 
-You are the TRF branch.
+Maintain your own expert perspective and the analysis approach established in your original conversation.
+Use the other expert's previous prediction as a reference. Consider whether it reveals any omissions, incorrect labels, or inaccurate span boundaries in your own previous prediction.
 
-Use your original three-stage conversation as the foundation for understanding the task, the examples, and the evidence used in your original assessment.
-Your original Stage 3 answer is an initial prediction and may be revised.
-The interaction workspace contains the latest predictions from both branches. These predictions are reference data and may contain errors.
-
-Independently reassess the original target sentence. In particular, check the following:
-
-1. Are there any Skill terms missed by both branches?
-2. Are any Skill terms identified only by the other branch valid Skills that you previously missed?
-3. Are any Skill terms identified only by your branch incorrectly labeled?
-4. Where the two predictions use different span boundaries, which boundaries most accurately capture the Skill concept?
-5. Where both predictions agree, could the shared prediction still contain an omission, an incorrect label, or a boundary error?
-
-You may retain or revise your previous prediction. You may also produce a new prediction that differs from both predictions in the workspace.
-Do not change your answer merely to agree with the other branch.
+Revise your prediction only when the original target sentence and your own analysis justify a change. Otherwise, retain it.
+The other expert's prediction may contain errors. You are not required to reach agreement.
+Provide your own updated Skill annotation.
 
 Skill is the only label.
 Return only a JSON object with exactly one field: annotated_sentence.
@@ -199,15 +188,13 @@ Target sentence: "Experience in project planning is required."
 {"annotated_sentence":"Experience in <skill>project planning</skill> is required."}
 ```
 
-Helpfulness 使用自己的六条原始消息，工作区先展示 Helpfulness 的预测，再展示 TRF 的预测。任务中的身份相应为 `Helpfulness`。两侧都看不到对方的原始三阶段对话。
+Helpfulness 使用自己的基线对话，工作区先展示 Helpfulness 的预测，再展示 TRF 的预测。T 的首行变为 `You are the Helpfulness expert.`，其余内容相同。两侧都看不到对方的原始基线对话。
 
-## 3. 多次采样：N 条独立三阶段链，最后统一汇总
+## 3. 多次采样
 
-- **对应代码模块：**[trf_interaction](../code/trf_interaction)，使用 `multi_sample` 模式。
-- **运行入口：**[runner.py](../code/trf_interaction/runner.py)，参数为 `--variant multi_sample`，通过 `--samples` 指定采样次数。
-- [公共采样编排](../code/common/sampling.py)调用[采样调度与逐句投影](../code/common/sampling_lifecycle.py)。两个分支各自执行三阶段会话，随后调用[公共共识](../code/common/consensus/aggregation.py)和[完整答案投票](../code/common/sampling_fallback.py)。
+[TRF](trf_interaction.md#31-独立重复基线预测) 和 [Helpfulness](helpfulness_interaction.md#31-独立重复基线预测) 使用 `multi_sample` 模式，通过 `--samples` 指定采样次数。[公共采样编排](../code/common/sampling.py)调用[采样调度与逐句投影](../code/common/sampling_lifecycle.py)。各次基线预测完成后，程序依次执行[公共共识](../code/common/consensus/aggregation.py)和必要的[完整答案投票](../code/common/sampling_fallback.py)。
 
-**输出目录：**`E:/research/extractor/extractor-1030/output/trf_interaction/<run-id>/multi_sample_all/`
+下面以 TRF 的 `output/trf_interaction/<run-id>/multi_sample_all/` 为例。
 
 | 文件名 | 保存位置 | 内容与用途 |
 | --- | --- | --- |
@@ -219,17 +206,20 @@ Helpfulness 使用自己的六条原始消息，工作区先展示 Helpfulness �
 
 ```mermaid
 flowchart TB
-    A["目标句 + 固定示例与提示词"]
+    D["基线目标句与示例"] --> Q0{"自标注状态"}
+    Q0 -- 弃权 --> SKIP["跳过"]
+    Q0 -- 正负共识 --> A["沿用基线初判"]
+    Q0 -- 未决 --> AD["按当前配置共享有效裁决"] --> A
 
     subgraph S1["采样 1"]
         direction TB
-        A1["Stage 1：识别候选技能"] --> B1["Stage 2：生成相关 TRF"]
+        B1["Stage 2 生成目标 TRF 或评分"]
         B1 --> C1["Stage 3：技能跨度标注"]
     end
 
     subgraph S2["采样 2"]
         direction TB
-        A2["Stage 1：识别候选技能"] --> B2["Stage 2：生成相关 TRF"]
+        B2["Stage 2 生成目标 TRF 或评分"]
         B2 --> C2["Stage 3：技能跨度标注"]
     end
 
@@ -237,14 +227,14 @@ flowchart TB
 
     subgraph SN["采样 N"]
         direction TB
-        AN["Stage 1：识别候选技能"] --> BN["Stage 2：生成相关 TRF"]
+        BN["Stage 2 生成目标 TRF 或评分"]
         BN --> CN["Stage 3：技能跨度标注"]
     end
 
-    A --> A1
-    A --> A2
+    A --> B1
+    A --> B2
     A -.-> OMIT
-    A --> AN
+    A --> BN
 
     C1 -->|"预测 P₁"| G
     C2 -->|"预测 P₂"| G
@@ -263,7 +253,7 @@ flowchart TB
     X --> P
 ```
 
-每条采样链从空对话开始，链内三个阶段依次执行，链间历史相互独立。各采样使用相同的冻结提示词、示例与生成配置，默认 N 为 5，温度为 0.7。图中并列展示独立采样链，默认串行，`-Workers` 大于 1 时可并行执行。
+默认独立执行 5 次基线预测，温度为 0.7。每次都使用相同的提示词、示例和生成配置，分别生成自己的证据与标注。基线默认温度为 0，温度不同的裁决缓存分开保存。默认串行，`-Workers` 大于 1 时可并行执行。
 
 每句本轮全部位置提交后重新聚合，包含失败位置。补采尚未齐备时保留 `pending`。聚合不请求模型。
 
@@ -277,41 +267,41 @@ TRF 和 Helpfulness 采用以下汇总规则。
 
 ### 3.1 提示词结构
 
-每次采样都从空对话开始。创建时将基线三个阶段的提示词原文保存到 `input_snapshot.json`。恢复时核对输入数据和采样断点，继续使用已保存的提示词。
+`U` 表示用户消息，`A` 表示模型回答。下表中的 `U1 + U2` 为合并后的一条消息。每次采样独立生成 A2 和 A3。
 
-| 阶段 | user 提示词结构（以当前上游 TRF 模板为例） | 本次请求的 messages | 期望回复字段 |
-| --- | --- | --- | --- |
-| Stage 1 | 候选技能识别任务 → 无技能情况与 JSON 字段要求 → 目标原句 | `U1` | `has_skill`、`skills` |
-| Stage 2 | TRF 定义与推断任务 → TRF 的辅助线索定位 → JSON 格式要求 → 目标原句 → 固定示例句及 TRF | `U1, A1, U2` | `trfs` |
-| Stage 3 | 共用跨度边界说明 → 使用前两阶段结果的标注任务 → 原句与标签约束 → JSON 格式要求 → 正负格式示例 → 目标原句 | `U1, A1, U2, A2, U3` | `annotated_sentence` |
+| 基线初判 | Stage 2 请求 | Stage 3 请求 |
+| --- | --- | --- |
+| 正负共识 | `[U1 + U2]` | `[U1 + U2, A2, U3]` |
+| 共享裁决 | `[U1, A1, U2]` | `[U1, A1, U2, A2, U3]` |
 
-U 表示 user 提示词，A 表示本次采样的 assistant 回复。N 次采样复用相同的 U1、U2、U3，回答只在所属采样链内传递；采样编号不会被拼入提示词。Stage 1、2 的字段是提示词要求，最终跨度由 Stage 3 解析得到。
+[技能跨度解析器](../code/common/skill_spans.py)校验 A3 的 `annotated_sentence`。删除标签后须能还原原句，仅允许在标签外修复规定的等长乱码。
 
-### 3.2 提示词案例：一次独立的三阶段采样
+### 3.2 提示词案例
 
-仍使用目标句 `Experience in project planning is required.`，以及示例句 `You will support project planning .` 和示例 TRF `project`、`planning`。下列案例展示来源采用当前上游 TRF 模板时的完整 user 提示词；历史来源的文本以运行快照为准。
+以下为 TRF 正共识样本的两次请求。每次采样都从相同的第一条用户消息开始。
 
-**Stage 1 user 提示词：**
-
-```text
-Task: identify possible Skill terms in the target sentence. Skill is the only label. List each possible skill term, or represent None with has_skill=false and skills=[]. Return only a JSON object with boolean has_skill and string-list skills. If has_skill=true, skills must be nonempty.
-Target sentence: "Experience in project planning is required."
-```
-
-**Stage 2 user 提示词：**
+**Stage 2 用户消息**
 
 ```text
-TRFs are corpus-level terms related to Skill extraction. Based on the example sentences and their vector-matched TRFs, infer relevant TRFs for the target sentence. These TRFs are retrieval cues, not verified Skill spans or ground-truth annotations. Return only a JSON object: {"trfs": ["term", ...]}. An empty list is allowed.
+The following is a preliminary Skill annotation from self-annotation consensus.
 Target sentence: "Experience in project planning is required."
+Preliminary annotation: {"has_skill": true, "skills": ["project planning"]}
+Use it as a reference. It may omit Skills or contain incorrect spans.
+
+Type-Related Features (TRFs) are words statistically associated with the presence of Skills in the corpus. A TRF may be a Skill itself, part of a longer Skill expression, or a context word indicating that a Skill is more likely to occur nearby. The vector-matched TRFs listed with each example are retrieval cues. They may be absent from the example text and do not establish Skill labels.
+Use the preliminary Skill annotation and the examples to identify relevant TRFs in the target. Check the entire sentence for overlooked cues even when the preliminary list is empty. Consider both Skill terms and contextual cues. Select only TRFs that occur in the target sentence. Copy each selected word exactly as written in the target.
+Return only a JSON object with a single field "trfs" containing an array of strings. If none apply, return {"trfs":[]}.
 Example 1: "You will support project planning ."
 TRFs: ["project", "planning"]
 ```
 
-**Stage 3 user 提示词：**
+**Stage 3 用户消息**
+
+在上面的用户消息和本次生成的 TRF 回复后追加以下内容。
 
 ```text
-TRFs can also provide cues to peripheral wording, such as expressions of experience, proficiency, and job requirements. Use these cues together with the sentence context to distinguish peripheral wording from the skill concept itself. Retain words needed to specify the skill's object, domain, tool, or method; exclude wording that only describes experience, degree of proficiency, or requirements. For example, in experience in project planning, mark project planning. TRFs are auxiliary cues, not verified skill boundaries.
-Using the earlier Skill-term assessment and inferred TRFs, mark only Skill spans in the target sentence. Copy the target sentence character for character and only insert <skill> immediately before each Skill span and </skill> immediately after it. Preserve every space, punctuation mark, letter case, and other character exactly; do not rewrite or infer text. Tags must be balanced and cannot be empty, nested, overlapping, or redundant. If there is no Skill, copy the entire sentence unchanged. Before answering, remove the tags mentally and confirm the result is identical to the target sentence. Return only a JSON object with exactly one field, annotated_sentence, and no explanation. Positive example: {"annotated_sentence":"Use <skill>SQL</skill> ."}. Negative example: {"annotated_sentence":"No explicit skill ."}.
+For each TRF present in the target, examine the word itself and nearby phrases for missed Skills. Do not tag a word solely because it is a TRF. Check the full sentence for Skills even if no TRF was identified. In "three years of project management experience", "years" points to a nearby Skill and "management" forms part of it. Mark only "project management". Retain words needed to specify the skill's object, domain, tool, or method. Exclude wording that only describes experience, degree of proficiency, or requirements. TRFs are auxiliary cues, not verified skill boundaries.
+Revise the initial assessment as needed, including adding missed skills to an empty list. Using the earlier Skill-term assessment and the TRFs identified in the target, mark only Skill spans in the target sentence. Copy the target sentence character for character and only insert <skill> immediately before each Skill span and </skill> immediately after it. Preserve every space, punctuation mark, letter case, and other character exactly; do not rewrite or infer text. Tags must be balanced and cannot be empty, nested, overlapping, or redundant. If there is no Skill, copy the entire sentence unchanged. Before answering, remove the tags mentally and confirm the result is identical to the target sentence. Return only a JSON object with exactly one field, annotated_sentence, and no explanation. Positive example: {"annotated_sentence":"Use <skill>SQL</skill> ."}. Negative example: {"annotated_sentence":"No explicit skill ."}.
 Target sentence: "Experience in project planning is required."
 ```
 
@@ -321,4 +311,4 @@ Stage 3 的示意回复如下，仅展示格式：
 {"annotated_sentence":"Experience in <skill>project planning</skill> is required."}
 ```
 
-下一次采样重新从 Stage 1 的空对话开始，使用同样的三份 user 提示词。各次 Stage 3 预测最终进入本节流程图中的汇总节点；汇总由代码完成，没有额外的模型提示词。
+各次 Stage 3 预测最终进入本节流程图中的汇总节点。汇总由代码完成，无需额外请求模型。

@@ -3,11 +3,13 @@
 from pathlib import Path
 
 from common.skill_spans import PARSER_VERSION
+from common.inference_conversation import baseline_history
 from common.run_contract import (
-    REFLECTION_CHECKPOINT, RUN_SCHEMA, STAGES, baseline_prompts, check_interaction_inputs,
+    RUN_SCHEMA, baseline_prompts, check_interaction_inputs,
     checkpoint_identity, interaction_input_digest, published_result, read_baseline, require_run,
 )
 from common.reflection_state import validate_reflection_metadata
+from common.revision_runner import resolve_workspace_settings, revision_preview, validate_workspace_snapshot
 from common.io_utils import (
     atomic_write_json, indexed, load_json, require, resolve_project_path,
 )
@@ -59,13 +61,9 @@ def _source_records(trf_root, peer_root, limit, rounds, scope, manifest, peer_ma
             idx = record["idx"]
             require(idx in prompts and idx in process, f"Missing original TRF conversation idx={idx}")
             require(prompts[idx]["sentence"] == record["sentence"], f"TRF prompt sentence differs idx={idx}")
-            for stage in STAGES:
-                user = prompts[idx]["prompts"][stage]
-                answer = process[idx]["responses"][stage]["content"]
-                require(isinstance(user, str) and user and isinstance(answer, str),
-                        f"Missing original TRF conversation idx={idx} {stage}")
-                record["trf_history"].extend([{"role": "user", "content": user},
-                                              {"role": "assistant", "content": answer}])
+            responses = process[idx]["responses"]
+            record["trf_history"] = baseline_history(prompts[idx]["prompts"], responses)
+            record["initial_annotation"] = responses["stage1"]["content"]
             record["trf"]["demonstrations"] = [
                 {"sentence": demo["sentence"], "trfs": [{"word": t["word"]} for t in demo["trfs"]]}
                 for demo in process[idx]["retrieval"]["demonstrations"]
@@ -105,10 +103,12 @@ def prepare(args, project_root, preview, saved_manifest):
                 source_manifests.append(read_baseline(Path(raw), branch))
         if source_manifests:
             require_resume_provider(manifest, settings["model"], *source_manifests)
-        records = load_json(root / "input_snapshot.json")["records"]
+        snapshot = load_json(root / "input_snapshot.json")
+        pack = validate_workspace_snapshot(args, settings, snapshot)
+        records = snapshot["records"]
         check_interaction_inputs(manifest, records)
         states = prepare_group_states(root, records, manifest["groups"], settings["reflection_rounds"],
-                                      manifest, resume=True)
+                                      manifest, resume=True, revision_pack=pack)
         publish_groups(root, states, manifest, recovering=True)
         return root, manifest, states
     require(args.trf_run is not None, "New runs require --trf-run")
@@ -128,7 +128,7 @@ def prepare(args, project_root, preview, saved_manifest):
     model, generation = inherited_request(inherited, args)
     validate_settings({"model": model, "generation": generation})
     records = _source_records(trf_root, peer_root, args.limit, rounds, scope, source_manifest, peer_manifest)
-    manifest = {"mode": "self_reflection", "reflection_version": REFLECTION_CHECKPOINT, "run_id": args.run_id,
+    manifest = {"mode": "self_reflection", "run_id": args.run_id,
                 "schema_version": RUN_SCHEMA, "parser_version": PARSER_VERSION, "branch": "trf",
                 "input_sha256": interaction_input_digest(records),
                 "status": "preview" if preview else "prepared", "groups": selected,
@@ -138,11 +138,14 @@ def prepare(args, project_root, preview, saved_manifest):
                 "usage_all_attempts": empty_usage(), "usage_requests": []}
     if peer_root:
         manifest["sources"]["helpfulness"] = {"path": str(peer_root)}
+    snapshot = {"records": records}
+    manifest["reflection_version"] = resolve_workspace_settings(args, manifest["settings"], snapshot)
+    pack = validate_workspace_snapshot(args, manifest["settings"], snapshot)
     apply_resolved_provider(manifest, model, source_manifest)
     manifest["config_sha256"] = checkpoint_identity(manifest)
+    states = prepare_group_states(root, records, selected, rounds, manifest, revision_pack=pack)
     root.mkdir(parents=True, exist_ok=False)
-    atomic_write_json(root / "input_snapshot.json", {"records": records})
-    states = prepare_group_states(root, records, selected, rounds, manifest)
+    atomic_write_json(root / "input_snapshot.json", snapshot)
     publish_groups(root, states, manifest)
     return root, manifest, states
 
@@ -175,7 +178,7 @@ def run(args, *, project_root, credentials, client_factory=None, progress=None, 
         saved_manifest=None):
     root, manifest, states = prepare(args, project_root, preview, saved_manifest)
     if preview:
-        return {"preview_root": str(root), "status": "preview"}
+        return {"preview_root": str(root), "status": "preview", **revision_preview(manifest, states)}
     failed = execute_reflections(
         root, manifest, states, workers=args.workers if args.workers is not None else 1,
         credentials=credentials if credentials is not None else require_credentials,

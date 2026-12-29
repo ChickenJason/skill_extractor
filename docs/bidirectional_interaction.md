@@ -13,7 +13,7 @@ TRF 和 Helpfulness 都找到了 `inspire`，但对后面几个词要不要一�
 | TRF         | `inspire them to support the cause` |
 | Helpfulness | `inspire`                           |
 
-双向交互让两位专家先看看对方标了什么，再各自回到原句检查。双方可以保留原答案、调整范围，也可以发现之前都漏掉的技能。**最后会得到两份预测，双方可以有不同意见。** 如果需要把两份预测汇成一份，可以再交给 [Fusion Agent](fusion_agent.md) 复核。
+双向交互让两位专家参考对方的标注，沿用各自的分析方法，回到原句判断自己的答案是否需要修改。**最后会得到两份预测，双方可以有不同意见。** 如果需要把两份预测汇成一份，可以再交给 [Fusion Agent](fusion_agent.md) 复核。
 
 第一次使用时，先[离线预览前 10 句](#11-离线预览前-10-句)，再[正式运行](#31-正式运行)。已有运行记录时，可以直接[查看结果](#33-查看每轮结果和最终预测)或[从断点恢复](#42-从断点恢复)。
 
@@ -27,16 +27,16 @@ sources.py       读取 TRF 和 Helpfulness 的基础推理结果
     └─ 双方都完成
          ↓
 state.py         用上一轮的两份答案，同时准备好本轮双方要看的内容
-prompts.py       每位专家各收到 8 条消息
+prompts.py       每位专家各收到 6 条或 8 条消息
     ├─ 离线预览 → 保存第一轮输入，到此结束
     └─ 正式运行
          ↓
-executor.py      TRF 复核一次        Helpfulness 复核一次
+executor.py      TRF 给出本轮标注    Helpfulness 给出本轮标注
                        ↓                    ↓
 skill_spans.py   核对带标签的原句，算出每项技能的位置
 checkpoints.py   每收到一份结果就保存一次进度
     ├─ 任一方失败 → 保留成功的一方，暂停这句话
-    ├─ 双方成功，还有下一轮 → 交换本轮答案，再分别复核
+    ├─ 双方成功，还有下一轮 → 交换本轮答案，再各自判断是否需要修改
     └─ 双方完成最后一轮
          ↓
 runner.py        分别导出 TRF 和 Helpfulness 的最终预测
@@ -44,7 +44,7 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 
 **第 0 轮**指两位专家已经做完的基础推理。**第 1 轮**看第 0 轮的答案，**第 2 轮**看第 1 轮的答案。即使 TRF 先回答，Helpfulness 也要到下一轮才能看到这次的新答案。
 
-下文用正式运行 `output/bidirectional_interaction/Bidirectional-r3-1222/` 的记录，展示[第 5 句的三轮标注](#24-第-5-句的三轮标注)和[第 116 句的失败重试](#42-从断点恢复)。这次运行使用 `TRF-1222` 和 `Helpfulness-1222` 两份基础推理结果。
+下文用归档 `output/bidirectional_interaction/Bidirectional-r3-1222/` 展示[第 5 句的三轮标注](#24-第-5-句的三轮标注)和[第 116 句的失败重试](#42-从断点恢复)。这批记录使用旧版交互提示词，仅供查阅。预览和新实验使用符合[当前初判协议](../README.md#基线共用目标句初判)的 `trf-demo` 和 `helpfulness-demo`。续跑必须核对 `input_sha256` 和两份 `sources.<branch>.prompt_schema`，缺少标记或含旧提示词摘要的断点无法恢复。
 
 以下命令在项目根目录用 PowerShell 执行，文件路径也从这里算起。为了方便试跑，预览和新建运行的命令都只取前 10 句，并使用独立的运行名。
 
@@ -56,10 +56,10 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 
 #### Input
 
-- `output/trf_inference/TRF-1222/`（`-TrfRun` / `--trf-run`，已有的 [TRF 基础推理](trf_inference.md)结果）
-- `output/helpfulness_inference/Helpfulness-1222/`（`-HelpfulnessRun` / `--helpfulness-run`，已有的 [Helpfulness 基础推理](helpfulness_inference.md)结果）
+- `output/trf_inference/trf-demo/`（`-TrfRun` / `--trf-run`，已有的 [TRF 基础推理](trf_inference.md)结果）
+- `output/helpfulness_inference/helpfulness-demo/`（`-HelpfulnessRun` / `--helpfulness-run`，已有的 [Helpfulness 基础推理](helpfulness_inference.md)结果）
 - `args.run_id`（`-RunId` / `--run-id`，本次预览名为 `bidirectional-preview`）
-- `args.interaction_rounds`（`-InteractionRounds` / `--interaction-rounds`，要额外复核几轮，填正整数，默认 1，本例为 3）
+- `args.interaction_rounds`（`-InteractionRounds` / `--interaction-rounds`，要交互几轮，填正整数，默认 1，本例为 3）
 - `args.limit`（`-Limit` / `--limit`，按 `idx` 从小到大取前几句，填正整数，省略时处理全部句子）
 - `preview`（PowerShell 使用 `-Preview`。直接用 Python 时运行 `preview.py`，无需 API 密钥）
 
@@ -69,8 +69,8 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 
 ```powershell
 .\scripts\bidirectional_interaction\run.ps1 -RunId bidirectional-preview `
-  -TrfRun output/trf_inference/TRF-1222 `
-  -HelpfulnessRun output/helpfulness_inference/Helpfulness-1222 `
+  -TrfRun output/trf_inference/trf-demo `
+  -HelpfulnessRun output/helpfulness_inference/helpfulness-demo `
   -InteractionRounds 3 -Limit 10 -Preview
 ```
 
@@ -78,7 +78,7 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 
 #### Output
 
-- `output/bidirectional_interaction/.previews/bidirectional-preview/input_snapshot.json`（原句、两位专家的基础预测、各自的三阶段问答和复核任务）
+- `output/bidirectional_interaction/.previews/bidirectional-preview/input_snapshot.json`（原句、两位专家的基础预测、各自的基线对话和交互任务）
 - `output/bidirectional_interaction/.previews/bidirectional-preview/checkpoints.jsonl`（第一轮双方将要对照的答案，见[第 2.2 节](#22-交换上一轮的两份答案)）
 - `output/bidirectional_interaction/.previews/bidirectional-preview/statuses.jsonl`（逐句查看哪些句子可以开始，哪些会跳过）
 - `output/bidirectional_interaction/.previews/bidirectional-preview/manifest.json`（来源目录、模型设置、轮数和用量汇总）
@@ -97,19 +97,19 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 
 **TRF 用到的文件**
 
-- `output/trf_inference/TRF-1222/manifest.json`（运行类型、模型和生成参数）
-- `output/trf_inference/TRF-1222/predictions.jsonl`（句子编号、原句和最终预测）
-- `output/trf_inference/TRF-1222/statuses.jsonl`（每句是否完成、出错原因）
-- `output/trf_inference/TRF-1222/process.jsonl`（三个阶段的模型回复）
-- `output/trf_inference/TRF-1222/prompts/records.json`（三个阶段的提示词和原句）
+- `output/trf_inference/trf-demo/manifest.json`（运行类型、模型和生成参数）
+- `output/trf_inference/trf-demo/predictions.jsonl`（句子编号、原句和最终预测）
+- `output/trf_inference/trf-demo/statuses.jsonl`（每句是否完成、出错原因）
+- `output/trf_inference/trf-demo/process.jsonl`（初判来源、初判结果和后续模型回复）
+- `output/trf_inference/trf-demo/prompts/records.json`（三个阶段的提示词和原句）
 
 **Helpfulness 用到的文件**
 
-- `output/helpfulness_inference/Helpfulness-1222/manifest.json`（运行类型、模型和生成参数）
-- `output/helpfulness_inference/Helpfulness-1222/predictions.jsonl`（句子编号、原句和最终预测）
-- `output/helpfulness_inference/Helpfulness-1222/statuses.jsonl`（每句是否完成、出错原因）
-- `output/helpfulness_inference/Helpfulness-1222/process.jsonl`（三个阶段的模型回复）
-- `output/helpfulness_inference/Helpfulness-1222/prompts.jsonl`（实际使用的提示词。该归档在第 3 阶段重列了评分和理由，当前版本直接读取第 2 阶段的对话历史）
+- `output/helpfulness_inference/helpfulness-demo/manifest.json`（运行类型、模型和生成参数）
+- `output/helpfulness_inference/helpfulness-demo/predictions.jsonl`（句子编号、原句和最终预测）
+- `output/helpfulness_inference/helpfulness-demo/statuses.jsonl`（每句是否完成、出错原因）
+- `output/helpfulness_inference/helpfulness-demo/process.jsonl`（初判来源、初判结果和后续模型回复）
+- `output/helpfulness_inference/helpfulness-demo/prompts.jsonl`（实际使用的提示词，评分和理由取自第 2 阶段的对话历史）
 
 #### Process
 
@@ -131,36 +131,38 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 
 ## 2. 每轮怎样交换答案
 
-每位专家每轮收到 **8 条消息，回答 1 次**。以 TRF 为例，前 6 条是它自己做基础推理时的问答，第 7 条列出上一轮的两份答案，第 8 条告诉它要检查什么。对同一个句子和同一位专家，换到下一轮时只有第 7 条会变。
+每位专家每轮回答 1 次。当前基线直接使用共识时，初步标注与 Stage 2 任务合在一条用户消息里，基线前缀共 4 条，追加工作区和交互任务后共 6 条。未决句有额外一对裁决问答，共 8 条。任意一方为 `skipped_abstained` 时跳过该句。
 
-### 2.1 保留本方原来的六条消息
+以下按归档示例的 8 条消息编号。以 TRF 为例，前 6 条是它自己做基础推理时的问答，第 7 条列出上一轮的两份答案，第 8 条是交互任务。第 2.3 节用当前模板展示这条任务。对同一个句子和同一位专家，换到下一轮时只有第 7 条会变。
+
+### 2.1 保留本方基线对话
 
 **[sources.py](../code/bidirectional_interaction/sources.py)**（还原原始问答）、**[runner.py](../code/bidirectional_interaction/runner.py)**（保存输入快照）
 
 #### Input
 
-- `prompts["prompts"][stage]`（第 1.2 节提示词文件中，本方在该阶段收到的实际问题）
-- `responses[stage]["content"]`（本方 `process.jsonl` 中该阶段的原始回复）
-- `stage`（依次取 `"stage1"`、`"stage2"`、`"stage3"`）
+- `prompts["prompts"]` 保存三个阶段的任务文本。
+- `responses["stage1"]` 保存初判内容、来源 `source` 和决策状态 `decision_status`。
+- `responses["stage2"]["content"]` 和 `responses["stage3"]["content"]` 保存本方的证据分析和最终回答。
 
 #### Process
 
-基础推理分三个阶段。每个阶段有一个问题和一个回复，按原顺序放在一起，正好是六条消息。
+[共用对话还原函数](../code/common/inference_conversation.py)先核对初判来源和状态，再按实际发送顺序构造固定前缀 `prefix`。每对问答的角色依次为 `user` 和 `assistant`。
 
-| 消息位置   | TRF 看到自己的哪些内容                   | Helpfulness 看到自己的哪些内容   |
-| ---------- | ---------------------------------------- | -------------------------------- |
-| 第 1、2 条 | 初步找出原句中的技能                     | 初步找出原句中的技能             |
-| 第 3、4 条 | 根据示例推断原句中哪些词可能提示技能出现 | 给示例的帮助程度打分并说明理由   |
-| 第 5、6 条 | 参考相关词，在原句中标出技能             | 参考评分和理由，在原句中标出技能 |
+| 初判状态 | 前缀开头 | 后续问答 | 前缀长度 |
+| --- | --- | --- | --- |
+| `accepted`、`negative` | 初步标注与 Stage 2 任务合成一条用户消息 | Stage 2 回答和 Stage 3 问答 | 4 条 |
+| `unsolved` | 五次采样证据与共享裁决问答 | Stage 2、3 各一对问答 | 6 条 |
+| `abstained` | 跳过该句 | 无 | 0 条 |
 
-这六条消息合称 `prefix`，也就是每次请求开头固定保留的部分。每一对里，提问的角色是 `user`，回答的角色是 `assistant`。TRF 会看到自己的相关词和示例，Helpfulness 会看到自己的评分和理由。**双方交换的只有最终标注**，各自的示例和推理过程留在自己的六条消息里。
+**双方交换的只有最终标注。** TRF 的示例和线索词、Helpfulness 的示例、评分和理由都保留在各自的前缀中。
 
 #### Output
 
-- `record["branches"]["trf"]["prefix"]`（TRF 原来的六条消息）
-- `record["branches"]["helpfulness"]["prefix"]`（Helpfulness 原来的六条消息）
+- `record["branches"]["trf"]["prefix"]`（TRF 的 4 条或 6 条基线消息）
+- `record["branches"]["helpfulness"]["prefix"]`（Helpfulness 的 4 条或 6 条基线消息）
 
-两组消息都保存在第 1.1 节的 `input_snapshot.json` 中。交互时会重复使用这六条消息，无需再向模型提问三次。
+两组消息都保存在第 1.1 节的 `input_snapshot.json` 中。交互时直接复用基线消息，无需重新请求模型生成初判。
 
 ### 2.2 交换上一轮的两份答案
 
@@ -211,52 +213,34 @@ Helpfulness 看到的轮次相同。它的对照表先列出自己的短标注 `
 
 这三项保存在 `checkpoints.jsonl` 每句话的 `rounds` 列表中。第 1、2、3 轮分别对应 `rounds[0]`、`rounds[1]`、`rounds[2]`。
 
-### 2.3 两位专家各自复核
+### 2.3 参考对方的标注，判断自己的答案是否需要修改
 
-**[prompts.py](../code/bidirectional_interaction/prompts.py)**（生成第 8 条消息并拼好请求）、**[skill_prompts.py](../code/common/skill_prompts.py)**（提供 TRF 的补充说明）、**[state.py](../code/bidirectional_interaction/state.py)**（取出本方的八条消息）
+**[task.txt](../code/bidirectional_interaction/prompt_template/task.txt)**（共用交互模板）、**[prompts.py](../code/bidirectional_interaction/prompts.py)**（填入专家名称和目标原句，组装请求）、**[state.py](../code/bidirectional_interaction/state.py)**（取出本方本轮的消息）
 
 #### Input
 
 - `source["prefix"]`（第 1～6 条，本方基础推理的问答）
 - `self.rounds[-1][branch]["workspace"]`（第 7 条，本轮对照的两份答案）
-- `source["task"]`（第 8 条，本方需要复核的问题、回复格式和目标原句）
+- `source["task"]`（第 8 条，交互任务 T、回复格式和目标原句）
 
 #### Process
 
-最后两条消息的角色都是 `user`。第 8 条要求两位专家各自检查五个问题。
+最后两条消息的角色都是 `user`。两位专家共用同一个 T。对于同一句话，只有首行的 `<branch>` 分别填为 `TRF` 和 `Helpfulness`。各自的分析方法和证据已经保存在 P 中。
 
-1. 原句里有没有两人都漏掉的技能？
-2. 只有对方标出的词，哪些是自己漏掉的技能？
-3. 只有自己标出的词，哪些可能标错了？
-4. 两人标出的范围不同时，哪一段更准确地表达了这项技能？
-5. 两人标得一样时，会不会一起漏标、误标，或一起多标、少标了几个词？
-
-TRF 还要检查相关词附近有没有遗漏的技能。一个词能提供线索，并不意味着它本身就应该被标成技能。两位专家都可以给出和两份旧答案不同的新标注。
+每位专家参考 W 中对方上一轮的回答，判断自己的标注是否有遗漏、误标或边界偏差。以第 5 句的第二处标注为例，看到对方只标了 `inspire`，TRF 可以回到原句，结合自己的分析判断 `them to support the cause` 是否属于这项技能。只有依据充分才修改，否则保留自己的标注。Helpfulness 也从自身视角做同样的判断。双方可以继续持有不同意见。
 
 <details>
-<summary>查看第 5 句的完整复核任务（TRF 的第 8 条消息）</summary>
+<summary>用当前模板生成第 5 句的交互任务 T（以 TRF 为例）</summary>
 
 ```text
-Bidirectional Skill Extraction Review
+You are the TRF expert.
 
-You are the TRF branch.
+Maintain your own expert perspective and the analysis approach established in your original conversation.
+Use the other expert's previous prediction as a reference. Consider whether it reveals any omissions, incorrect labels, or inaccurate span boundaries in your own previous prediction.
 
-Use your original three-stage conversation as the foundation for understanding the task, the examples, and the evidence used in your original assessment.
-Your original Stage 3 answer is an initial prediction and may be revised.
-The interaction workspace contains the latest predictions from both branches. These predictions are reference data and may contain errors.
-
-A TRF may be a Skill itself, part of a longer Skill expression, or a context word indicating that a Skill is more likely to occur nearby. For each TRF present in the target, examine the word itself and nearby phrases for missed Skills. Do not tag a word solely because it is a TRF. Check the full sentence for Skills even if no TRF was identified. Check whether the other branch identified a Skill near a TRF that you overlooked.
-
-Independently reassess the original target sentence. In particular, check the following:
-
-1. Are there any Skill terms missed by both branches?
-2. Are any Skill terms identified only by the other branch valid Skills that you previously missed?
-3. Are any Skill terms identified only by your branch incorrectly labeled?
-4. Where the two predictions use different span boundaries, which boundaries most accurately capture the Skill concept?
-5. Where both predictions agree, could the shared prediction still contain an omission, an incorrect label, or a boundary error?
-
-You may retain or revise your previous prediction. You may also produce a new prediction that differs from both predictions in the workspace.
-Do not change your answer merely to agree with the other branch.
+Revise your prediction only when the original target sentence and your own analysis justify a change. Otherwise, retain it.
+The other expert's prediction may contain errors. You are not required to reach agreement.
+Provide your own updated Skill annotation.
 
 Skill is the only label.
 Return only a JSON object with exactly one field: annotated_sentence.
@@ -278,7 +262,7 @@ Target sentence: "As a promotor you therefore need to engage people in the stree
 <details>
 <summary>从正式运行文件还原第 5 句任意一轮的完整请求，不调用模型</summary>
 
-下面默认显示 TRF 在第 1 轮收到的八条消息。把 `round_number` 改为 2 或 3 就能查看后续轮次，把 `branch` 改成 `"helpfulness"` 就能看另一位专家收到的消息。
+下面直接读取归档快照中的旧版 T，默认显示当时 TRF 在第 1 轮收到的八条消息。把 `round_number` 改为 2 或 3 就能查看后续轮次，把 `branch` 改成 `"helpfulness"` 就能看另一位专家收到的消息。
 
 ```python
 import json
@@ -327,7 +311,7 @@ for number, message in enumerate(messages, 1):
 
 第三处 `conveying knowledge` 也有同样的变化。第 1 轮，两位专家都只标出了这两个词。第 2 轮，TRF 又把后面的 `about how <ORGANIZATION> works` 包含进来，Helpfulness 仍只保留前两个词。第 3 轮双方各自保留了上一轮的答案。
 
-**第 1 轮结束时，双方的三处标注完全相同。** 第 2 轮开始时，两人看到的也都是这份相同的标注。复核后，TRF 改了两处范围，Helpfulness 到第 3 轮才看到这些改动。
+**第 1 轮结束时，双方的三处标注完全相同。** 第 2 轮开始时，两人看到的也都是这份相同的标注。这一轮 TRF 改了两处范围，Helpfulness 到第 3 轮才看到这些改动。
 
 <details>
 <summary>对照第 2、3 轮的第 7 条消息（TRF 视角）</summary>
@@ -386,8 +370,8 @@ Other branch's previous prediction (Helpfulness):
 
 #### Input
 
-- `output/trf_inference/TRF-1222/`（`-TrfRun`，TRF 的基础推理目录）
-- `output/helpfulness_inference/Helpfulness-1222/`（`-HelpfulnessRun`，Helpfulness 的基础推理目录）
+- `output/trf_inference/trf-demo/`（`-TrfRun`，TRF 的基础推理目录）
+- `output/helpfulness_inference/helpfulness-demo/`（`-HelpfulnessRun`，Helpfulness 的基础推理目录）
 - `args.run_id`（`-RunId` / `--run-id`，本例为 `bidirectional-r3-demo`。以英文字母或数字开头，其余可用英文字母、数字、点、下划线和连字符）
 - `args.interaction_rounds`（`-InteractionRounds`，本例交互 3 轮）
 - `args.limit`（`-Limit`，本例取前 10 句）
@@ -413,8 +397,8 @@ Other branch's previous prediction (Helpfulness):
 
 ```powershell
 .\scripts\bidirectional_interaction\run.ps1 -RunId bidirectional-r3-demo `
-  -TrfRun output/trf_inference/TRF-1222 `
-  -HelpfulnessRun output/helpfulness_inference/Helpfulness-1222 `
+  -TrfRun output/trf_inference/trf-demo `
+  -HelpfulnessRun output/helpfulness_inference/helpfulness-demo `
   -InteractionRounds 3 -Limit 10 -Workers 4
 ```
 
@@ -430,7 +414,7 @@ Other branch's previous prediction (Helpfulness):
 
 第 3.2 节到第 4.1 节引用的是完整运行 `Bidirectional-r3-1222` 的文件。要查看自己试跑的结果，把下列路径中的运行名换成 `bidirectional-r3-demo`。
 
-- `output/bidirectional_interaction/Bidirectional-r3-1222/input_snapshot.json`（本次选中的原句、基础预测、原始问答和复核任务）
+- `output/bidirectional_interaction/Bidirectional-r3-1222/input_snapshot.json`（归档的原句、基础预测、原始问答和当时的交互任务）
 - `output/bidirectional_interaction/Bidirectional-r3-1222/manifest.json`（两位专家的来源、模型配置、交互轮数、运行状态和用量）
 - `output/bidirectional_interaction/Bidirectional-r3-1222/checkpoints.jsonl`（每句各轮的对照内容、回复、预测和错误，运行中的最新记录见[第 4.1 节](#41-保存进度和统计用量)）
 
@@ -560,7 +544,7 @@ Other branch's previous prediction (Helpfulness):
 
 </details>
 
-要把两份最终预测交给 [Fusion Agent](fusion_agent.md#11-准备来源清单)，把来源清单里的 `trf` 和 `helpfulness` 都设为 `output/bidirectional_interaction/Bidirectional-r3-1222`。Fusion 会分别进入对应的子目录读取预测。
+要把两份最终预测交给 [Fusion Agent](fusion_agent.md#11-准备来源清单)，把来源清单里的 `trf` 和 `helpfulness` 都设为 `output/bidirectional_interaction/bidirectional-r3-demo`。Fusion 会分别进入对应的子目录读取预测。
 
 ## 4. 保存进度与断点恢复
 
@@ -606,7 +590,7 @@ Other branch's previous prediction (Helpfulness):
 - `args.resume`（`-Resume` / `--resume`，继续正式运行，不能和 `-Preview` 一起用）
 - `args.workers`（`-Workers`，本例从 4 调低到 2）
 - `output/bidirectional_interaction/bidirectional-r3-demo/manifest.json`（原运行的来源、模型设置、轮数和进度）
-- `output/bidirectional_interaction/bidirectional-r3-demo/input_snapshot.json`（原句、基础预测、六条原始问答消息和复核任务）
+- `output/bidirectional_interaction/bidirectional-r3-demo/input_snapshot.json`（原句、基础预测、本方 4 条或 6 条基线消息和交互任务）
 - `output/bidirectional_interaction/bidirectional-r3-demo/checkpoints.jsonl`（已保存的轮次和双方各自的进度）
 - `output/bidirectional_interaction/bidirectional-r3-demo/checkpoint_updates.jsonl`（若存在，读取尚未合并的完整记录）
 
@@ -657,6 +641,6 @@ Helpfulness 第一次就成功了。TRF 第一次返回的内容未通过格式�
 
 恢复时可以调整 `-Workers`。来源目录、句数限制和轮数可以省略，重新指定时必须与原运行一致。如果所有请求都已经完成，程序只根据断点重新生成结果文件，无需 API 密钥。
 
-要调整交互轮数或换用更新后的基础推理结果，请用新的 `-RunId` 启动正式运行。
+恢复时会沿用输入快照中的 T。要使用新版交互提示词、调整轮数或换用新的基础推理结果，请用新的 `-RunId` 启动正式运行。
 
 全部句子完成时，整体状态为 `completed`。这次第 116 句重试成功后，第 223 句仍因基础推理失败而跳过，所以整批运行仍显示 `completed_with_errors`，并返回非零退出码。其余 325 句的结果已保存。

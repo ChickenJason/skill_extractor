@@ -53,7 +53,7 @@ def test_failed_response_keeps_raw_text_and_retry_history(run_case):
     run, group, reflect = run_case
     path = group.parent / "failed_responses.jsonl"
     raw = '  {\n  "annotated_sentence": "Use<skill>SQL</skill> ."}\n '
-    result, _ = run(actions={6: raw})
+    result, _ = run(actions={4: raw})
     assert result["has_errors"]
     entry, = read_jsonl(path)
     manifest = load_json(group.parent / "manifest.json")
@@ -70,7 +70,7 @@ def test_failed_response_keeps_raw_text_and_retry_history(run_case):
 
     with path.open("ab") as stream:
         stream.write(b'{"broken":')
-    result, _ = run(resume=True, actions={1 if reflect else 3: "again fake-secret"})
+    result, _ = run(resume=True, actions={1 if reflect else 2: "again fake-secret"})
     assert result["has_errors"]
     first, second = read_jsonl(path)
     assert first == entry and second["round" if reflect else "sample_id"] == 2
@@ -83,7 +83,7 @@ def test_failed_response_keeps_raw_text_and_retry_history(run_case):
 def test_only_rejected_stage2_responses_are_logged(run_case):
     run, group, reflect = run_case
     path = group.parent / "failed_responses.jsonl"
-    result, _ = run(actions={2: "invalid stage two"})
+    result, _ = run(actions={1: "invalid stage two"})
     if not reflect and group.parent.parent.name == "trf_interaction":
         # TRF sampling passes Stage 2 through without validation.
         assert not result["has_errors"] and not path.exists()
@@ -95,7 +95,7 @@ def test_only_rejected_stage2_responses_are_logged(run_case):
 
 def test_request_without_reply_creates_no_response_log(run_case):
     run, group, _ = run_case
-    assert run(actions={3: TimeoutError("timeout")})[0]["has_errors"]
+    assert run(actions={2: TimeoutError("timeout")})[0]["has_errors"]
     assert not (group.parent / "failed_responses.jsonl").exists()
 
 
@@ -104,14 +104,14 @@ def test_request_error_after_reply_preserves_response(run_case):
     error = QwenRequestError("bad usage", attempts=1, retriable=False, response_content="model reply")
     assert run(actions={1: error})[0]["has_errors"]
     entry, = read_jsonl(group.parent / "failed_responses.jsonl")
-    assert entry["status"] == "request_error" and entry["stage"] == "stage1"
+    assert entry["status"] == "request_error" and entry["stage"] == "stage2"
     assert entry["raw_response"] == "model reply" and entry["error"]["message"] == "bad usage"
 
 
 def test_mixed_trf_reflection_logs_rejected_response(fixture):
     _, roots = fixture
     opts = mixed_args(roots, "--scope", "all", "--limit", "1", "--variant", "all")
-    result = tr.runner.run(opts, client_factory=lambda **_: Client({5: "bad reflection"}))
+    result = tr.runner.run(opts, client_factory=lambda **_: Client({4: "bad reflection"}))
     assert result["has_errors"]
     entry, = read_jsonl(Path(result["run_root"]) / "failed_responses.jsonl")
     assert entry["group"] == "self_reflection_all" and entry["round"] == 1
@@ -137,11 +137,11 @@ def test_only_boundary_snapshots_and_one_append_per_result(run_case, monkeypatch
     monkeypatch.setattr(checkpoint_log, "append_jsonl", track)
     result, calls = run()
     assert result["status"] == "completed"
-    assert len(calls) == (6 if reflect else 9)
+    assert len(calls) == (4 if reflect else 6)
     for name in ("checkpoints.jsonl", "predictions.jsonl", "statuses.jsonl"):
         assert writes[name] == 2
     assert writes["manifest.json"] == 3
-    assert len(events) == (6 if reflect else 3)
+    assert len(events) == (4 if reflect else 3)
     assert all("responses" not in row and "stage3_prompts" not in row for row in events)
     assert not (group.parent / checkpoint_log.UPDATES).exists()
     assert not (group.parent / "failed_responses.jsonl").exists()
@@ -186,7 +186,7 @@ def crash_after_sync(run, monkeypatch, *, actions=None, at=2):
 
 def test_replay_does_not_duplicate_failed_responses(run_case, monkeypatch):
     run, group, reflect = run_case
-    crash_after_sync(run, monkeypatch, actions={3: "invalid reply"}, at=3 if reflect else 1)
+    crash_after_sync(run, monkeypatch, actions={2: "invalid reply"}, at=2 if reflect else 1)
     path = group.parent / "failed_responses.jsonl"
     entry, = read_jsonl(path)
     assert entry["raw_response"] == "invalid reply"
@@ -196,23 +196,23 @@ def test_replay_does_not_duplicate_failed_responses(run_case, monkeypatch):
 
 def test_torn_tail_resumes_frozen_stage_or_original_slot(run_case, monkeypatch):
     run, group, reflect = run_case
-    crash_after_sync(run, monkeypatch)
+    crash_after_sync(run, monkeypatch, at=1 if reflect else 2)
     path = group.parent / checkpoint_log.UPDATES
     events = read_jsonl(path)
-    assert len(events) == 2
+    assert len(events) == (1 if reflect else 2)
     assert all(r["status"] == "pending" for r in read_jsonl(group / "checkpoints.jsonl"))
     with path.open("ab") as stream:
         stream.write(b'{"broken":"\xe4\xb8')
     result, calls = run(resume=True)
     assert not path.exists() and result["status"] == "completed"
-    assert len(calls) == (4 if reflect else 3)
+    assert len(calls) == (3 if reflect else 2)
     if reflect:
-        assert calls[0][-1]["content"] == events[1]["stage3_prompt"]
+        assert calls[0][-1]["content"] == events[0]["stage3_prompt"]
         manifest = load_json(group.parent / "manifest.json")
-        assert len(manifest["usage_requests"]) == 6
-        assert manifest["usage_all_attempts"]["total_tokens"] == 6 * events[0]["usage"]["total_tokens"]
+        assert len(manifest["usage_requests"]) == 4
+        assert manifest["usage_all_attempts"]["total_tokens"] == 4 * events[0]["usage"]["total_tokens"]
     else:
-        assert [len(messages) for messages in calls] == [1, 3, 5]
+        assert [len(messages) for messages in calls] == [1, 3]
         assert read_jsonl(group / "checkpoints.jsonl")[:2] == events
 
 
@@ -256,25 +256,29 @@ def test_snapshot_replaced_before_log_cleanup_does_not_repeat_failed_or_successf
     with monkeypatch.context() as patch:
         patch.setattr(Path, "unlink", fail_cleanup)
         with pytest.raises(OSError, match="log cleanup failed"):
-            run(actions={3 if reflect else 4: TimeoutError("retry")})
+            run(actions={2 if reflect else 3: TimeoutError("retry")})
     assert path.exists()
     result, calls = run(resume=True)
     assert not path.exists() and result["status"] == "completed"
-    assert len(calls) == (4 if reflect else 3)
+    assert len(calls) == (3 if reflect else 2)
     if reflect:
         usage = load_json(group.parent / "manifest.json")["usage_requests"]
-        assert len(usage) == len({(r["round"], r["stage"]) for r in usage}) == 6
+        assert len(usage) == len({(r["round"], r["stage"]) for r in usage}) == 4
     else:
         assert [r["sample_id"] for r in read_jsonl(group / "checkpoints.jsonl")] == [1, 2, 3]
 
 
 @pytest.mark.parametrize("mixed", [True, False])
+@pytest.mark.parametrize("workspace", [None, "revision_focus"])
 def test_interruption_between_group_snapshots_preserves_usage_order_and_evidence(
-        fixture, monkeypatch, mixed):
+        fixture, monkeypatch, mixed, workspace):
     project, roots = fixture
     opts = (mixed_args(roots, "--scope", "both", "--limit", "2") if mixed else
             tr.reflection_args(roots, "--scope", "both", "--limit", "2",
                                "--helpfulness-run", str(roots["helpfulness"]), "--workers", "3"))
+    opts.reflection_workspace = workspace
+    rounds = 2 if workspace else 1
+    opts.reflection_rounds = rounds
     root = project / "output/trf_interaction/experiment"
     log = root / checkpoint_log.UPDATES
     original = io_utils._atomic_write
@@ -289,13 +293,13 @@ def test_interruption_between_group_snapshots_preserves_usage_order_and_evidence
         with pytest.raises(OSError, match="one group merged"):
             tr.runner.run(opts, client_factory=lambda **_: Client())
     events = read_jsonl(log)
-    assert len(events) == 9
+    assert len(events) == 6 * rounds
     assert read_jsonl(root / "self_reflection_disagree/checkpoints.jsonl")[1]["status"] == "pending"
     monkeypatch.setattr(tr.runner, "require_credentials", lambda *_: pytest.fail("unexpected call"))
     assert not tr.runner.run(tr.resume_args())["has_errors"]
     manifest = load_json(root / "manifest.json")
     usage = manifest["reflection_usage"] if mixed else manifest
-    assert usage["usage_all_attempts"]["total_tokens"] == 45
+    assert usage["usage_all_attempts"]["total_tokens"] == 30 * rounds
     assert usage["usage_requests"] == [
         {k: e[k] for k in ("group", "idx", "round", "stage", "usage")} for e in events]
     assert not log.exists()
@@ -508,7 +512,7 @@ def test_bad_evidence_metadata_is_retryable(fixture, mode, damage):
     class Malformed(Client):
         def chat(self, messages, **kwargs):
             response = super().chat(messages, **kwargs)
-            if len(messages) == 7:
+            if len(messages) in (5, 7):
                 response.update(damage)
             return response
 
@@ -524,7 +528,7 @@ def test_reflection_rejects_bad_usage_before_recording_success():
 
     api = Mock()
     api.chat.return_value = {"content": "ok", "usage": {"total_tokens": -1}}
-    result = run_reflection_step(api, {"stage": "stage1", "messages": []}, {"temperature": 0, "max_tokens": 8})
+    result = run_reflection_step(api, {"stage": "stage2", "messages": []}, {"temperature": 0, "max_tokens": 8})
     assert result["status"] == "format_error" and "usage" not in result
 
 

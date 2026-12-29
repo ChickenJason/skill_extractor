@@ -9,6 +9,7 @@ from common.io_utils import (
     atomic_write_json, load_json, read_jsonl, read_recoverable_jsonl, sha256_json, utc_now,
 )
 from common.skill_spans import canonical_prediction, parse_stage3_with_annotation
+from common.initial_assessment import validate_initial_response
 from common.run_contract import STAGES, checked_checkpoint, publish_result, track_attempts
 
 
@@ -16,7 +17,7 @@ RESULT_FILE_NAMES = (
     "predictions.jsonl", "prompts.jsonl", "statuses.jsonl", "process.jsonl"
 )
 RESUME_SETTINGS_FIELDS = (
-    "model", "generation", "retrieval", "limit", "upstream", "prompt_schema",
+    "model", "generation", "stage1_max_tokens", "retrieval", "limit", "upstream", "prompt_schema",
 )
 
 
@@ -34,11 +35,17 @@ def _validate_attempt(attempt, prompt, manifest):
         fields.add("stage3_prompt")
     try:
         checked_checkpoint(attempt, manifest["config_sha256"])
+        if "query_update_sha256" in prompt:
+            fields.add("query_update_sha256")
+            if attempt.get("query_update_sha256") != prompt["query_update_sha256"]:
+                raise ValueError("Attempt differs from the resumed annotation")
         if set(attempt) != fields or status not in ("complete", "format_error", "request_error"):
             raise ValueError("Unexpected attempt fields or status")
         responses, parsed = attempt["responses"], attempt["parsed"]
-        if not isinstance(responses, dict) or not isinstance(parsed, dict):
+        if (not isinstance(responses, dict) or not isinstance(parsed, dict)
+                or set(responses) != set(STAGES) or set(parsed) != set(STAGES)):
             raise ValueError("Missing stage responses")
+        validate_initial_response(prompt, attempt)
         if status == "complete":
             prediction, audit, _ = parse_stage3_with_annotation(responses["stage3"]["content"], prompt["sentence"])
             canonical_prediction(prompt["sentence"], attempt["prediction"])
@@ -48,13 +55,9 @@ def _validate_attempt(attempt, prompt, manifest):
         elif attempt["prediction"] is not None or not isinstance(attempt["error"], dict):
             raise ValueError("Invalid failed attempt")
         if branch == "helpfulness" and (status == "complete" or attempt["error"].get("stage") == "stage3"):
-            from helpfulness_inference.core import MAX_REASON_WORDS, parse_stage2
-            if type(prompt.get("max_reason_words")) is not int or prompt["max_reason_words"] != MAX_REASON_WORDS:
-                raise ValueError("Invalid max_reason_words")
-            ratings = parse_stage2(
-                responses["stage2"]["content"], prompt["example_id_map"],
-                max_reason_words=prompt["max_reason_words"],
-            )
+            from helpfulness_inference.core import parse_stage2, validate_reason_limit
+            validate_reason_limit(prompt)
+            ratings = parse_stage2(responses["stage2"]["content"], prompt["example_id_map"])
             if parsed["stage2"] != ratings:
                 raise ValueError("Saved ratings do not match Stage 2")
             if not isinstance(attempt["stage3_prompt"], str) or not attempt["stage3_prompt"].strip():
@@ -112,14 +115,14 @@ def outputs_intact(root: Path, manifest: dict[str, Any], expected_queries: int) 
     summary = manifest.get("summary")
     summary_path = root / "summary.json"
     checked_files = set(RESULT_FILE_NAMES) - {"prompts.jsonl"}
-    if (not isinstance(hashes, dict) or set(hashes) - {"prompts.jsonl"} != checked_files
+    if (not isinstance(hashes, dict) or set(hashes) != checked_files
             or not (root / "prompts.jsonl").is_file()
             or not isinstance(summary, dict) or not summary_path.is_file()):
         return False
     try:
         if load_json(summary_path) != summary:
             return False
-        if summary.get("statuses", {}).get("complete") != expected_queries:
+        if not finished(summary.get("statuses", {}), expected_queries):
             return False
         for name in checked_files:
             path = root / name
@@ -128,6 +131,10 @@ def outputs_intact(root: Path, manifest: dict[str, Any], expected_queries: int) 
     except (OSError, ValueError, TypeError):
         return False
     return True
+
+
+def finished(statuses, expected_queries):
+    return statuses.get("complete", 0) + statuses.get("skipped_abstained", 0) == expected_queries
 
 
 def split_result_records(
@@ -189,7 +196,8 @@ def write_result_artifacts(root, prompts, attempts, latest, *, manifest):
     records, statuses = [], {}
     for prompt in prompts:
         attempt = latest.get(prompt["idx"])
-        status = attempt["status"] if attempt else "pending"
+        skipped = prompt.get("query_decision", {}).get("status") == "abstained"
+        status = attempt["status"] if attempt else ("skipped_abstained" if skipped else "pending")
         row = {
             **prompt, "status": status,
             "responses": attempt["responses"] if attempt else dict.fromkeys(STAGES),
@@ -204,8 +212,8 @@ def write_result_artifacts(root, prompts, attempts, latest, *, manifest):
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     successful_calls = 0
     for attempt in attempts:
-        for response in attempt.get("responses", {}).values():
-            if response is None:
+        for stage, response in attempt.get("responses", {}).items():
+            if response is None or (stage == "stage1" and response.get("source") != "adjudication"):
                 continue
             successful_calls += 1
             for field in usage:

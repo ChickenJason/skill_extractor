@@ -146,6 +146,9 @@ def test_t14_annotation_to_fusion_without_prebuilt_manifests(job, tmp_path, monk
     assert embedder.embeddings.create.call_count == 1
 
     atomic_write_json(query, [{"idx": 11, "sentence": "Use SQL ."}])
+    run(run_id="targets", source=query)
+    target_decisions = tmp_path/"runs/targets/selected/decisions.jsonl"
+    assert len(annotation_client.calls) == 20
     demos, queries = tmp_path/"demos.pkl", tmp_path/"query.pkl"
     atomic_write_pickle(demos, {i: vector for i in (1, 2, 3)})
     atomic_write_pickle(queries, {11: vector})
@@ -179,12 +182,18 @@ def test_t14_annotation_to_fusion_without_prebuilt_manifests(job, tmp_path, monk
         monkeypatch.setattr(baseline, "require_credentials", credentials)
         monkeypatch.setattr(branch.runner, "PROJECT_ROOT", tmp_path)
         monkeypatch.setattr(branch.sampling_runner, "require_credentials", credentials)
-        api = client()
+        evidence = ('{"trfs":["SQL"]}' if name == "trf" else {"helpfulness": [
+            {"example_id": n, "score": 4, "reason": "Relevant"} for n in range(1, 4)]})
+        final = '{"annotated_sentence":"Use <skill>SQL</skill> ."}'
+        api = client({i: evidence if i % 2 else final for i in range(1, 13)})
         opts = baseline.parse_args(["--run-id", "base", "--test-set", str(query),
+                                    "--query-decisions", str(target_decisions),
                                     "--config", str(tmp_path/"config.json"), *flags])
         reads.reset_mock()
         assert baseline.run(opts, client_factory=lambda **_: api)["statuses"] == {"complete": 1}
         reads.assert_called_once()
+        assert [len(messages) for messages in api.messages] == [1, 3]
+        assert 'Preliminary annotation: {"has_skill": true, "skills": ["SQL"]}' in api.messages[0][0]["content"]
         root = tmp_path/"output"/baseline.__package__/"base"
         opts = branch.runner.parse_args(["--run-id", "batch", "--variant", "multi_sample",
                                          "--samples", "5", f"--{name}-run", str(root)])
@@ -192,9 +201,11 @@ def test_t14_annotation_to_fusion_without_prebuilt_manifests(job, tmp_path, monk
         result = branch.runner.run(opts, client_factory=lambda **_: api)
         reads.assert_called_once()
         sources[name] = result["run_root"]
-        assert len(api.messages) == 18 and result["summary"]["final_sources"] == {"consensus": 1}
+        assert len(api.messages) == 12 and api.messages == api.messages[:2] * 6
+        assert result["summary"]["final_sources"] == {"consensus": 1}
         manifest = load_json(Path(sources[name])/"manifest.json")
         assert manifest["settings"]["upstream"]["annotation"] == extracted["annotation"]
+        assert manifest["settings"]["upstream"]["query_annotation"]["run_id"] == "targets"
 
     monkeypatch.setattr(fusion, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(fusion, "require_credentials", credentials)

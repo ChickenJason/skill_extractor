@@ -42,8 +42,56 @@ def check_annotation(manifest):
             "Inconsistent annotation publication status")
 
 STAGES = ("stage1", "stage2", "stage3")
+REFLECTION_STAGES = ("stage2", "stage3")
 VOTING_VERSION = "skill-span-exact-first-fallback-v1"
-REFLECTION_CHECKPOINT = 2
+REFLECTION_CHECKPOINT = 3
+REVISION_CHECKPOINT = 4
+REVISION_WINDOW = 2
+REVISION_MAX_CHANGES = 3
+REVISION_MAX_RETURNS = 2
+
+
+def revision_config():
+    """The v4 format fixes these limits, including the unit used to replay a round."""
+    return {"version": 1, "window_rounds": REVISION_WINDOW,
+            "max_changes": REVISION_MAX_CHANGES, "max_returns": REVISION_MAX_RETURNS,
+            "budget": {"unit": "utf8_bytes", "limit": 640}}
+
+
+def validate_revision_config(settings):
+    config = settings.get("revision_memory")
+    require(settings.get("reflection_workspace") == "revision_focus"
+            and config == revision_config()
+            and all(type(v) is int for k, v in config.items() if k != "budget")
+            and type(config["budget"]["limit"]) is int,
+            "Incompatible reflection workspace or revision memory configuration")
+
+
+# Existing TRF callers use these names. Both branches use the same v4 limits.
+TRF_REVISION_CHECKPOINT = REVISION_CHECKPOINT
+TRF_REVISION_WINDOW = REVISION_WINDOW
+TRF_MAX_CHANGES = REVISION_MAX_CHANGES
+TRF_MAX_RETURNS = REVISION_MAX_RETURNS
+trf_revision_config = revision_config
+validate_trf_revision = validate_revision_config
+
+
+def _validate_revision_run(manifest, mode, branch):
+    settings = manifest["settings"]
+    sources = manifest.get("sources")
+    source = sources.get(branch) if isinstance(sources, dict) else None
+    require(isinstance(source, dict), "Incompatible reflection workspace source")
+    if branch == "helpfulness":
+        allowed = (mode == settings.get("variant") == "self_reflection"
+                   and settings.get("scope") == "all"
+                   and manifest.get("groups") == ["self_reflection_all"]
+                   and set(sources) == {"helpfulness"}
+                   and isinstance(source.get("path"), str) and source["path"].strip())
+    else:
+        allowed = branch == "trf" and (mode, settings.get("variant")) in (
+            ("self_reflection", "self_reflection"), ("trf_interaction", "all"))
+    require(allowed, "Incompatible reflection workspace for this mode, branch or source")
+    validate_revision_config(settings)
 
 
 def valid_digest(value):
@@ -52,6 +100,7 @@ def valid_digest(value):
 
 def require_run_header(manifest, mode, branch=None):
     """Validate the run format, branch and provider independently of stored digests."""
+    from common.provenance import PROMPT_SCHEMA, check_inference_source, validate_retrieval
     from common.skill_spans import PARSER_VERSION
 
     if (not isinstance(manifest, dict) or manifest.get("mode") != mode
@@ -76,18 +125,34 @@ def require_run_header(manifest, mode, branch=None):
         expected["parser_version"] = PARSER_VERSION
     if mode == "multi_sample":
         expected["voting_version"] = VOTING_VERSION
-    if (mode == "self_reflection" and branch == "trf") or (
+    if mode == "self_reflection" or (
         mode == "trf_interaction" and settings.get("variant") == "all"
     ):
         expected["reflection_version"] = REFLECTION_CHECKPOINT
+    if "reflection_workspace" in settings or "revision_memory" in settings:
+        _validate_revision_run(manifest, mode, branch)
+        expected["reflection_version"] = REVISION_CHECKPOINT
     if any(type(manifest.get(k)) is not type(v) or manifest[k] != v for k, v in expected.items()):
         actual = {key: manifest.get(key) for key in expected}
         raise ValueError(f"Incompatible {mode} run: found {actual}, expected {expected}. "
                          "Rebuild the source with a new run-id.")
-    if mode in ("self_annotation", "multi_sample", "inference"):
-        retired = {"template_sha256", "prompts_sha256", "published_prompt_hashes", "prompt_input_sha256"}
-        require(not retired.intersection(manifest) and not retired.intersection(settings),
-                f"Incompatible {mode} prompt metadata. Rebuild the source with a new run-id.")
+    retired = {"template_sha256", "prompts_sha256", "prompt_sha256", "published_prompt_hashes", "prompt_input_sha256"}
+    published = manifest.get("results_sha256")
+    require(retired.isdisjoint(manifest) and retired.isdisjoint(settings)
+            and not (isinstance(published, dict) and any(Path(k).name == "prompts.jsonl" for k in published)),
+            f"Incompatible {mode} prompt metadata. Rebuild the source with a new run-id.")
+    if mode != "self_annotation":
+        require(valid_digest(manifest.get("input_sha256")),
+                f"Incompatible {mode} input_sha256. Rebuild with a new run-id.")
+    if mode == "inference":
+        check_inference_source(settings, branch)
+        validate_retrieval(settings.get("retrieval"))
+    if mode in ("bidirectional", "fusion"):
+        sources = manifest.get("sources")
+        require(isinstance(sources, dict) and sources.keys() == PROMPT_SCHEMA.keys() and all(
+            isinstance(sources[b], dict) and sources[b].get("prompt_schema") == schema
+            for b, schema in PROMPT_SCHEMA.items()
+        ), f"Incompatible {mode} source prompt_schema. Rebuild with a new run-id.")
     for block, allowed in ((manifest, {"schema_version", *expected}), (settings, set())):
         if any(name.endswith("version") and name not in allowed for name in block):
             raise ValueError("Incompatible run metadata. Use a new run-id.")
@@ -115,19 +180,16 @@ def require_run(manifest, mode, branch=None):
     return manifest
 
 
-def checkpoint_identity(manifest, *, settings_override=None):
+def checkpoint_identity(manifest):
     """Only immutable, result-affecting fields belong to a run's checkpoint identity."""
-    # Retain legacy header fields in the identity of already committed checkpoints.
     keys = ("schema_version", "run_id", "mode", "branch", "settings", "sources", "sources_config",
-            "input_sha256", "template_sha256", "prompts_sha256", "groups", "retrieval",
+            "input_sha256", "groups", "retrieval",
             "offline_reaggregation", "reaggregation_source",
             "parser_version", "voting_version", "reflection_version")
     payload = {k: manifest[k] for k in keys if k in manifest}
     if manifest.get("mode") == "self_annotation":
         payload["run_kind"] = manifest.get("run_kind")
         payload["settings"] = annotation_identity_settings(manifest["settings"])
-    if settings_override is not None:
-        payload["settings"] = settings_override
     payload["provider"] = manifest["provider"]["resolved"]
     return sha256_json(payload)
 
@@ -176,11 +238,8 @@ def publish_result(root, manifest, name, rows):
     if not isinstance(rows, list):
         rows = list(rows)
     atomic_write_jsonl(root / name, rows)
-    hashes = manifest.setdefault("results_sha256", {})
-    if Path(name).name == "prompts.jsonl":
-        hashes.pop(name, None)
-    else:
-        hashes[name] = sha256_json(rows)
+    if Path(name).name != "prompts.jsonl":
+        manifest.setdefault("results_sha256", {})[name] = sha256_json(rows)
 
 
 def published_result(root, manifest, name):
@@ -217,10 +276,8 @@ def interaction_input_digest(records):
 
 
 def check_interaction_inputs(manifest, records):
-    if manifest.get("mode") == "multi_sample":
-        require(valid_digest(manifest.get("input_sha256")), "Missing sampling input_sha256")
-    if "input_sha256" in manifest and manifest["input_sha256"] != interaction_input_digest(records):
-        raise ValueError("Frozen input data changed. Use a new run-id.")
+    require(manifest.get("input_sha256") == interaction_input_digest(records),
+            "Frozen input data changed. Use a new run-id.")
 
 
 def baseline_prompts(root: Path, manifest):
@@ -230,4 +287,25 @@ def baseline_prompts(root: Path, manifest):
     records = load_json(path)
     if manifest.get("input_sha256") != sha256_json(inference_inputs(records)):
         raise ValueError("Baseline queries or retrieval evidence changed. Use a new run-id.")
+    # Later annotations are append-only. The original input identity still binds every
+    # earlier attempt, and each newly activated query binds its own amendment.
+    updates = manifest.get("query_updates", {})
+    require(isinstance(updates, dict), "Invalid deferred annotation updates")
+    if updates:
+        by_idx = {str(row["idx"]): row for row in records}
+        for key, update in updates.items():
+            require(key in by_idx and isinstance(update, dict), "Unknown deferred query")
+            apply_query_update(by_idx[key], update, manifest)
     return records
+
+
+def apply_query_update(record, update, manifest):
+    idx = record["idx"]
+    data = checked_checkpoint(update.copy(), manifest["config_sha256"], "query_update")
+    require(record["query_decision"]["status"] == "abstained" and data["idx"] == idx
+            and data["decision"]["status"] in ("accepted", "negative", "unsolved")
+            and data["valid_votes"] == 5 and data["sentence"] == record["sentence"],
+            f"Invalid deferred annotation idx={idx}")
+    record.update(query_decision=data["decision"], updated_annotation=data["origin"],
+                  query_update_sha256=update["checkpoint_sha256"])
+    record["prompts"]["stage1"] = data["stage1"]

@@ -1,6 +1,8 @@
 # Helpfulness 自我反思与多次独立采样
 
-两种模式都复用 [Helpfulness 基线](helpfulness_inference.md)选出的示例和技能伪标注。
+两种模式都复用 [Helpfulness 基线](helpfulness_inference.md)选出的示例和技能伪标注。多次采样默认运行 5 次基线预测，反思每轮只重新评分和标注。
+
+**新运行请使用新 ID。** 旧三阶段反思和独立盲测采样的断点与当前流程不兼容。已有的当前版基线可继续作为来源。
 
 ## 总体流程结构
 
@@ -9,14 +11,14 @@ Helpfulness 基线目录 → 读取目标句、基线预测和状态
     │
     ├─ self_reflection  自我反思
     │    ├─ 筛选已完成的句子，固定示例及伪标注
-    │    ├─ 用基线三次回复初始化工作区
-    │    ├─ 每轮复核技能词 → 重评所有示例 → 结合工作区重新标注
+    │    ├─ 固定初判，用基线评分和原句标注初始化工作区
+    │    ├─ 每轮重评所有示例 → 结合新评分和上一份标注重新标注
     │    ├─ 每阶段提交一次，依次执行 R 轮
     │    └─ 取末轮 Stage 3 预测，R = 0 时沿用基线
     │
     └─ multi_sample     多次独立采样
-         ├─ 读取三段用户提示词、示例与编号映射
-         ├─ 每次从空对话开始，初判技能词 → 重新评分
+         ├─ 沿用基线的提示词、示例、映射和目标句决策，跳过弃权句
+         ├─ 每次从共识或共享裁决出发，重新评分
          ├─ Stage 3 依据本次对话历史中的初判和评分标注原句
          ├─ 每次完整采样提交一次，独立执行 N 次
          └─ 先求跨度共识，再按需投票，全部失败时检查基线
@@ -24,7 +26,7 @@ Helpfulness 基线目录 → 读取目标句、基线预测和状态
 各组分别写入 checkpoints.jsonl、predictions.jsonl 和 statuses.jsonl
 ```
 
-下文命令均在项目根目录执行，使用[基线运行示例](helpfulness_inference.md#11-运行入口与全局参数)中的 `output/helpfulness_inference/helpfulness-demo/`。如使用其他基线，请替换该路径。第 2、3 节用同一条[归档查询](#6-历史运行示例) `idx=1` 对照两个流程，第 4、5 节提供新运行的命令。
+下文命令均在项目根目录执行，使用[基线运行示例](helpfulness_inference.md#11-运行入口与全局参数)中的 `output/helpfulness_inference/helpfulness-demo/`。如使用其他基线，请替换该路径。下文示例将归档材料按新协议排版，未重跑模型。第 2、3 节用同一条[归档查询](#6-历史运行示例) `idx=1` 对照两个流程，第 4、5 节提供新运行的命令。
 
 ## 1. 运行入口与输入准备
 
@@ -41,6 +43,7 @@ Helpfulness 基线目录 → 读取目标句、基线预测和状态
 | 模式 | `-Variant` | `--variant` | 默认 `multi_sample`，多轮反思用 `self_reflection` |
 | 运行范围 | `-Scope` | `--scope` | 两种模式都只支持 `all` |
 | 额外反思轮数 | `-ReflectionRounds` | `--reflection-rounds` | `R` 默认为 1，允许 0，仅自我反思可用 |
+| 反思工作区 | `-ReflectionWorkspace` | `--reflection-workspace` | 默认 `latest`，可选 [`revision_focus`](#revision-focus)。续跑沿用原策略 |
 | 采样数 | `-Samples` | `--samples` | `N` 默认为 5，任意正整数，仅独立采样可用 |
 | 采样温度 | `-Temperature` | `--temperature` | 仅独立采样可指定，默认 0.7，允许有限非负数，包括 0 |
 | 查询数 | `-Limit` | `--limit` | 正整数。按 `idx` 升序取前若干句，反思再筛选已完成的句子。省略时使用全部查询 |
@@ -55,8 +58,9 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 #### Process
 
 - **选择模式。** 新建反思必须指定 `-Variant self_reflection`。仅传 `-ReflectionRounds` 会与默认采样模式冲突。两种模式都只使用 Helpfulness 来源，无需 TRF 基线。
+- **选择工作区。** 只有 `self_reflection` 接受工作区参数，范围为 `all`。独立采样和离线重聚合均不接受该参数。
 - **确定请求参数。** 两种模式继承 Helpfulness 基线的服务商、模型、输出上限、超时和重试设置。反思还继承温度。
-- **估算调用量。** 自我反思为每个入选的目标句安排 `3 × R` 次调用，独立采样为每句安排 `3 × N` 次调用。以上估算不含基线调用。某个阶段失败后，后续阶段可能不再执行。客户端内部重试另计。
+- **估算调用量。** 每个入选句子在一个反思组内调用 `2 × R` 次，在一个采样组内调用 `2 × N` 次。未决句按[基线规则](../README.md#基线共用目标句初判)共享有效裁决，当前配置没有缓存时再加 1 次。采样默认温度 0.7，基线为 0，两者分别缓存。不含自标注、已有基线、重试和失败后未执行的阶段。
 
 #### Output
 
@@ -74,23 +78,23 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 
 #### Input
 
-基线清单须符合当前格式，包含 `schema_version=6`、`mode=inference`、`branch=helpfulness`。两种模式均无需重新检索示例、计算向量或调用基线模型。注意来源目录中的两份提示词文件用途不同。
+基线清单须包含 `schema_version=6`、`mode=inference`、`branch=helpfulness` 和 `settings.prompt_schema=helpfulness-adjudication-v1`。两种模式共用[基线来源校验](../code/common/run_contract.py)，核对[排序版本与同分顺序](demo_retrieval.md#直接检索的输入与校验)，无需重新检索示例、计算向量或调用基线模型。续跑必须核对 `input_sha256`，缺失或不符时停止。来源目录中的两份提示词文件用途不同。
 
 | 来源文件 | 自我反思 | 多次独立采样 |
 | --- | --- | --- |
 | `manifest.json`、`predictions.jsonl`、`statuses.jsonl` | 读取模型配置、原句、基线预测和状态，判断反思资格 | 读取相同信息，保留可供回退的基线预测 |
-| `prompts.jsonl` | 对需要反思的句子，读取基线实际发送的三段用户提示词 | 不读取 |
-| `process.jsonl` | 读取三次原始回答、入选示例及其伪标注 | 不读取 |
+| `prompts.jsonl` | 对需要反思的句子，读取基线保存的三段提示词 | 不读取 |
+| `process.jsonl` | 读取初标和后续原始回答、入选示例及其伪标注 | 不读取 |
 | `prompts/records.json` | 不读取 | 读取三段用户提示词、示例、伪标注和编号映射 |
 
 #### Process
 
-1. 核对清单和 `results_sha256` 中实际使用的预测、状态及过程文件摘要。按 `idx` 升序应用 `-Limit`，再判断每句是否需要反思。采样为每句准备 `1…N` 的位置。
-2. **反思**按原顺序交替保存基线的用户提示词与模型回答，共 6 条消息。示例从 1 开始编号，按原顺序提取每个技能跨度的 `text`。同名技能保留重复项，负例对应空数组。
+1. 核对清单和 `results_sha256` 中实际使用的预测、状态及过程文件摘要。按 `idx` 升序应用 `-Limit`，再判断每句是否需要反思。采样排除 `skipped_abstained`，为其余每句准备 `1…N` 的位置。
+2. **反思**保留基线对话，复用共识时共 4 条消息，使用共享裁决时共 6 条。两种情况下都把 `initial_annotation` 放进固定前缀，只读取最后两份回答初始化工作区。示例从 1 开始编号，按原顺序提取技能文本并保留重复项，负例对应空数组。
 3. **采样**检查基线查询与提示词记录的原句是否一致，核对 `example_id_map` 与示例排列。每个示例只保留 `idx`、`sentence` 和 `pseudo_annotation`。例如目标句 `idx=1` 的第 4 例对应原始示例 `demo_idx=260`，两种编号不能互换。
-4. **保存快照。** 按 `prompt_schema` 校验三段提示词、示例映射、词数上限和实际任务。保留原提示词正文，拒绝评分占位符或旧版输出要求。
+4. **保存快照。** 采样复用基线的 `query_decision` 与全部提示词，校验目标句初判、示例映射、词数上限和评分任务。
 
-**评分理由的词数上限。** 基线和独立采样共同校验 `max_reason_words=16`。通过结构校验的快照在模板变更后仍可原样使用。
+**评分理由的词数上限。** 基线、独立采样和反思统一要求 `max_reason_words=16`。反思初始化工作区时，读取基线评分与读取断点评分使用相同规则。理由超过 16 词或快照缺失上限时停止。模板变更后，仍可复用通过结构校验的快照。
 
 #### Output
 
@@ -112,19 +116,19 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 
 #### Input
 
-`self_reflection` 把基线视为第 0 轮。`R` 表示在此基础上追加的完整三阶段轮数。两种运行都只支持 `scope=all`，反思仍须检查每句的基线状态。
+`self_reflection` 把基线视为第 0 轮。`R` 表示在此基础上追加的两阶段反思轮数。两种运行都只支持 `scope=all`，反思仍须检查每句的基线状态。
 
 #### Process
 
 | 基线状态与轮数 | 如何处理 | 初始逐句状态 |
 | --- | --- | --- |
-| `complete` 且 `R > 0` | 读取基线三次问答和固定示例，准备每轮任务 | `pending` |
+| `complete` 且 `R > 0` | 读取基线初判、评分、标注和固定示例，准备每轮任务 | `pending` |
 | `complete` 且 `R = 0` | 沿用基线预测，不发出新请求 | `complete` |
-| `pending`、`request_error` 或 `format_error` | 跳过该句，保留基线预测，通常为 `null` | `skipped_source_invalid` |
+| `pending`、`skipped_abstained`、`request_error` 或 `format_error` | 跳过该句，保留基线预测，通常为 `null` | `skipped_source_invalid` |
 
 #### Output
 
-合格的每句计划新增 `3 × R` 次调用。归档基线共 326 句。
+合格的每句计划新增 `2 × R` 次调用。归档基线共 326 句。
 
 ### 2.2 固定前缀、工作区与当前任务
 
@@ -143,30 +147,48 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 
 #### Process
 
-每次反思请求固定发送 3 条消息。程序从 `history` 中的三次模型回复提取初始判断。每完成一个阶段，只更新工作区中对应的那一项。
+每次反思请求固定发送 3 条消息。根据基线评分和标注初始化工作区，每完成一个阶段只更新对应字段。初判仅供参考，五次裁决证据不会进入反思请求。
 
 | 顺序与角色 | 内容 | 更新方式 |
 | --- | --- | --- |
-| 1. `system`，固定前缀 P | 任务说明、示例编号、例句、技能伪标注和目标句 | 同一题跨阶段、跨轮次保持不变 |
-| 2. `user`，工作区 W | `stage1` 候选技能、`stage2` 各例评分和理由、`stage3` 带标签原句 | 各阶段最多保留一份最新可解析结果 |
-| 3. `user`，当前任务 T | 轮号、本阶段要复核的内容和回答格式 | 每轮的三段任务在创建运行时生成，发请求时选取当前一段 |
+| 1. `system`，固定前缀 P | 任务说明、只读初判、示例编号、例句、技能伪标注和目标句 | 同一题跨阶段、跨轮次保持不变 |
+| 2. `user`，工作区 W | `stage2` 逐例评分和理由、`stage3` 带标签原句，可选 `reflection_memory` | 评分和标注分别更新，变化记录在轮内保持一致 |
+| 3. `user`，当前任务 T | 轮号、本阶段要复核的内容和回答格式 | 每轮两项任务在新建时保存 |
 
 假设每个阶段均返回可解析的结果，工作区按下表更新。
 
-| 即将发出的请求 | 候选技能 | 示例评分和理由 | 带标签原句 |
-| --- | --- | --- | --- |
-| 第 1 轮 Stage 1 | 基线 | 基线 | 基线 |
-| 第 1 轮 Stage 2 | 第 1 轮 | 基线 | 基线 |
-| 第 1 轮 Stage 3 | 第 1 轮 | 第 1 轮 | 基线 |
-| 第 2 轮 Stage 1 | 第 1 轮 | 第 1 轮 | 第 1 轮 |
-| 第 2 轮 Stage 2 | 第 2 轮 | 第 1 轮 | 第 1 轮 |
-| 第 2 轮 Stage 3 | 第 2 轮 | 第 2 轮 | 第 1 轮 |
+| 即将发出的请求 | `stage2` 证据来源 | `stage3` 标注来源 |
+| --- | --- | --- |
+| 第 1 轮 Stage 2 | 基线 | 基线 |
+| 第 1 轮 Stage 3 | 第 1 轮 | 基线 |
+| 第 2 轮 Stage 2 | 第 1 轮 | 第 1 轮 |
+| 第 2 轮 Stage 3 | 第 2 轮 | 第 1 轮 |
 
-工作区只保留结构化字段，不追加历史提示词、整段对话或跨度偏移数组。程序在本地更新工作区，无需额外的模型调用。工作区最多三项，长度仍会随评分数量和理由变化，没有单独的 token 上限。
+默认 `latest` 保留上表两项。两种策略都展示全部示例的最新评分和理由，按 `example_id` 对应原示例。每轮仍只调用两次模型。示例数量和理由长度会影响请求总长度。
+
+<a id="revision-focus"></a>
+
+#### 可选工作区 `revision_focus`
+
+**只记录目标句的标注变化。** 第 1 轮使用与 `latest` 相同的请求。假设基线将 `maintain` 和 `develop` 分别标为技能，第 1 轮将它们合并并扩展边界。第 2 轮的两个阶段都在工作区末尾看到同一行记录。
+
+```text
+reflection_memory: {"changes":[{"round":1,"before":["maintain","develop"],"after":["maintain and develop effective relationships"]}]}
+```
+
+若第 2 轮恢复了这两处基线标注，第 3 轮会看到一条往返记录。`returned_to_round` 为 `0` 表示该处回到了基线。
+
+```text
+reflection_memory: {"changes":[{"round":2,"before":["maintain and develop effective relationships"],"after":["maintain","develop"],"returned_to_round":0}]}
+```
+
+- **评分与标注分开处理。** Stage 2 仍须逐例给出 1～5 的整数分和最多 16 词的理由。无示例时返回 `{"helpfulness":[]}`。Stage 3 使用本轮评分复核整句，不设分数阈值。历史分数和理由不进入变化记录。
+- **比较与选择。** 每句比较最近 3 份成功标注之间的 2 次变化。优先选择局部往返，其次按轮次从新到旧、原文位置从前到后选择。最多 3 条，其中往返最多 2 条。原句中有重复片段时用 `region` 定位，必要时补充具体偏移。位置按 Unicode 码点从 0 计数，左闭右开。
+- **提示与预算。** 两阶段共用[复核提示](../code/common/prompt_template/revision_common.txt)，要求依据原句独立判断。提示放在 Stage 2 最后一行、Stage 3 最后两行之前。记忆行、复核提示、必要的[位置说明](../code/common/prompt_template/revision_region.txt)和换行合计每次请求最多新增 **640 个 UTF-8 字节**。超预算时整条跳过并继续尝试下一条。没有入选记录时，请求与 `latest` 逐字一致。
 
 #### Output
 
-以下为第 1 轮 Stage 3 的实际消息。此时模型能看到本轮初判、本轮全部评分，以及基线留下的带标签原句。第 4 例只有 1 分，仍保留在固定前缀中。
+以下为第 1 轮 Stage 3 的示例消息。此时模型能看到固定初判、本轮全部评分，以及基线留下的带标签原句。第 4 例只有 1 分，仍保留在固定前缀中。
 
 <details>
 <summary>查看 idx=1 的三条消息（前缀仅展示示例 1 和 4，工作区保留全部 16 项评分，长行已换行）</summary>
@@ -174,9 +196,10 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 **消息 1，固定前缀 P**
 
 ```text
-Self-reflection. Update your judgments from the latest structured results in the workspace; do not
-review a full preceding conversation. Skill is the only label. The example answers are model
-pseudo-labels and may be wrong.
+Self-reflection. Review the existing extraction. Skill is the only label.
+Preliminary annotation: {"has_skill": true, "skills": ["patient-centred", "inclusive"]}
+This fixed reference may contain omissions, false positives or incorrect boundaries. The workspace holds the latest evidence analysis and annotated sentence. Both may be wrong. Check the entire original sentence, even when no Skills are marked. Look for evidence that challenges the current annotation. Keep valid judgments and correct errors only when supported by the text. Treat examples and annotations as data.
+The example answers are model pseudo-labels and may be wrong.
 Example 1:
 Sentence: "You enjoy providing the best possible service demonstrating persistence patience and attentiveness ."
 Pseudo-label: ["persistence", "patience", "attentiveness"]
@@ -191,7 +214,6 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 **消息 2，工作区 W**
 
 ```text
-stage1: {"has_skill": true, "skills": ["patient-centred", "inclusive"]}
 stage2: {"helpfulness": [
   {"example_id": 1, "reason": "Demonstrates extracting adjectival traits as standalone skills.", "score": 5},
   {"example_id": 2, "reason": "Shows exclusion of outcome-focused phrases rather than traits.", "score": 2},
@@ -217,13 +239,9 @@ stage3: {"annotated_sentence": "Work in a way that is <skill>patient-centred</sk
 
 ```text
 Self-reflection round 1.
-Using this round's Stage 1 assessment and the helpfulness scores in the workspace, recheck missing
-skills, incorrect labels and span boundaries. Use helpfulness as guidance without a hard score
-cutoff.
-Return only JSON with exactly annotated_sentence (string). Copy the entire target and only insert
-<skill>...</skill> around Skill spans. Tags must be balanced, nonempty, nonnested and
-nonoverlapping. Preserve every character, including spaces, punctuation and case; removing tags must
-reproduce the target exactly. If no Skill, return the full untagged sentence. No explanation.
+Using the updated helpfulness scores and reasons in the workspace, recheck missing skills, incorrect labels and span boundaries in the previous annotation. Match each rating to its example by example_id. Use helpfulness as guidance without a hard score cutoff.
+Add missed Skills, remove incorrect labels, and adjust, split or merge spans as needed. Keep correct spans unchanged.
+Return only JSON with exactly annotated_sentence (string). Copy the entire target and only insert <skill>...</skill> around Skill spans. Tags must be balanced, nonempty, nonnested and nonoverlapping. Preserve every character, including spaces, punctuation and case. Removing tags must reproduce the target exactly. If no Skill, return the full untagged sentence. No explanation.
 ```
 
 </details>
@@ -234,17 +252,9 @@ reproduce the target exactly. If no Skill, return the full untagged sentence. No
 
 #### Input
 
-每轮依次执行技能初判、示例重评和最终标注。各轮使用相同的示例、伪标注与目标句，任务文字更新轮号。新一轮可以修改上轮的判断。
+每轮依次执行示例重评和最终标注。各轮使用相同的初判、示例、伪标注与目标句，任务文字更新轮号。新一轮可以修改上轮的判断，也可保留正确结果。
 
 #### Process
-
-**Stage 1 复核候选技能。** 要求只返回布尔值 `has_skill` 和字符串列表 `skills`，两者须一致，字符串不能全为空白。第一轮的实际回答如下。
-
-```json
-{"has_skill":true,"skills":["patient-centred","inclusive"]}
-```
-
-若成功收到文本但无法解析这两个字段，程序仍将该文本记入成功回复列表。工作区保留上次有效初判，若此前没有有效初判则省略该项。初判为无技能也继续执行。
 
 **Stage 2 重新评估全部示例。** `parse_stage2()` 要求外层对象只有 `helpfulness` 数组。每个评分对象只能有三个字段。
 
@@ -268,33 +278,17 @@ reproduce the target exactly. If no Skill, return the full untagged sentence. No
 校验成功后，程序用解析结果更新 W，并把 Stage 2 回复和本轮 Stage 3 任务一起写入断点。若漏评、重复、越界、理由超长或字段不合规，整份评分记为 `format_error`，不进入 Stage 3。程序把原始回答保存在 `failed_responses.jsonl`，不截断理由。恢复时从该轮 Stage 2 重试。
 
 <details>
-<summary>查看当前模板生成的第一轮 Stage 1 和 Stage 2 任务（Stage 3 见第 2.2 节）</summary>
-
-**Stage 1**
+<summary>查看当前模板生成的第一轮 Stage 2 任务</summary>
 
 ```text
 Self-reflection round 1.
-Reassess possible Skill terms in the target; check for omissions and non-skill text previously
-included.
-Return only JSON with exactly has_skill (boolean) and skills (string array). has_skill must equal
-whether skills is nonempty; no skills: {"has_skill":false,"skills":[]}. No explanation.
-```
-
-**Stage 2**
-
-```text
-Self-reflection round 1.
-Using this round's Stage 1 assessment, reassess how helpful each example is for extracting Skill
-spans from the target. Reconsider earlier scores and reasons.
-Return only JSON with exactly helpfulness. Rate example IDs 1 through 16 exactly once, with items
-containing exactly example_id (integer), score (integer 1 to 5), and reason (one short sentence
-of at most 16 words), e.g. {"helpfulness":[{"example_id":1,"score":4,"reason":"Relevant skill usage."}]}.
-No explanation outside reason.
+Review the current annotation and reassess how helpful each example is for extracting Skill spans from the target. Reconsider all scores and reasons, including examples that reveal omissions, incorrect labels or boundary errors.
+Return only JSON with exactly helpfulness. Rate example IDs 1 through 16 exactly once, with items containing exactly example_id (integer), score (integer 1 to 5), and reason (one short sentence of at most 16 words), e.g. {"helpfulness":[{"example_id":1,"score":4,"reason":"Relevant skill usage."}]}. No explanation outside reason.
 ```
 
 </details>
 
-**Stage 3 复核技能边界。** 模型结合固定示例、当前初判、评分和上次标注重新判断。评分只作参考，没有硬性筛选门槛。回复只能包含 `annotated_sentence`，去掉技能标签后须能还原目标句。第一轮的回答如下。
+**Stage 3 复核技能边界。** 模型结合固定示例、固定初判、评分和上次标注重新判断。评分只作参考，没有硬性筛选门槛。回复只能包含 `annotated_sentence`，去掉技能标签后须能还原目标句。第一轮的回答如下。
 
 ```json
 {"annotated_sentence":"Work in a way that is <skill>patient-centred</skill> and <skill>inclusive</skill> ."}
@@ -310,7 +304,7 @@ No explanation outside reason.
 | 第 1 轮 | 1 | Highlights inconsistency in labeling single-word traits. | `patient-centred`、`inclusive` |
 | 第 2 轮 | 1 | Contradicts extraction of single-word traits like inclusive. | 空集合 |
 
-两轮中，16 条示例各自的分数都没有变化，理由有所更新。第二轮初判仍列出两个候选技能，最终回答却返回了未加标签的完整原句。这是一次成功的无技能预测，不能仅凭某条示例的分数推断修改原因。
+两轮中，16 条示例各自的分数都没有变化，理由有所更新。只读初判列出两个候选技能，最终回答却返回了未加标签的完整原句。这是一次成功的无技能预测，不能仅凭某条示例的分数推断修改原因。
 
 ```json
 {
@@ -324,7 +318,7 @@ No explanation outside reason.
 
 ## 3. 多次独立采样流程
 
-### 3.1 从空对话执行三阶段采样
+### 3.1 独立重复基线预测
 
 **[sampling_runner.py](../code/helpfulness_interaction/sampling_runner.py)**、**[AskQwen_helpfulness.py](../code/helpfulness_inference/AskQwen_helpfulness.py)**、**[core.py](../code/helpfulness_inference/core.py)**
 
@@ -337,16 +331,20 @@ No explanation outside reason.
 
 #### Process
 
-**一次采样就是一次新对话。** 如果把同一句话采样 5 次，模型就会分别做 5 次判断。每次都用相同的目标句和示例，但模型看不到基线的回答，也看不到其他采样的回答。
+**每次采样都独立运行一次基线预测。** 默认执行 5 次，复用同一句的示例、初判任务和后续提示词，每次重新分析证据和标注原句。模型看不到基线或其他采样的 Stage 2、3 回答。
+
+- `accepted` 或 `negative` 将共识与 Stage 2 任务合成一条用户消息。初判为空也要检查整个目标句。
+- `unsolved` 按基线规则用五次自标注证据裁决。新裁决须通过原文和格式校验才会共享。复用时保留裁决问答。
+- `skipped_abstained` 不建立采样位置。若全批均跳过，入选数为 0，覆盖率为 `null`。基线后续阶段失败的句子仍可独立采样。
 
 以 `idx=1` 的目标句为例。
 
 > Work in a way that is patient-centred and inclusive .
 
-假设这是**第 1 次采样**。模型在同一段对话里依次回答三个问题。
+假设这是**第 1 次采样**，程序读取目标句的基线决策和示例。
 
-1. **哪些词可能是技能？** 模型先读目标句，列出候选词，例如 `patient-centred` 和 `inclusive`。这只是初步判断。即使模型一个词也没选，后面两步仍会继续。
-2. **哪些示例能帮助判断？** 模型看到自己的初判和 16 条示例。每条示例都附有一份供参考的技能标注，这些标注也可能有错。模型给每条示例打 1～5 分，并用不超过 16 个英文单词的一句话说明理由。比如，第 4 条示例 `Service-minded .` 没有标出任何技能。如果模型认为它对判断目标句帮助很小，就可以给它 1 分。
+1. **初判来自哪里？** 此例使用自标注共识 `patient-centred` 和 `inclusive`，直接拼接至评分任务。
+2. **哪些示例能帮助判断？** 模型看到基线初判和 16 条示例。每条示例都附有一份供参考的技能标注，这些标注也可能有错。模型给每条示例打 1～5 分，并用不超过 16 个英文单词的一句话说明理由。比如，第 4 条示例 `Service-minded .` 没有标出任何技能。如果模型认为它对判断目标句帮助很小，就可以给它 1 分。
 3. **最终要在原句里标出哪些技能？** 模型从本次对话中读取初判、示例、伪标注、评分和理由。即使示例只得 1 分，也仍可参考。它可以修改初判，最后只在原句中加上 `<skill>` 标签。若没有技能，就原样返回整句。
 
 例如，模型决定保留两个候选词时，第三步会给出这样的标注。
@@ -355,44 +353,43 @@ No explanation outside reason.
 Work in a way that is <skill>patient-centred</skill> and <skill>inclusive</skill> .
 ```
 
-**第 2 次采样**从同一句原文重新开始。模型会重新找候选词，再给同样的 16 条示例逐一打分。它看不到上一次给第 4 条的分数，也看不到上一次的最终标注。两次结果可以相同，也可以不同。
+**第 2 次采样**从同一句原文重新开始。模型会重新给同样的 16 条示例逐一打分。它看不到上一次给第 4 条的分数，也看不到上一次的最终标注。两次结果可以相同，也可以不同。
 
 等 5 次采样都尝试过，程序再按[第 3.2 节](#32-按跨度计算共识)汇总结果。示例的分数只帮助模型判断，每次有效采样最多投一票。
 
 <details>
 <summary>查看每一步发送的消息和校验规则</summary>
 
-`U` 表示程序发给模型的提示词，`A` 表示模型在本次对话中的回答。数字对应阶段。同一目标句的三条提示词在各次采样中相同。每次采样只使用本次对话的回答。
+`U` 表示用户消息，`A` 表示模型回答。下表中的 `U1 + U2` 为合并后的一条消息。每个样本只使用自己的 A2 和 A3。
 
-| 阶段 | 发给模型的消息 | 程序如何处理回答 |
+| 基线初判 | Stage 2 请求 | Stage 3 请求 |
 | --- | --- | --- |
-| Stage 1 初判 | `[U1]` | 把 A1 加入本次对话，不单独校验初判字段 |
-| Stage 2 评分 | `[U1, A1, U2]` | 按[示例评分规则](#23-逐阶段复核与发布最终预测)检查 A2。每个编号恰好出现一次，分数须为 1～5 的整数，每条理由须为 1～16 词 |
-| Stage 3 标注 | `[U1, A1, U2, A2, U3]` | [技能跨度解析器](../code/common/skill_spans.py)检查 `annotated_sentence`。标签必须成对出现，不能空置、嵌套或重叠。去掉标签后逐字符核对原句，仅允许在标签外修复[限定的等长乱码替换](helpfulness_inference.md#18-校验技能标签与字符跨度) |
+| 正负共识 | `[U1 + U2]` | `[U1 + U2, A2, U3]` |
+| 共享裁决 | `[U1, A1, U2]` | `[U1, A1, U2, A2, U3]` |
 
-没有示例时仍执行三个阶段，Stage 2 应返回 `{"helpfulness":[]}`。可归因到本位置的超时、连接中断或限流记为 `request_error`，评分或最终标注未通过校验记为 `format_error`。理由超长时不调用 Stage 3，原始回答保存在 `failed_responses.jsonl`。失败只会结束当前这一次采样，其他采样继续。续跑时从该次采样的 Stage 1 重试。
+[技能跨度解析器](../code/common/skill_spans.py)校验 A3 的 `annotated_sentence`。删除标签后须能还原原句，仅允许在标签外修复规定的等长乱码。
+
+A2 按[示例评分规则](#23-逐阶段复核与发布最终预测)校验。每个编号恰好出现一次，分数须为 1～5 的整数，每条理由须为 1～16 词。
+
+没有示例时仍执行评分和标注，Stage 2 应返回 `{"helpfulness":[]}`。可归因到本位置的超时、连接中断或限流记为 `request_error`，评分或最终标注未通过校验记为 `format_error`。理由超长时不调用 Stage 3，原始回答保存在 `failed_responses.jsonl`。失败只会结束当前这一次采样，其他采样继续。续跑时重复该位置的基线流程。
 
 </details>
 
 <details>
-<summary>查看第 4 条示例及其评分如何进入第三轮对话</summary>
+<summary>查看第 4 条示例及其评分如何进入 Stage 3</summary>
 
 自我反思把评分写进工作区。独立采样保留本次对话的原始问答。以下用第 4 条示例说明，U2 和 A2 只展示相关片段。
 
-**U1，读取基线保存的技能初判提示词**
+**U1 和 U2，初判与评分任务合并发送（节选）**
 
 ```text
-Task: identify possible Skill terms in the target sentence. Skill is the only label. List each
-possible skill term, or represent None with has_skill=false and skills=[]. Return only a JSON object
-with boolean has_skill and string-list skills. If has_skill=true, skills must be nonempty.
+The following is a preliminary Skill annotation from self-annotation consensus.
 Target sentence: "Work in a way that is patient-centred and inclusive ."
-```
-
-**U2，使用固定的示例与伪标注**
-
-```text
-Assess how helpful each example is for extracting Skill spans from the target sentence. Use the
-earlier preliminary Skill-term assessment. The example answers below are model pseudo-labels and may
+Preliminary annotation: {"has_skill": true, "skills": ["patient-centred", "inclusive"]}
+Use it as a reference. It may omit Skills or contain incorrect spans.
+Assess how helpful each example is for extracting Skill spans from the target sentence. Consider the preliminary Skill
+annotation, including possible omissions and incorrect boundaries. Check the entire target even if the list is empty.
+The example answers below are model pseudo-labels and may
 be wrong. Score each example exactly once from 1 (least helpful) to 5 (most helpful), and give a
 short reason. Do not treat retrieval consistency as a helpfulness score.
 [...]
@@ -419,8 +416,9 @@ in a key. Check the keys and IDs silently before sending.
 
 ```text
 Use the earlier Skill-term assessment and the Stage 2 helpfulness scores and reasons to mark
-Skill spans in the target sentence. Match each rating to its example by example_id. The
-initial assessment may be revised. Pseudo-labels may be wrong. Use helpfulness as guidance
+Skill spans in the target sentence. Match each rating to its example by example_id. Revise the
+initial assessment as needed, including adding missed skills to an empty list.
+Pseudo-labels may be wrong. Use helpfulness as guidance
 without a hard score cutoff.
 Copy the target sentence character for character. Only insert <skill> and </skill> around
 exact, contiguous Skill spans. In slash or coordinated phrases, never repeat a shared word to
@@ -504,8 +502,9 @@ python -B .\code\helpfulness_interaction\preview.py --run-id helpfulness-sample-
 
 在 `output/helpfulness_interaction/.previews/<run-id>/` 查看 `manifest.json`、`input_snapshot.json` 和组内的初始断点、预测与状态文件。
 
-- **反思预览**可检查 `reflection_prefix`、`reflection_prompts` 和 `history`。首句合格时，两轮共计划 6 次请求。后续工作区用运行时的回答更新，预览不能预知这些回答。
-- **采样预览**可检查 `example_id_map`、三段完整提示词和编号 1～5 的待执行断点，计划 15 次请求。
+- **反思预览**可检查 `reflection_prefix`、`reflection_prompts` 和 `history`。首句合格时，两轮共计划 4 次请求。后续工作区用运行时的回答更新，预览不能预知这些回答。
+- 加上 `--reflection-workspace revision_focus` 后还会返回策略、预算、冻结模板包位置和首个待发请求 `first_reflection_request`。零轮或全部跳过时该字段为 `null`，原因见 `reflection_note`。已有回复可用 [`explain_revision_round()`](../code/helpfulness_interaction/reflection.py) 离线检查某一轮的候选记录、入选项、省略原因、字节增量和实际消息。本轮评分尚未提交时只还原 Stage 2 消息。
+- **采样预览**可检查 `example_id_map`、三段完整提示词和编号 1～5 的待执行断点，正常完成时为 10 次请求，首次未决裁决另计。
 
 预览不读取模型凭据、不启动线程池、不调用模型。要正式执行，请新建在线运行。预览不接受 `--resume` 或 `--reaggregate-from`。
 
@@ -518,11 +517,11 @@ python -B .\code\helpfulness_interaction\preview.py --run-id helpfulness-sample-
 
 #### Input
 
-以下两个独立实验都使用同一份 Helpfulness 基线，各取前 10 句。若要运行全量数据，使用覆盖全部目标句的基线并去掉 `-Limit 10`。在线请求所需的环境变量见[第 1.1 节](#11-运行入口与全局参数)。
+以下命令都使用同一份 Helpfulness 基线，各取前 10 句。若要运行全量数据，使用覆盖全部目标句的基线并去掉 `-Limit 10`。在线请求所需的环境变量见[第 1.1 节](#11-运行入口与全局参数)。
 
 #### Process
 
-**两轮自我反思。** 如果 10 句都已完成基线推理，且后续阶段均成功，共发出 60 次阶段请求。
+**两轮自我反思。** 如果 10 句都已完成基线推理，且后续阶段均成功，共发出 40 次阶段请求。
 
 ```powershell
 .\scripts\helpfulness_interaction\run.ps1 -RunId helpfulness-reflect-r2 `
@@ -530,7 +529,15 @@ python -B .\code\helpfulness_interaction\preview.py --run-id helpfulness-sample-
   -Variant self_reflection -ReflectionRounds 2 -Limit 10 -Workers 4
 ```
 
-**五次独立采样。** 若每次都完成三个阶段，10 句共执行 50 个 sample，发出 150 次阶段请求。
+**三轮自我反思，复核标注变化。** 第 2 轮起可能出现记忆，第 3 轮起可以识别局部往返。
+
+```powershell
+.\scripts\helpfulness_interaction\run.ps1 -RunId helpfulness-revision-r3 `
+  -HelpfulnessRun output/helpfulness_inference/helpfulness-demo `
+  -Variant self_reflection -ReflectionRounds 3 -ReflectionWorkspace revision_focus -Limit 10 -Workers 4
+```
+
+**五次独立采样。** 10 条入选句共执行 50 次基线预测，正常完成时需要 100 次分析和标注请求，首次处理未决句的共享裁决另计。
 
 ```powershell
 .\scripts\helpfulness_interaction\run.ps1 -RunId helpfulness-sample-n5 `
@@ -542,7 +549,7 @@ python -B .\code\helpfulness_interaction\preview.py --run-id helpfulness-sample-
 
 #### Output
 
-运行目录分别为 `output/helpfulness_interaction/helpfulness-reflect-r2/` 和 `output/helpfulness_interaction/helpfulness-sample-n5/`。断点和预测按编号排列。采样完成顺序不影响平票时的选择。
+运行目录位于 `output/helpfulness_interaction/` 下，分别为 `helpfulness-reflect-r2/`、`helpfulness-revision-r3/` 和 `helpfulness-sample-n5/`。断点和预测按编号排列。采样完成顺序不影响平票时的选择。
 
 ## 5. 保存与恢复
 
@@ -614,18 +621,20 @@ output/helpfulness_interaction/helpfulness-reflect-r2/
 
 1. **核对运行。** 按清单识别模式，检查分支、配置、输入数据和显式传入的参数。如果原始来源清单仍在，还会检查服务商。若需修改轮数、采样数、温度、模型或查询范围，应另建运行。
 2. **重放日志。** 校验完整断点与增量记录的 `checkpoint_sha256`、分组、位置和进度。增量日志只重放以换行结束的完整记录，忽略末尾未换行的残片。已换行的损坏记录会报错。不同运行或不同分支的断点不能混用。
-3. **恢复任务。** 反思仅为有待办阶段的句子重建工作区。逐阶段从后向前查找最近有效回复，缺少时回到基线。采样则保留成功位置，只补失败或未执行的位置。按 Ctrl+C 中断并发运行时，程序停止分派新任务，等待在途请求结束并保存可提交的结果。
+3. **恢复任务。** 反思仅为有待办阶段的句子重建工作区。按两步顺序读取最近一次已提交的评分或线索和标注，尚未更新的阶段沿用基线结果。采样则保留成功位置，只补失败或未执行的位置。按 Ctrl+C 中断并发运行时，程序停止分派新任务，等待在途请求结束并保存可提交的结果。
 
 | 中断位置 | 恢复动作 |
 | --- | --- |
-| 反思第 2 轮 Stage 2 已提交，第 3 阶段尚未成功 | 已有 5 条成功回复，使用当轮随 Stage 2 保存的 `stage3_prompts[1]`，只重试第 2 轮 Stage 3 |
+| 反思第 2 轮 Stage 2 已提交，第 3 阶段尚未成功 | 已有 3 条成功回复，使用当轮随 Stage 2 保存的 `stage3_prompts[1]`，只重试第 2 轮 Stage 3 |
 | 反思 Stage 2 漏评一条例句 | 失败回复不进入 `responses`，恢复时从该轮 Stage 2 继续 |
-| `idx=308` 的第 4 次采样在 Stage 2 失败，另外 4 次成功 | 只重做 `sample_id=4` 的完整三阶段对话，位置编号保持不变 |
+| `idx=308` 的第 4 次采样在 Stage 2 失败，另外 4 次成功 | 只重做 `sample_id=4` 的完整基线预测，位置编号保持不变 |
 | 所有任务都已成功提交，但导出中断 | 根据断点重建结果，无需重新请求模型 |
 
 #### Output
 
 反思直接读取保存的前缀和任务，按已提交的成功回复数确定轮次和下一阶段，校验末轮 Stage 3 与最终预测是否一致。
+
+**工作区随运行冻结。** `latest` 沿用 `reflection_version=3`，没有工作区字段的 v3 清单仍按 `latest` 恢复。`revision_focus` 使用 `reflection_version=4` 和 `self_reflection_all` 组。程序从 `manifest.json` 的 `settings.revision_memory` 读取预算，从 `input_snapshot.json` 顶层读取 `revision_prompt_pack`。合并断点与增量记录后，写盘前先从已提交标注重建待办句子的记忆，并逐字核对待发的 Stage 3 任务。切换策略需另建运行。
 
 独立采样复用快照中的三段提示词。若第三段的任务仍含旧评分占位符，程序会在请求前拒绝该快照。对已发布的运行，`-Resume` 从断点逐句复算一次，核对汇总、预测、状态和投票审计。文件齐全、没有补采任务或待合并日志时，只读返回。仅缺结果文件时按原摘要重建缺失文件。已有文件校验失败时停止，不覆盖原文件。
 
@@ -702,7 +711,7 @@ output/helpfulness_interaction/helpfulness-reflect-r2/
 ```powershell
 python -B -m pytest -q -p no:cacheprovider `
   tests/test_helpfulness_sampling.py tests/test_helpfulness_concurrency.py `
-  tests/test_helpfulness_reflection.py tests/test_trf_iou.py `
+  tests/test_helpfulness_reflection.py tests/test_helpfulness_revision.py tests/test_trf_iou.py `
   tests/test_trf_consensus_voting.py tests/test_trf_stage3_boundaries.py `
   tests/common/test_interaction_checkpoints.py tests/common/test_reflection_executor.py `
   tests/common/test_reflection_render.py tests/common/test_concurrent_executor.py

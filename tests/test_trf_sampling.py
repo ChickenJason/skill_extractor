@@ -52,8 +52,8 @@ class SamplingClient:
             raise action
         if action is not None:
             return raw(action)
-        return raw({1: '{"has_skill":true,"skills":["SQL"]}', 3: '{"trfs":["skills"]}',
-                    5: '{"annotated_sentence":"Use <skill>SQL</skill> ."}'}[len(messages)])
+        return raw({1: '{"trfs":["skills"]}',
+                    3: '{"annotated_sentence":"Use <skill>SQL</skill> ."}'}[len(messages)])
 
 
 def output(result):
@@ -87,12 +87,12 @@ def test_four_workers_match_serial_and_offline_votes(sampling_fixture, monkeypat
     result = runner.run(args(roots, "--limit", "2", "--workers", "4"),
                         client_factory=Client, progress=events.append)
     assert not result["has_errors"]
-    assert len(clients) == 4 and sum(len(c.messages) for c in clients) == 30
+    assert len(clients) == 4 and sum(len(c.messages) for c in clients) == 20
     for client in clients:
-        for i in range(0, len(client.messages), 3):
-            first, second, third = client.messages[i:i+3]
-            assert [len(first), len(second), len(third)] == [1, 3, 5]
-            assert first == second[:1] and second == third[:3]
+        for i in range(0, len(client.messages), 2):
+            second, third = client.messages[i:i+2]
+            assert [len(second), len(third)] == [1, 3]
+            assert second == third[:1]
     assert events[0].startswith("TRF sampling:") and "TRF sampling finished" in events[-1]
     assert any("10/10" in message and "ETA=" in message for message in events)
     group = output(result)
@@ -100,8 +100,8 @@ def test_four_workers_match_serial_and_offline_votes(sampling_fixture, monkeypat
     assert "workers" not in manifest["settings"]
     stats = manifest["performance"]
     assert stats["workers"] == 4 and stats["completed_tasks"] == 10
-    assert stats["stage_latency_ms"] == {"stage1": 5, "stage2": 5, "stage3": 5}
-    assert stats["total_tokens"] == 150
+    assert stats["stage_latency_ms"] == {"stage2": 5, "stage3": 5}
+    assert stats["total_tokens"] == 100
     serial = runner.run(args(roots, "--limit", "2", "--run-id", "serial"),
                         client_factory=lambda **_: SamplingClient())
     revote = runner.run(runner.parse_args([
@@ -149,7 +149,7 @@ def test_parallel_interruption_and_resume_preserve_slots(sampling_fixture, monke
     mutate_json(root / "manifest.json", lambda m: m.pop("performance"))
     retry = SamplingClient()
     result = runner.run(resume_args("--workers", "1"), client_factory=lambda **_: retry)
-    assert not result["has_errors"] and [len(m) for m in retry.messages] == [1, 3, 5] * 2
+    assert not result["has_errors"] and [len(m) for m in retry.messages] == [1, 3] * 2
     after = read_jsonl(group / "checkpoints.jsonl")
     assert [row["sample_id"] for row in after] == [1, 2, 3]
     assert all(row["status"] == "complete" for row in after)
@@ -187,10 +187,10 @@ def test_independent_histories_and_minimal_files(sampling_fixture, monkeypatch, 
     assert not result["has_errors"]
     assert {p.name for p in group.parent.iterdir()} == {"manifest.json", "input_snapshot.json", GROUP}
     assert {p.name for p in group.iterdir()} == {"checkpoints.jsonl", "predictions.jsonl", "statuses.jsonl", "voting_audit.jsonl"}
-    assert [len(m) for m in client.messages] == [1, 3, 5] * count
+    assert [len(m) for m in client.messages] == [1, 3] * count
     for i in range(count):
-        first, second, third = client.messages[3*i:3*i+3]
-        assert second[:1] == first and third[:3] == second
+        second, third = client.messages[2*i:2*i+2]
+        assert "Preliminary annotation:" in second[0]["content"] and third[:1] == second
     rows = read_jsonl(group / "checkpoints.jsonl")
     assert len(rows) == count
     assert all(set(r) == {"idx", "sample_id", "status", "prediction", "error", "round_id", "checkpoint_sha256"} for r in rows)
@@ -203,7 +203,7 @@ def test_independent_histories_and_minimal_files(sampling_fixture, monkeypatch, 
 def test_default_settings_and_one_success_over_failures(sampling_fixture):
     _, roots = sampling_fixture
     failure = QwenRequestError("fake-secret failed", attempts=1, retriable=True)
-    client = SamplingClient({4: failure, 5: failure, 6: failure, 7: failure})
+    client = SamplingClient({3: failure, 4: failure, 5: failure, 6: failure})
     result = runner.run(args(roots), client_factory=lambda **_: client)
     assert result["has_errors"]
     group = output(result)
@@ -213,8 +213,8 @@ def test_default_settings_and_one_success_over_failures(sampling_fixture):
     assert len(read_jsonl(group / "checkpoints.jsonl")) == 5
 
 
-@pytest.mark.parametrize("failure_step,kind", [(1,"request"), (2,"request"), (3,"request"), (3,"format")])
-def test_failed_sample_restarts_from_stage1_without_extra_votes(sampling_fixture, failure_step, kind):
+@pytest.mark.parametrize("failure_step,kind", [(1,"request"), (2,"request"), (2,"format")])
+def test_failed_sample_restarts_from_baseline_without_extra_votes(sampling_fixture, failure_step, kind):
     _, roots = sampling_fixture
     failure = QwenRequestError("failed", attempts=1, retriable=True) if kind == "request" else '{"annotated_sentence":"rewrite"}'
     client = SamplingClient({failure_step: failure})
@@ -225,7 +225,7 @@ def test_failed_sample_restarts_from_stage1_without_extra_votes(sampling_fixture
     (roots["trf"] / "manifest.json").unlink()
     retry = SamplingClient()
     assert not runner.run(resume_args(), client_factory=lambda **_: retry)["has_errors"]
-    assert [len(m) for m in retry.messages] == [1,3,5]
+    assert [len(m) for m in retry.messages] == [1,3]
     assert len(read_jsonl(group / "checkpoints.jsonl")) == 2
 
 
@@ -246,7 +246,7 @@ def test_interrupted_checkpoint_recovery(sampling_fixture, monkeypatch, persiste
     monkeypatch.setattr(checkpoint_log, "append_jsonl", save)
     retry = SamplingClient()
     result = runner.run(resume_args(), client_factory=lambda **_: retry)
-    assert len(retry.messages) == 3 * (3 - persisted + (not after_commit))
+    assert len(retry.messages) == 2 * (3 - persisted + (not after_commit))
     assert not result["has_errors"]
 
 
@@ -279,11 +279,10 @@ def test_parse_once_and_no_audit_calculation(sampling_fixture, monkeypatch):
     assert not runner.run(resume_args())["has_errors"]
 
 
-def test_pending_source_and_unused_metadata_do_not_block_sampling(sampling_fixture):
+def test_pending_source_without_process_log_does_not_block_sampling(sampling_fixture):
     _, roots = sampling_fixture
     mark_source_pending(roots["trf"], {1})
     (roots["trf"] / "process.jsonl").unlink()
-    mutate_json(roots["trf"] / "manifest.json", lambda x: x["settings"].pop("retrieval"))
     publish_results(roots["trf"])
     result = runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: SamplingClient())
     assert not result["has_errors"]

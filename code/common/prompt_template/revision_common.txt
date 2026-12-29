@@ -1,0 +1,2 @@
+[Revision review]
+Review the recorded annotation changes in the context of the original sentence. Both previous and current annotations may be incorrect. Make an independent judgment based on textual evidence, regardless of revision order or frequency.

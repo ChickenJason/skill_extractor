@@ -3,7 +3,7 @@
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, sha256_file, sha256_json
 from common.skill_spans import PARSER_VERSION
 from common.run_contract import (
-    RUN_SCHEMA, REFLECTION_CHECKPOINT, VOTING_VERSION, bind_checkpoint, checked_checkpoint,
+    RUN_SCHEMA, REFLECTION_CHECKPOINT, VOTING_VERSION,
     checkpoint_identity, inference_inputs, interaction_input_digest,
 )
 
@@ -25,30 +25,11 @@ def header(mode="inference", branch=None, records=()):
         **({"parser_version": PARSER_VERSION} if mode != "self_annotation" else {}),
         **({"voting_version": VOTING_VERSION} if mode == "multi_sample" else {}),
         **({"reflection_version": REFLECTION_CHECKPOINT} if (
-            (mode == "self_reflection" and branch == "trf")
+            mode == "self_reflection"
             or (mode == "trf_interaction" and branch is None)
         ) else {}),
         **metadata,
     }
-
-
-def use_legacy_prompt_header(root):
-    """Simulate a pre-change run with its original configuration and bound checkpoints."""
-    manifest = load_json(root / "manifest.json")
-    original = manifest["config_sha256"]
-    if manifest["mode"] == "bidirectional":
-        snapshot = load_json(root / "input_snapshot.json")
-        manifest["input_sha256"] = sha256_json(snapshot)
-        prompts = snapshot["records"]
-    else:
-        prompts = read_jsonl(root / "prompts.jsonl")
-    manifest.update(template_sha256="a" * 64, prompts_sha256=sha256_json(prompts))
-    manifest["config_sha256"] = checkpoint_identity(manifest)
-    rows = read_jsonl(root / "checkpoints.jsonl")
-    atomic_write_jsonl(root / "checkpoints.jsonl", [
-        bind_checkpoint(checked_checkpoint(row, original), manifest["config_sha256"]) for row in rows
-    ])
-    atomic_write_json(root / "manifest.json", manifest)
 
 
 def origin():
@@ -69,12 +50,34 @@ def trf_metadata(path, vector_path, decisions):
                       vector_metadata(vector_path, [r["word"] for r in value["trfs"]], 2))
 
 
+def publish_samples(path, rows, valid_counts=None):
+    """Five parsed positions, including a 2:3 disagreement for unsolved fixture rows."""
+    samples = []
+    for row in rows:
+        idx, sentence, status = row["idx"], row["sentence"], row["status"]
+        count = (valid_counts or {}).get(idx, 2 if status == "abstained" else 5)
+        for pos in range(5):
+            spans = row.get("accepted_span_details", [])
+            if status == "unsolved" and pos < 2:
+                spans = [{"start": 0, "end": len(sentence), "text": sentence}]
+            samples.append(dict(idx=idx, sentence=sentence, sample_index=pos,
+                                request_status="ok" if pos < count else "failed",
+                                parse_status="ok" if pos < count else "failed",
+                                annotation={"has_skill": int(bool(spans)), "spans": spans}
+                                if pos < count else None))
+    output = path.parent.parent / "parsed/samples.jsonl"
+    atomic_write_jsonl(output, samples)
+    return sha256_file(output)
+
+
 def publish_decisions(path, audit=None, **kwargs):
     from common.run_contract import SLOT_SCHEMA
     from common.consensus import frozen_consensus
     from self_annotator.parse_answers import PARSER_VERSION as PARSER
     from self_annotator.records import ARTIFACTS
     rows = read_jsonl(path)
+    if "parsed_sha256" not in kwargs and any(row["status"] == "unsolved" for row in rows):
+        kwargs["parsed_sha256"] = publish_samples(path, rows)
     digest = rows[0].get("source_sha256", "a" * 64)
     for row in rows:
         row.update(record_id=str(row["idx"]), dataset_id="fixture")
@@ -100,6 +103,24 @@ def publish_decisions(path, audit=None, **kwargs):
     atomic_write_json(path.parent.parent / "manifest.json", manifest)
 
 
+def publish_targets(source, statuses=None):
+    """Publish a separate test-set annotation. Never use labels from the input."""
+    import re
+    path = source.parent / "targets/selected/decisions.jsonl"
+    rows = []
+    for item in load_json(source):
+        idx, sentence = item["idx"], item["sentence"]
+        hits = [{"start": m.start(), "end": m.end(), "text": m.group()}
+                for m in re.finditer("SQL|Python", sentence)]
+        status = (statuses or {}).get(idx, "accepted" if hits else "negative")
+        rows.append({"idx": idx, "sentence": sentence, "status": status,
+                     "source_sha256": sha256_file(source),
+                     "accepted_span_details": hits if status == "accepted" else []})
+    atomic_write_jsonl(path, rows)
+    publish_decisions(path)
+    return path
+
+
 def comparable_bytes(path):
     """Verify the exact run-specific digest, then compare every other byte across runs."""
     data = path.read_bytes()
@@ -120,12 +141,14 @@ def comparable_bytes(path):
 
 
 def inference_source(branch):
-    from common.provenance import PROMPT_SCHEMA
-    upstream = {"annotation": origin()}
+    from common.provenance import PROMPT_SCHEMA, ranking_metadata
+    upstream = {"annotation": origin(), "query_annotation": origin()}
     if branch == "trf":
         upstream["trf"] = {"annotation": origin(), "trf_sha256": "b"*64,
                            "vectors_sha256": "c"*64, "metadata_sha256": "d"*64}
-    return {"upstream": upstream, "prompt_schema": PROMPT_SCHEMA[branch]}
+    return {"upstream": upstream, "prompt_schema": PROMPT_SCHEMA[branch], "stage1_max_tokens": 1024,
+            "retrieval": {"neighbors": 50, "examples": 16, "ranking_rule": "exact_votes",
+                          **ranking_metadata("exact_votes")}}
 
 
 def publish_results(root):

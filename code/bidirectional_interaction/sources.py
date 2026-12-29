@@ -3,8 +3,9 @@
 from pathlib import Path
 
 from common.qwen_runtime import validate_settings
+from common.inference_conversation import baseline_history
 from common.io_utils import indexed, require, required_jsonl, sha256_json
-from common.run_contract import STAGES, published_result, baseline_prompts, read_baseline
+from common.run_contract import published_result, baseline_prompts, read_baseline
 from common.skill_spans import canonical_prediction
 from bidirectional_interaction.prompts import BRANCHES, build_task
 
@@ -18,7 +19,7 @@ def _load_source(root, branch):
     predictions = published_result(root, manifest, "predictions.jsonl")
     statuses = published_result(root, manifest, "statuses.jsonl")
     process = published_result(root, manifest, "process.jsonl")
-    # Replay the actual Helpfulness prompt, including older runs with inline ratings.
+    # Helpfulness exports the Stage 3 prompt only for attempts that reached it.
     prompts = (indexed(baseline_prompts(root, manifest), "TRF prompt snapshot")
                if branch == "trf" else required_jsonl(root, "prompts.jsonl"))
     require(bool(predictions) and predictions.keys() == statuses.keys() == process.keys() == prompts.keys(),
@@ -26,15 +27,15 @@ def _load_source(root, branch):
     return {
         "predictions": predictions, "statuses": statuses, "process": process, "prompts": prompts,
         "settings": settings, "provider": manifest["provider"]["resolved"],
-        "metadata": {"path": str(root.resolve()), "run_id": manifest.get("run_id"),
-                     "parser_version": manifest.get("parser_version")},
+        "metadata": {"path": str(root.resolve()), "run_id": manifest["run_id"],
+                     "parser_version": manifest["parser_version"], "prompt_schema": source_settings["prompt_schema"]},
     }
 
 
 def _freeze_branch(source, branch, idx, sentence):
     status_row = source["statuses"][idx]
     status = status_row.get("status")
-    require(status in ("complete", "pending", "request_error", "format_error"),
+    require(status in ("complete", "pending", "request_error", "format_error", "skipped_abstained"),
             f"Unknown {branch} source status idx={idx}")
     result = {"status": status, "error": status_row.get("error"), "prediction": None,
               "prefix": [], "task": ""}
@@ -47,13 +48,7 @@ def _freeze_branch(source, branch, idx, sentence):
         require(prompts["sentence"] == sentence, f"Prompt sentence differs idx={idx}")
     result["prediction"] = canonical_prediction(sentence, source["predictions"][idx].get("prediction"))
     responses = source["process"][idx]["responses"]
-    for stage in STAGES:
-        prompt = prompts["prompts"].get(stage)
-        response = responses.get(stage, {}).get("content")
-        require(isinstance(prompt, str) and prompt.strip() and isinstance(response, str),
-                f"{branch} idx={idx}: missing actual {stage} prompt or response; rerun inference")
-        result["prefix"].extend([{"role": "user", "content": prompt},
-                                 {"role": "assistant", "content": response}])
+    result["prefix"] = baseline_history(prompts["prompts"], responses)
     result["task"] = build_task(branch, sentence)
     return result
 
@@ -69,7 +64,7 @@ def input_digest(records):
             require(isinstance(prefix, list) and isinstance(source.get("task"), str),
                     f"Missing {name} conversation idx={record['idx']}")
             if source["status"] == "complete":
-                require(len(prefix) == 2 * len(STAGES) and all(
+                require(len(prefix) in (4, 6) and all(
                     isinstance(msg, dict) and msg.get("role") == ("user", "assistant")[i % 2]
                     and isinstance(msg.get("content"), str) for i, msg in enumerate(prefix)
                 ), f"Invalid {name} conversation idx={record['idx']}")

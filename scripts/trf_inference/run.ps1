@@ -3,6 +3,7 @@ param(
     [string]$ExampleSet,
     [string]$TestSet,
     [string]$Decisions,
+    [string]$QueryDecisions,
     [string]$TrfInput,
     [string]$TrfEmbeddings,
     [string]$DemoEmbeddings,
@@ -46,6 +47,7 @@ if ($PSBoundParameters.ContainsKey("Examples")) { $Cli += @("--examples", $Examp
 if ($RankingRule) { $Cli += @("--ranking-rule", $RankingRule) }
 if ($RetrievalInput) { $Cli += @("--retrieval-input", $RetrievalInput) }
 $OptionalPaths = @{
+    "query-decisions" = $QueryDecisions
     "demo-embeddings" = $DemoEmbeddings
     "query-embeddings" = $QueryEmbeddings
     "config" = $Config

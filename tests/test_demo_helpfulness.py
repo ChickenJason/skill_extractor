@@ -16,7 +16,7 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import publish_decisions, trf_metadata
+from tests.run_fixtures import publish_decisions, publish_targets, trf_metadata
 from trf_interaction.core import annotate
 from trf_interaction.sources import validate_parameters
 from common import skill_spans
@@ -352,7 +352,7 @@ class SharedRetrievalTests(unittest.TestCase):
             }
             self.assertTrue(annotations[1]["has_skill"])
             self.assertEqual(annotations[2], {"has_skill": False, "spans": []})
-            prompts = helpful_core.build_prompts(inputs["queries"][0], result)
+            prompts = helpful_core.build_prompts({**inputs["queries"][0], "query_decision": {"status": "negative", "spans": []}}, result)
             self.assertIn('Pseudo-label: ["SQL", "SQL"]',
                           prompts["prompts"]["stage2"])
             snapshot_root = root / "snapshot"
@@ -374,7 +374,7 @@ class SharedRetrievalTests(unittest.TestCase):
             enriched = trf_core.attach_trfs(shared, trf_inputs, trf_top_k=1)
             self.assertEqual(json.dumps(shared, sort_keys=True), before)
             self.assertNotIn("pseudo_annotation", json.dumps(enriched))
-            stage2 = trf_core.build_prompts(inputs["queries"][0], enriched)["stage2"]
+            stage2 = trf_core.build_prompts({**inputs["queries"][0], "query_decision": {"status": "negative", "spans": []}}, enriched)["stage2"]
             self.assertIn("TRFs", stage2)
             self.assertNotIn("Pseudo-label", stage2)
             self.assertNotIn("has_skill", stage2)
@@ -400,6 +400,7 @@ class SharedRetrievalTests(unittest.TestCase):
             trf_vectors.write_bytes(pickle.dumps({"sql": [1.0, 0.0]}))
             trf_metadata(trf_input, trf_vectors, paths["decisions"])
             shared_args = ["--run-id", "preview", "--test-set", str(paths["query_input"]),
+                           "--query-decisions", str(publish_targets(paths["query_input"])),
                            "--retrieval-input", str(snapshot_root)]
             helpful_args = helpful_runner.parse_args(shared_args)
             trf_args = trf_runner.parse_args([
@@ -423,7 +424,6 @@ class SharedRetrievalTests(unittest.TestCase):
             self.assertNotIn("Pseudo-label", t["prompts"]["stage2"])
             snapshot_bytes = [(snapshot_root / name).read_bytes() for name in snapshot.FILES]
             client = FakeClient([
-                '{"has_skill":true,"skills":["SQL"]}',
                 '{"trfs":["sql"]}',
                 '{"annotated_sentence":"Use <skill>SQL</skill>"}',
             ])
@@ -532,7 +532,7 @@ class SharedRetrievalTests(unittest.TestCase):
             self.assertNotIn(1, [item["idx"] for item in first["nearest"]])
             rows = read_jsonl(paths["decisions"])
             for item in rows:
-                item["status"] = "unsolved"
+                item.update(status="unsolved", has_skill=None, accepted_span_details=[])
             paths["decisions"].write_text("".join(json.dumps(row) + "\n" for row in rows))
             publish_decisions(paths["decisions"])
             empty = retrieval_core.load_inputs(paths)
@@ -570,8 +570,9 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 "has_skill": False, "spans": []
             }},
         ]}
-        prepared = helpful_core.build_prompts({"idx": 1, "sentence": "Use SQL"}, evidence)
-        return {"idx": 1, "sentence": "Use SQL", "retrieval": evidence, **prepared}
+        prepared = helpful_core.build_prompts({"idx": 1, "sentence": "Use SQL", "query_decision": {"status": "negative", "spans": []}}, evidence)
+        return {"idx": 1, "sentence": "Use SQL", "retrieval": evidence, **prepared,
+                "query_decision": {"status": "negative", "spans": []}}
 
     def test_scores_are_complete_unique_and_integer(self) -> None:
         mapping = self.prompt_record()["example_id_map"]
@@ -615,11 +616,11 @@ class HelpfulnessConversationTests(unittest.TestCase):
             {"example_id": 1, "score": 5, "reason": "word " * 16},
             {"example_id": 2, "score": 3, "reason": "word " * 17},
         ]})
-        replies = ['{"has_skill":false,"skills":[]}', ratings, '{"annotated_sentence":"Use SQL"}']
+        replies = [ratings, '{"annotated_sentence":"Use SQL"}']
         client = FakeClient(replies)
         generation = {"temperature": 0, "max_tokens": 4096}
         result = run_conversation(client, prompt, generation)
-        self.assertEqual([len(h) for h in client.histories], [1, 3])
+        self.assertEqual([len(h) for h in client.histories], [1])
         self.assertEqual((result["status"], result["error"]["stage"]), ("format_error", "stage2"))
         self.assertIn("example_id=2 reason exceeds 16 words (got 17)", result["error"]["message"])
         self.assertEqual(result["responses"]["stage2"]["content"], ratings)
@@ -655,10 +656,10 @@ class HelpfulnessConversationTests(unittest.TestCase):
     def test_prompts_put_output_checks_after_examples_and_target_last(self) -> None:
         prompt = self.prompt_record()
         trf_stage1 = trf_core.build_prompts(
-            {"idx": 1, "sentence": "Use SQL"}, {"demonstrations": []}
+            {"idx": 1, "sentence": "Use SQL", "query_decision": {"status": "negative", "spans": []}}, {"demonstrations": []}
         )["stage1"]
         self.assertEqual(prompt["prompts"]["stage1"], trf_stage1)
-        self.assertIn("string-list skills", prompt["prompts"]["stage1"])
+        self.assertIn("preliminary Skill annotation", prompt["prompts"]["stage1"])
         stage2 = prompt["prompts"]["stage2"]
         self.assertLess(stage2.index("Example 2:"), stage2.index("Output check:"))
         self.assertIn("Rate example IDs 1 through 2 exactly once", stage2)
@@ -670,7 +671,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
         self.assertTrue(stage2.endswith("Check the keys and IDs silently before sending."))
         stage3 = prompt["prompts"]["stage3"]
         self.assertIn("never repeat a shared word", stage3)
-        self.assertIn("initial assessment may be revised", stage3)
+        self.assertIn("Revise the initial assessment", stage3)
         self.assertIn("without a hard score cutoff", stage3)
         self.assertIn("by example_id", stage3)
         self.assertIn("exactly one field, annotated_sentence", stage3)
@@ -698,32 +699,33 @@ class HelpfulnessConversationTests(unittest.TestCase):
         ))
 
 
-    def test_empty_examples_continue_all_three_stages(self) -> None:
+    def test_empty_examples_continue_both_online_stages(self) -> None:
         evidence = {"demonstrations": []}
         prepared = helpful_core.build_prompts(
-            {"idx": 9, "sentence": "No skill here"}, evidence
+            {"idx": 9, "sentence": "No skill here", "query_decision": {"status": "negative", "spans": []}}, evidence
         )
-        prompt = {"idx": 9, "sentence": "No skill here", "retrieval": evidence, **prepared}
+        prompt = {"idx": 9, "sentence": "No skill here", "retrieval": evidence, **prepared,
+                  "query_decision": {"status": "negative", "spans": []}}
         client = FakeClient([
-            '{"has_skill":false,"skills":[]}',
             '{"helpfulness":[]}',
             '{"annotated_sentence":"No skill here"}',
         ])
         result = run_conversation(client, prompt, {"temperature": 0, "max_tokens": 100})
         self.assertEqual(result["prediction"], {"has_skill": False, "spans": []})
-        self.assertEqual([len(history) for history in client.histories], [1, 3, 5])
-        self.assertIn("No examples are available.", client.histories[2][2]["content"])
+        self.assertEqual([len(history) for history in client.histories], [1, 3])
+        self.assertIn("No examples are available.", client.histories[1][0]["content"])
         self.assertNotIn("No examples are available.", result["stage3_prompt"])
         self.assertIn('Return exactly {"helpfulness":[]}.', prompt["prompts"]["stage2"])
 
     def test_new_stage3_matches_trf_parser_for_repeated_words(self) -> None:
         sentence = "SQL and SQL"
         evidence = {"demonstrations": []}
-        prepared = helpful_core.build_prompts({"idx": 9, "sentence": sentence}, evidence)
-        prompt = {"idx": 9, "sentence": sentence, "retrieval": evidence, **prepared}
+        prepared = helpful_core.build_prompts({"idx": 9, "sentence": sentence, "query_decision": {"status": "negative", "spans": []}}, evidence)
+        prompt = {"idx": 9, "sentence": sentence, "retrieval": evidence, **prepared,
+                  "query_decision": {"status": "negative", "spans": []}}
         answer = '{"annotated_sentence":"<skill>SQL</skill> and <skill>SQL</skill>"}'
         result = run_conversation(FakeClient([
-            '{"has_skill":true,"skills":["SQL"]}', '{"helpfulness":[]}', answer,
+            '{"helpfulness":[]}', answer,
         ]), prompt, {"temperature": 0, "max_tokens": 100})
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["prediction"],
@@ -742,9 +744,9 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 sentence,
             )[0]
 
-    def test_three_round_history_and_stage3_prediction(self) -> None:
+    def test_consensus_context_and_stage3_prediction(self) -> None:
         prompt = self.prompt_record()
-        self.assertIn("boolean has_skill and string-list skills",
+        self.assertIn("self-annotation consensus",
                       prompt["prompts"]["stage1"])
         stage2_prompt = prompt["prompts"]["stage2"]
         self.assertIn('Example 1:\nSentence: "SQL and SQL"\nPseudo-label: ["SQL", "SQL"]',
@@ -761,7 +763,6 @@ class HelpfulnessConversationTests(unittest.TestCase):
             {"example_id": 1, "score": 5, "reason": "Shows SQL"},
         ]})
         responses = [
-            '{"has_skill":false,"skills":[]}',
             stage2_response,
             '{"annotated_sentence":"Use <skill>SQL</skill>"}',
         ]
@@ -771,53 +772,31 @@ class HelpfulnessConversationTests(unittest.TestCase):
         self.assertFalse(result["parsed"]["stage1"]["has_skill"])
         self.assertEqual(result["parsed"]["stage1"]["validation_status"], "valid")
         self.assertEqual(result["prediction"]["spans"], [{"text": "SQL", "start": 4, "end": 7}])
-        self.assertEqual([len(history) for history in client.histories], [1, 3, 5])
-        self.assertEqual(client.histories[2][1]["content"], responses[0])
-        self.assertEqual(client.histories[2][3]["content"], responses[1])
+        self.assertEqual([len(history) for history in client.histories], [1, 3])
+        self.assertIn('Preliminary annotation: {"has_skill": false, "skills": []}', client.histories[0][0]["content"])
+        self.assertEqual(client.histories[1][1]["content"], responses[0])
         self.assertEqual(result["parsed"]["stage2"]["helpfulness"][0]["score"], 5)
-        actual = client.histories[2][4]["content"]
+        actual = client.histories[1][2]["content"]
         self.assertEqual(actual, result["stage3_prompt"])
         self.assertEqual(actual, prompt["prompts"]["stage3"])
-        self.assertEqual(client.histories[2][2]["content"], stage2_prompt)
-        self.assertEqual(client.histories[2][3]["role"], "assistant")
+        self.assertEqual(client.histories[1][0]["content"], prompt["prompts"]["stage1"] + "\n\n" + stage2_prompt)
+        self.assertEqual(client.histories[1][1]["role"], "assistant")
         for text in ("SQL and SQL", "No explicit skill", "Pseudo-label:", "Shows SQL",
                      "Less", "Example 1", "helpfulness=", "Reason:"):
             self.assertNotIn(text, actual)
         self.assertNotIn('demo_idx=', actual)
         self.assertNotIn('annotated_sentence":"SQL', actual)
 
-    def test_invalid_stage1_is_audited_but_stage3_can_succeed(self) -> None:
+    def test_missing_decision_cannot_trigger_a_blind_request(self) -> None:
         prompt = self.prompt_record()
-        stage1 = '{"has_skill":true,"skills":[]}'
-        client = FakeClient([
-            stage1,
-            '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
-            '{"example_id":2,"score":2,"reason":"Other"}]}',
-            '{"annotated_sentence":"Use SQL"}',
-        ])
-        result = run_conversation(client, prompt, {"temperature": 0, "max_tokens": 100})
-        self.assertEqual(result["status"], "complete")
-        self.assertEqual(result["parsed"]["stage1"]["validation_status"], "invalid")
-        self.assertIn("inconsistent", result["parsed"]["stage1"]["error"]["message"])
-        self.assertEqual(result["responses"]["stage1"]["content"], stage1)
-        self.assertEqual(result["prediction"], {"has_skill": False, "spans": []})
-        self.assertEqual([len(history) for history in client.histories], [1, 3, 5])
-        self.assertEqual(client.histories[2][1]["content"], stage1)
-
-        malformed = FakeClient([
-            'not JSON',
-            '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
-            '{"example_id":2,"score":2,"reason":"Other"}]}',
-            '{"annotated_sentence":"Use <skill>SQL</skill>"}',
-        ])
-        retried = run_conversation(malformed, prompt, {"temperature": 0, "max_tokens": 100})
-        self.assertEqual(retried["status"], "complete")
-        self.assertEqual(retried["parsed"]["stage1"]["validation_status"], "invalid")
-        self.assertTrue(retried["prediction"]["has_skill"])
+        prompt.pop("query_decision")
+        client = FakeClient([])
+        with self.assertRaisesRegex(ValueError, "query decision"):
+            run_conversation(client, prompt, {"temperature": 0, "max_tokens": 100})
+        self.assertEqual(client.histories, [])
 
     def test_stage3_rejects_extra_field_and_keeps_null_prediction(self) -> None:
         client = FakeClient([
-            '{"has_skill":false,"skills":[]}',
             '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
             '{"example_id":2,"score":2,"reason":"Other"}]}',
             '{"has_skill":false,"annotated_sentence":"Use <skill>SQL</skill>"}',
@@ -833,22 +812,15 @@ class HelpfulnessConversationTests(unittest.TestCase):
     def test_format_and_request_failures_keep_raw_and_null_prediction(self) -> None:
         prompt = self.prompt_record()
         generation = {"temperature": 0, "max_tokens": 100}
-        first_request_failure = FakeClient([], fail_at=1)
-        first = run_conversation(first_request_failure, prompt, generation)
-        self.assertEqual((first["status"], first["error"]["stage"]),
-                         ("request_error", "stage1"))
-        self.assertIsNone(first["responses"]["stage1"])
-        self.assertEqual(len(first_request_failure.histories), 1)
-        invalid = FakeClient(['{"has_skill":true,"annotated_sentence":"Use <skill>SQL</skill>"}',
-                              '{"helpfulness":[]}', '{}'])
+        invalid = FakeClient(['{"helpfulness":[]}', '{}'])
         result = run_conversation(invalid, prompt, generation)
         self.assertEqual((result["status"], result["error"]["stage"]),
                          ("format_error", "stage2"))
         self.assertEqual(result["responses"]["stage2"]["content"], '{"helpfulness":[]}')
         self.assertIsNone(result["prediction"])
         self.assertIsNone(result["stage3_prompt"])
-        self.assertEqual(len(invalid.histories), 2)
-        failing = FakeClient(['{"has_skill":true,"annotated_sentence":"Use <skill>SQL</skill>"}'], fail_at=2)
+        self.assertEqual(len(invalid.histories), 1)
+        failing = FakeClient([], fail_at=1)
         result = run_conversation(failing, prompt, generation)
         self.assertEqual((result["status"], result["error"]["stage"]),
                          ("request_error", "stage2"))
@@ -856,10 +828,9 @@ class HelpfulnessConversationTests(unittest.TestCase):
         self.assertIsNone(result["prediction"])
         self.assertIsNone(result["stage3_prompt"])
         stage3_failure = FakeClient([
-            '{"has_skill":true,"annotated_sentence":"Use <skill>SQL</skill>"}',
             '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
             '{"example_id":2,"score":2,"reason":"Other"}]}',
-        ], fail_at=3)
+        ], fail_at=2)
         result = run_conversation(stage3_failure, prompt, generation)
         self.assertEqual((result["status"], result["error"]["stage"]),
                          ("request_error", "stage3"))
@@ -875,9 +846,9 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 "neighbors": 50, "examples": 16, "ranking_rule": "exact_votes"
             }, sources=paths)
             argv = ["--run-id", "fake", "--test-set", str(paths["query_input"]),
+                    "--query-decisions", str(publish_targets(paths["query_input"])),
                     "--retrieval-input", str(snapshot_root)]
-            bad = FakeClient(['{"has_skill":true,"skills":["SQL"]}',
-                              '{"helpfulness":[]}', '{}'])
+            bad = FakeClient(['{"helpfulness":[]}', '{}'])
             with patch.object(helpful_runner, "PROJECT_ROOT", root), patch.dict(
                 "os.environ", {"DASHSCOPE_API_KEY": "fake",
                                "DASHSCOPE_BASE_URL": "https://example.invalid"}
@@ -889,7 +860,6 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 self.assertIsNone(read_jsonl(run_root / "prompts.jsonl")[0]
                                   ["prompts"]["stage3"])
                 good = FakeClient([
-                    '{"has_skill":true,"skills":["SQL"]}',
                     '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
                     '{"example_id":2,"score":2,"reason":"Other"}]}',
                     '{"annotated_sentence":"Use <skill>SQL</skill>"}',
@@ -897,14 +867,14 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 second = helpful_runner.run(helpful_runner.parse_args([*argv, "--resume"]),
                                             client_factory=lambda **_: good)
             self.assertEqual(second["statuses"], {"complete": 1})
-            self.assertEqual(good.call_parameters, [(0.0, 4096)] * 3)
+            self.assertEqual(good.call_parameters, [(0.0, 4096)] * 2)
             self.assertEqual(len(read_jsonl(run_root / "attempts.jsonl")), 2)
             template = load_json(run_root / "prompts/records.json")[0]
             actual_prompt = read_jsonl(run_root / "prompts.jsonl")[0]["prompts"]["stage3"]
             self.assertEqual(template["prompts"]["stage3"], actual_prompt)
             self.assertNotIn("Pseudo-label:", actual_prompt)
             self.assertNotIn("<score from Stage 2>", actual_prompt)
-            self.assertEqual(actual_prompt, good.histories[2][4]["content"])
+            self.assertEqual(actual_prompt, good.histories[1][2]["content"])
             process = read_jsonl(run_root / "process.jsonl")[0]
             self.assertEqual(process["example_id_map"], [
                 {"example_id": 1, "demo_idx": 1}, {"example_id": 2, "demo_idx": 2}
@@ -915,42 +885,25 @@ class HelpfulnessConversationTests(unittest.TestCase):
                              {"has_skill": True,
                               "spans": [{"text": "SQL", "start": 4, "end": 7}]})
             self.assertEqual(load_json(run_root / "summary.json")["usage_all_attempts"]
-                             ["total_tokens"], 25)
+                             ["total_tokens"], 15)
 
-    def test_runner_persists_soft_stage1_error_and_final_stage3_prediction(self) -> None:
+    def test_unmatched_queries_require_their_own_decisions(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             paths = SharedRetrievalTests().make_fixture(root)
             inputs = retrieval_core.load_inputs(paths)
-            snapshot_root = root / "output/demo_retrieval/shared"
+            snapshot_root = root / "shared"
             snapshot.save_snapshot(snapshot_root, inputs, parameters={
                 "neighbors": 50, "examples": 16, "ranking_rule": "exact_votes"
             }, sources=paths)
-            argv = ["--run-id", "soft-stage1", "--test-set", str(paths["query_input"]),
+            argv = ["--run-id", "missing", "--test-set", str(paths["query_input"]),
                     "--retrieval-input", str(snapshot_root)]
-            client = FakeClient([
-                '{"has_skill":true,"skills":[]}',
-                '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
-                '{"example_id":2,"score":2,"reason":"Other"}]}',
-                '{"annotated_sentence":"Use <skill>SQL</skill>"}',
-            ])
-            with patch.object(helpful_runner, "PROJECT_ROOT", root), patch.dict(
-                "os.environ", {"DASHSCOPE_API_KEY": "fake",
-                               "DASHSCOPE_BASE_URL": "https://example.invalid"}
+            with patch.object(helpful_runner, "PROJECT_ROOT", root), patch.object(
+                helpful_runner, "require_credentials", side_effect=AssertionError("no requests")
             ):
-                result = helpful_runner.run(helpful_runner.parse_args(argv),
-                                            client_factory=lambda **_: client)
-            self.assertEqual(result["statuses"], {"complete": 1})
-            run_root = root / "output/helpfulness_inference/soft-stage1"
-            process = read_jsonl(run_root / "process.jsonl")[0]
-            self.assertEqual(process["parsed"]["stage1"]["validation_status"], "invalid")
-            self.assertIn('"skills":[]', process["responses"]["stage1"]["content"])
-            prediction = read_jsonl(run_root / "predictions.jsonl")[0]
-            self.assertEqual(prediction, {
-                "idx": 1, "sentence": "Use SQL",
-                "prediction": {"has_skill": True,
-                               "spans": [{"text": "SQL", "start": 4, "end": 7}]},
-            })
+                with self.assertRaisesRegex(ValueError, "--query-decisions"):
+                    helpful_runner.run(helpful_runner.parse_args(argv))
+            self.assertFalse((root / "output/helpfulness_inference/missing").exists())
 
     def test_completed_resume_does_not_render_stage3(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -962,9 +915,9 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 "neighbors": 50, "examples": 16, "ranking_rule": "exact_votes"
             }, sources=paths)
             argv = ["--run-id", "legacy", "--test-set", str(paths["query_input"]),
+                    "--query-decisions", str(publish_targets(paths["query_input"])),
                     "--retrieval-input", str(snapshot_root)]
             client = FakeClient([
-                '{"has_skill":true,"skills":["SQL"]}',
                 '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
                 '{"example_id":2,"score":2,"reason":"Other"}]}',
                 '{"annotated_sentence":"Use <skill>SQL</skill>"}',
@@ -994,9 +947,9 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 "neighbors": 50, "examples": 16, "ranking_rule": "exact_votes"
             }, sources=paths)
             base = ["--run-id", "tokens", "--test-set", str(paths["query_input"]),
+                    "--query-decisions", str(publish_targets(paths["query_input"])),
                     "--retrieval-input", str(snapshot_root)]
             client = FakeClient([
-                '{"has_skill":true,"skills":["SQL"]}',
                 '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
                 '{"example_id":2,"score":2,"reason":"Other"}]}',
                 '{"annotated_sentence":"Use <skill>SQL</skill>"}',
@@ -1010,7 +963,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
                     client_factory=lambda **_: client,
                 )
                 self.assertEqual(result["statuses"], {"complete": 1})
-                self.assertEqual(client.call_parameters, [(0.0, 2048)] * 3)
+                self.assertEqual(client.call_parameters, [(0.0, 2048)] * 2)
                 resumed = helpful_runner.run(helpful_runner.parse_args(["--run-id", "tokens", "--resume"]))
                 self.assertEqual(resumed["statuses"], {"complete": 1})
                 with self.assertRaisesRegex(ValueError, "settings differ"):
@@ -1027,7 +980,6 @@ class HelpfulnessConversationTests(unittest.TestCase):
             shutil.copyfile(paths["decisions"], initial_decisions)
             publish_decisions(initial_decisions, completed_at="2025-01-01T00:00:00Z")
             client = FakeClient([
-                '{"has_skill":true,"skills":["SQL"]}',
                 '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
                 '{"example_id":2,"score":2,"reason":"Other"}]}',
                 '{"annotated_sentence":"Use <skill>SQL</skill>"}',
@@ -1039,6 +991,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 first = helpful_runner.run(
                     helpful_runner.parse_args([
                         "--run-id", "fixed-dec",
+                        "--query-decisions", str(publish_targets(paths["query_input"])),
                         "--example-set", str(paths["demo_input"]),
                         "--test-set", str(paths["query_input"]),
                         "--decisions", str(initial_decisions),
@@ -1053,7 +1006,6 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 shutil.copyfile(paths["decisions"], newer_decisions)
                 publish_decisions(newer_decisions, completed_at="2099-01-01T00:00:00Z")
                 retry = FakeClient([
-                    '{"has_skill":true,"skills":["SQL"]}',
                     '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
                     '{"example_id":2,"score":2,"reason":"Other"}]}',
                     '{"annotated_sentence":"Use <skill>SQL</skill>"}',
@@ -1081,6 +1033,16 @@ class HelpfulnessConversationTests(unittest.TestCase):
                     parsed = parser(json.loads(proc.stdout)[1:])
                     self.assertTrue(parsed.resume)
                     self.assertIsNone(parsed.query_input)
+                    proc = subprocess.run(
+                        [shell, "-NoProfile", "-NonInteractive", "-File", str(script),
+                         "-RunId", "test", "-TestSet", "queries", "-RetrievalInput", "snapshot",
+                         "-QueryDecisions", "targets/selected/decisions.jsonl",
+                         *(["-TrfInput", "words", "-TrfEmbeddings", "vectors"] if parser is trf_runner.parse_args else []),
+                         "-PythonExecutable", str(capture)],
+                        capture_output=True, text=True, check=True,
+                    )
+                    parsed = parser(json.loads(proc.stdout)[1:])
+                    self.assertEqual(parsed.query_decisions, "targets/selected/decisions.jsonl")
                     bad = subprocess.run(
                         [shell, "-NoProfile", "-NonInteractive", "-File", str(script),
                          "-RunId", "resumed-only", "-Resume", "-Workers", "1.5",

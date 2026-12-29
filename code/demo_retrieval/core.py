@@ -7,9 +7,11 @@ import pickle
 from pathlib import Path
 from typing import Any
 
-from self_annotator.records import annotation_source
+from self_annotator.records import annotation_source, check_artifact
+from self_annotator.consensus import annotation_sample
+from common.consensus import aggregate_consensus, canonical_prediction
 from common.consensus.config import consensus_scope
-from common.io_utils import load_json
+from common.io_utils import load_json, read_jsonl, require
 from demo_retrieval.ranking import RANKING_RULES, load_span_scores, rank_examples, score_decision
 
 
@@ -108,6 +110,94 @@ def validate_pseudo_annotation(
     return {"has_skill": expected, "spans": spans}
 
 
+def validate_query_decision(query, decision):
+    """A target's own decision is independent of the ranked example pool."""
+    idx = query["idx"]
+    if not isinstance(decision, dict) or not {"status", "spans"} <= decision.keys():
+        raise ValueError(f"Missing or invalid query decision idx={idx}. Supply --query-decisions.")
+    status, spans = decision["status"], decision["spans"]
+    fields = {"status", "spans"}
+    if status == "unsolved":
+        fields.update(("samples", "existence_positive"))
+        samples = decision.get("samples")
+        require(isinstance(samples, list) and len(samples) == 5
+                and sum(item is not None for item in samples) >= 3
+                and type(decision.get("existence_positive")) is bool,
+                f"Missing five sample results for idx={idx}. Rebuild the retrieval snapshot.")
+        for item in samples:
+            if item is not None:
+                require(canonical_prediction(query["sentence"], item) == item,
+                        f"Invalid sample evidence idx={idx}")
+    require(set(decision) == fields, f"Invalid query decision fields idx={idx}")
+    if status in ("unsolved", "abstained"):
+        if spans != []:
+            raise ValueError(f"Unresolved query decision idx={idx} cannot contain accepted spans")
+    else:
+        expected = validate_pseudo_annotation(query["sentence"], status, spans, idx=idx)
+        if spans != expected["spans"]:
+            raise ValueError(f"Invalid query decision span order or fields idx={idx}")
+    return decision
+
+
+def _verified_samples(path, manifest, targets):
+    """Read only parsed, published annotations. Never put raw replies or failures in prompts."""
+    parsed = path.parent.parent / "parsed/samples.jsonl"
+    check_artifact(parsed, manifest["parsed_sha256"])
+    grouped = {idx: {} for idx in targets}
+    for row in read_jsonl(parsed):
+        idx, pos = row.get("idx"), row.get("sample_index")
+        if idx not in targets:
+            continue
+        require(type(idx) is int and type(pos) is int and 0 <= pos < 5 and pos not in grouped[idx]
+                and row.get("sentence") == targets[idx]["sentence"],
+                f"Invalid parsed sample identity idx={idx}")
+        grouped[idx][pos] = annotation_sample(row, targets[idx]["sentence"])
+    for idx, slots in grouped.items():
+        require(len(slots) == 5, f"Expected five sample positions for idx={idx}")
+    return {idx: [slots[i] for i in range(5)] for idx, slots in grouped.items()}
+
+
+def query_decisions(queries, rows, path, manifest, *, require_five=False):
+    """Bind unresolved targets to their evidence. A deferred target needs five valid answers."""
+    by_idx = {row["idx"]: row for row in rows}
+    matched = {q["idx"]: q for q in queries if q["idx"] in by_idx
+               and by_idx[q["idx"]]["sentence"] == q["sentence"]}
+    targets = {i: q for i, q in matched.items() if by_idx[i]["status"] == "unsolved"
+               or (require_five and by_idx[i]["status"] != "abstained")}
+    evidence = _verified_samples(path, manifest, targets) if targets else {}
+    result = {}
+    for query in queries:
+        idx = query["idx"]
+        row = by_idx.get(idx)
+        if idx not in matched:
+            if require_five and row is not None:
+                raise ValueError(f"Updated annotation sentence differs idx={idx}")
+            result[idx] = None
+            continue
+        status = row.get("status")
+        spans = row.get("accepted_span_details", [])
+        if status in ("accepted", "negative"):
+            spans = validate_pseudo_annotation(query["sentence"], status, spans, idx=idx)["spans"]
+        decision = {"status": status, "spans": spans}
+        if idx in evidence:
+            samples = evidence[idx]
+            if require_five and any(s.error is not None for s in samples):
+                result[idx] = None
+                continue
+            actual = aggregate_consensus(idx=idx, sentence=query["sentence"], samples=samples,
+                                         total_samples=5, config=manifest["settings"]["aggregation"])
+            require(actual.status == status, f"Decision differs from parsed samples idx={idx}")
+            if status == "unsolved":
+                decision.update(samples=[s.prediction for s in samples],
+                                existence_positive=actual.existence_consensus["outcome"] == "positive")
+            else:
+                expected = validate_pseudo_annotation(query["sentence"], status,
+                                                      actual.accepted_span_details, idx=idx)
+                require(spans == expected["spans"], f"Decision spans differ from samples idx={idx}")
+        result[idx] = validate_query_decision(query, decision)
+    return result
+
+
 def load_decisions(
     rows: list[dict[str, Any]], demos: list[dict[str, Any]], *, ranking_rule: str = "exact_votes",
 ) -> dict[int, dict[str, Any]]:
@@ -150,7 +240,6 @@ def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") ->
                 f"Query idx={query['idx']} contains a reserved Skill tag in its source sentence"
             )
     from common.provenance import annotation_origin, check_dataset
-    from self_annotator.records import check_artifact
     manifest, rows = annotation_source(paths["decisions"])
     origin = annotation_origin(manifest)
     check_dataset(origin, paths["demo_input"], demos)
@@ -180,6 +269,7 @@ def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") ->
     ]
     return {
         "annotation": origin, "demos": eligible, "queries": queries, "demo_vectors": demo_vectors,
+        "query_decisions": query_decisions(queries, rows, paths["decisions"], manifest),
         "query_vectors": query_vectors, "same_dataset": demos == queries,
         "dimension": dimension,
     }

@@ -14,7 +14,7 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header, publish_results, use_legacy_prompt_header
+from tests.run_fixtures import header, inference_source, publish_results
 from common.run_contract import RUN_SCHEMA, bind_checkpoint, checked_checkpoint, inference_inputs
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, sha256_json
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction
@@ -40,6 +40,7 @@ def make_sources(root, count=1):
     for branch_index, branch in enumerate(BRANCHES):
         directory = root / branch
         settings = {
+            **inference_source(branch),
             "model": {"name": branch + "-model", "enable_thinking": False, "structured_output": True},
             "generation": {"temperature": branch_index * .5, "max_tokens": 1024 + branch_index,
                            "timeout_seconds": 120., "max_retries": 2},
@@ -49,6 +50,8 @@ def make_sources(root, count=1):
         for idx in range(1, count + 1):
             prompts = {f"stage{i}": f"PRIVATE {branch} idx={idx} actual-stage{i}" for i in (1, 2, 3)}
             raw = {f"stage{i}": {"content": f"PRIVATE {branch} response{i}"} for i in (1, 2)}
+            raw["stage1"].update(source="adjudication" if branch == "trf" else "shared_adjudication",
+                                 decision_status="unsolved")
             raw["stage3"] = {"content": ANSWERS[branch_index]}
             rows["predictions"].append({"idx": idx, "sentence": SENTENCE,
                                         "prediction": prediction(ANSWERS[branch_index])})
@@ -254,13 +257,16 @@ def test_private_prefix_and_latest_frozen_pair_only(setup, monkeypatch, rounds):
             assert "\t\t" not in workspace
             task = messages[7]["content"]
             assert task == source["task"] == clients[branch].messages[0][7]["content"]
-            assert f"You are the {names[branch]} branch." in task
+            assert task.startswith(f"You are the {names[branch]} expert.\n\n")
             assert task.endswith(f"Target sentence: {json.dumps(SENTENCE)}")
             assert all(text in task for text in (
-                "missed by both branches", "only by the other branch", "only by your branch",
-                "different span boundaries", "Where both predictions agree", "differs from both",
-                "Do not change your answer merely to agree", "exactly one field: annotated_sentence",
+                "your own expert perspective", "the other expert's previous prediction as a reference",
+                "in your own previous prediction", "your own analysis justify a change",
+                "Otherwise, retain it", "not required to reach agreement",
+                "exactly one field: annotated_sentence",
             ))
+        trf_task, helpfulness_task = (clients[b].messages[i][-1]["content"] for b in BRANCHES)
+        assert trf_task.replace("TRF", "Helpfulness", 1) == helpfulness_task
         previous = {branch: steps[i][branch]["prediction"] for branch in BRANCHES}
     for i, branch in enumerate(BRANCHES):
         assert all(parameters == {"temperature": i * .5, "max_tokens": 1024 + i}
@@ -773,13 +779,10 @@ def test_malformed_usage_retries_only_failed_branch(setup, bad):
 
 
 @pytest.mark.parametrize("branch", BRANCHES)
-@pytest.mark.parametrize("legacy", [False, True])
-def test_retry_uses_saved_user_text_and_task_without_comparison(setup, branch, legacy):
+def test_retry_uses_saved_user_text_and_task_without_comparison(setup, branch):
     roots, clients, factory, _ = setup
     clients[branch].actions[1] = RuntimeError("retry")
     root = root_of(runner.run(args(roots), client_factory=factory))
-    if legacy:
-        use_legacy_prompt_header(root)
     path = root / "input_snapshot.json"
     snapshot = load_json(path)
     source = snapshot["records"][0]["branches"][branch]
@@ -792,3 +795,22 @@ def test_retry_uses_saved_user_text_and_task_without_comparison(setup, branch, l
     assert retry[-2] == first[-2]
     assert retry[-1]["content"] == source["task"]
     assert load_json(path) == snapshot
+
+
+@pytest.mark.parametrize("field", ["prompts_sha256", "template_sha256", "prompt_schema"])
+def test_resume_rejects_retired_metadata_and_unmarked_sources(setup, field):
+    roots, clients, factory, _ = setup
+    clients["trf"].actions[1] = RuntimeError("retry")
+    root = root_of(runner.run(args(roots), client_factory=factory))
+    path = root / "manifest.json"
+    manifest = load_json(path)
+    if field == "prompt_schema":
+        manifest["sources"]["helpfulness"].pop(field)
+    else:
+        manifest[field] = "a" * 64
+    atomic_write_json(path, manifest)
+    before = {f.name: f.read_bytes() for f in root.iterdir() if f.is_file()}
+    with pytest.raises(ValueError, match="Incompatible bidirectional"):
+        runner.run(args(None, "--resume"), client_factory=factory)
+    assert all(len(client.messages) == 1 for client in clients.values())
+    assert before == {f.name: f.read_bytes() for f in root.iterdir() if f.is_file()}

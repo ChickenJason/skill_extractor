@@ -1,10 +1,11 @@
-"""Continue saved Helpfulness conversations with complete three-stage reflection rounds."""
+"""Reassess Helpfulness evidence and Skill spans from a saved baseline."""
 
 from pathlib import Path
 
 from common.skill_spans import PARSER_VERSION
+from common.inference_conversation import baseline_history
 from common.run_contract import (
-    RUN_SCHEMA, STAGES, check_interaction_inputs, checkpoint_identity,
+    REVISION_CHECKPOINT, RUN_SCHEMA, check_interaction_inputs, checkpoint_identity,
     interaction_input_digest, published_result, read_baseline, require_run,
 )
 from common.io_utils import atomic_write_json, load_json, require, required_jsonl, resolve_project_path
@@ -13,9 +14,9 @@ from common.qwen_runtime import (
 )
 from common.reflection_checkpoints import publish_groups
 from common.reflection_executor import execute_reflections
+from common.revision_runner import resolve_workspace_settings, revision_preview, validate_workspace_snapshot
 from helpfulness_interaction.reflection import (
-    GROUP, ReflectionState, freeze_prompts,
-    load_states, run_reflection_step,
+    GROUP, freeze_prompts, load_states, prepare_states, run_reflection_step,
 )
 from common.reflection_render import empty_usage
 from common.reflection_state import validate_reflection_metadata
@@ -40,13 +41,7 @@ def source_records(source, limit, rounds, manifest):
         history, examples = [], []
         if eligible and rounds:
             require(idx in prompts and idx in process, f"Missing original conversation idx={idx}")
-            for stage in STAGES:
-                user = prompts[idx]["prompts"][stage]
-                answer = process[idx]["responses"][stage]["content"]
-                require(isinstance(user, str) and user and isinstance(answer, str),
-                        f"Missing original Helpfulness conversation idx={idx} {stage}")
-                history.extend([{"role": "user", "content": user},
-                                {"role": "assistant", "content": answer}])
+            history = baseline_history(prompts[idx]["prompts"], process[idx]["responses"])
             for number, demo in enumerate(process[idx]["retrieval"]["demonstrations"], 1):
                 text = demo["sentence"]
                 skills = [span["text"] for span in demo["pseudo_annotation"]["spans"]]
@@ -56,6 +51,8 @@ def source_records(source, limit, rounds, manifest):
                 examples.append({"example_id": number, "sentence": text, "skills": skills})
         record = {"idx": idx, "sentence": sentence, "eligible": eligible,
                   "baseline_prediction": query["prediction"], "history": history, "examples": examples}
+        if history:
+            record["initial_annotation"] = process[idx]["responses"]["stage1"]["content"]
         freeze_prompts(record, rounds)
         records.append(record)
     return records
@@ -71,8 +68,10 @@ def prepare(args, project_root, preview, saved_manifest=None):
         validate_reflection_metadata(manifest)
         settings = manifest["settings"]
         validate_settings(settings)
-        require(settings["variant"] == "self_reflection" and settings["scope"] == "all",
-                "Invalid Helpfulness reflection settings")
+        # v4 checks the variant, scope and group together in require_run_header.
+        if manifest["reflection_version"] != REVISION_CHECKPOINT:
+            require(settings.get("variant") == "self_reflection" and settings.get("scope") == "all",
+                    "Invalid Helpfulness reflection settings")
         check_resume_request(args, settings, "scope", "reflection_rounds")
         require(args.helpfulness_run is None or str(resolve_project_path(
             project_root, args.helpfulness_run
@@ -82,9 +81,11 @@ def prepare(args, project_root, preview, saved_manifest=None):
             require_resume_provider(
                 manifest, settings["model"], read_baseline(source_manifest.parent, "helpfulness"),
             )
-        records = load_json(root / "input_snapshot.json")["records"]
+        snapshot = load_json(root / "input_snapshot.json")
+        pack = validate_workspace_snapshot(args, settings, snapshot)
+        records = snapshot["records"]
         check_interaction_inputs(manifest, records)
-        states = load_states(root, records, settings["reflection_rounds"], manifest)
+        states = load_states(root, records, settings["reflection_rounds"], manifest, revision_pack=pack)
         publish_groups(root, {GROUP: states}, manifest, recovering=True)
         return root, manifest, states
     if root.exists():
@@ -100,19 +101,25 @@ def prepare(args, project_root, preview, saved_manifest=None):
     records = source_records(source, args.limit, rounds, source_manifest)
     settings = {"variant": "self_reflection", "scope": "all", "limit": args.limit,
                 "reflection_rounds": rounds, "model": model, "generation": generation}
+    snapshot = {"records": records}
+    version = resolve_workspace_settings(args, settings, snapshot)
+    pack = validate_workspace_snapshot(args, settings, snapshot)
     manifest = {
         "branch": "helpfulness", "mode": "self_reflection", "run_id": args.run_id,
+        "reflection_version": version,
         "schema_version": RUN_SCHEMA, "parser_version": PARSER_VERSION,
         "input_sha256": interaction_input_digest(records),
         "settings": settings, "sources": {"helpfulness": {"path": str(source)}},
         "status": "preview" if preview else "prepared",
         "usage_all_attempts": empty_usage(), "usage_requests": [],
     }
-    states = {r["idx"]: ReflectionState(r, rounds) for r in records}
+    if version == REVISION_CHECKPOINT:
+        manifest["groups"] = [GROUP]
+    states = prepare_states(records, rounds, manifest, revision_pack=pack)
     apply_resolved_provider(manifest, model, source_manifest)
     manifest["config_sha256"] = checkpoint_identity(manifest)
     root.mkdir(parents=True, exist_ok=False)
-    atomic_write_json(root / "input_snapshot.json", {"records": records})
+    atomic_write_json(root / "input_snapshot.json", snapshot)
     publish_groups(root, {GROUP: states}, manifest)
     return root, manifest, states
 
@@ -120,7 +127,7 @@ def prepare(args, project_root, preview, saved_manifest=None):
 def run(args, *, project_root, client_factory=None, progress=None, preview=False, saved_manifest=None):
     root, manifest, states = prepare(args, project_root, preview, saved_manifest)
     if preview:
-        return {"preview_root": str(root), "status": "preview"}
+        return {"preview_root": str(root), "status": "preview", **revision_preview(manifest, {GROUP: states})}
     if progress:
         progress(f"Helpfulness reflection: queries={len(states)}, "
                  f"rounds={manifest['settings']['reflection_rounds']}; output={root}")

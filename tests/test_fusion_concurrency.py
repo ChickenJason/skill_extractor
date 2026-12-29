@@ -15,7 +15,7 @@ from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, re
 from common.qwen_client import QwenRequestError
 from common.skill_spans import PARSER_VERSION
 from fusion_agent import checkpoints, executor, runner
-from tests.run_fixtures import comparable_bytes, header, publish_results
+from tests.run_fixtures import comparable_bytes, header, inference_source, publish_results
 
 
 def sources(project, count=6, skip=()):
@@ -25,6 +25,7 @@ def sources(project, count=6, skip=()):
         atomic_write_json(path / "manifest.json", {
             **header(branch=branch),
             "settings": {
+                **inference_source(branch),
                 "model": {"name": branch, "enable_thinking": False, "structured_output": True},
                 "generation": {"temperature": .5, "max_tokens": 100, "timeout_seconds": 5,
                                "max_retries": 3},

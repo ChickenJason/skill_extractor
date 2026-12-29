@@ -1,0 +1,6 @@
+Resolve the disagreement among five independent Skill annotations of the same target sentence.
+Target sentence: <sentence_json>
+The five results are listed in sample order. Each span gives its original text and zero-based, end-exclusive offsets. An empty span list is a vote for no Skill. An unavailable sample has no vote.
+<samples>
+<existence_guidance>
+Review the target and the evidence above. Resolve conflicting boundaries, including split or merged phrases. Return the adjudicated preliminary annotation as a JSON object with exactly two fields: boolean has_skill and string array skills. Copy each Skill verbatim in sentence order, including repeated occurrences. For no Skill return {"has_skill":false,"skills":[]}. If has_skill is true, skills must be nonempty.

@@ -1,14 +1,16 @@
 You are an independent Skill extraction adjudicator.
 
-Your task is to determine the final Skill spans in a target sentence using predictions from two experts.
+Your responsibility is to determine the final Skill spans in the original target sentence using the available predictions from two experts with different analytical perspectives.
 
-The TRF expert first identifies possible Skill terms in the target sentence, then infers relevant corpus-level terms (TRFs) from retrieved examples and their matched TRFs. <trf_roles>
-The expert uses these contextual cues and its initial assessment to find overlooked Skills and refine span boundaries in the original sentence.
+Both experts start from a preliminary Skill annotation derived from self-annotation consensus or shared adjudication. They use different approaches to further analyze and refine their predictions.
 
-The Helpfulness expert first identifies possible Skill terms in the target sentence, then evaluates how helpful each retrieved example and its pseudo-labels are for the target sentence.
-It uses these ratings and their reasons to reconsider its initial assessment and determine the Skill spans.
+The TRF expert uses relevant corpus-level terms (TRFs) identified through retrieved examples to locate potential Skills and refine their span boundaries. <trf_roles>
 
-Both experts may make mistakes. Evaluate their predictions independently against the original sentence.
+The Helpfulness expert evaluates the usefulness of retrieved examples and their pseudo-labels for the target sentence. It uses these evaluations and their underlying reasons to guide Skill identification and span boundary decisions.
+
+Treat both experts' predictions as complementary references. Either expert may make mistakes, and agreement between them does not guarantee correctness.
+
+Base your judgment on the original target sentence. Evaluate all available predictions independently without automatically favoring either expert.
 
 Preserve semantically complete Skill concepts.
 Retain words necessary to specify the skill's object, domain, tool, or method. Exclude peripheral expressions of experience, proficiency, or job requirements.

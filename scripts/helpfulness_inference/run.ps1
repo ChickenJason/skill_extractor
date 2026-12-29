@@ -3,6 +3,7 @@ param(
     [string]$ExampleSet,
     [string]$TestSet,
     [string]$Decisions,
+    [string]$QueryDecisions,
     [string]$RetrievalInput,
     [string]$DemoEmbeddings,
     [string]$QueryEmbeddings,
@@ -35,6 +36,7 @@ $env:PYTHONDONTWRITEBYTECODE = "1"
 $Cli = @("--run-id", $RunId)
 if ($TestSet) { $Cli += @("--test-set", $TestSet) }
 $OptionalPaths = @{
+    "query-decisions" = $QueryDecisions
     "example-set" = $ExampleSet
     "decisions" = $Decisions
     "retrieval-input" = $RetrievalInput

@@ -14,6 +14,8 @@ if str(CODE_ROOT) not in sys.path:
 
 from tests.run_fixtures import header, publish_results, inference_source
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
+from common.initial_assessment import consensus_answer
+from demo_retrieval.ranking import ranking_metadata
 from common.qwen_client import QwenRequestError
 from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction
 from helpfulness_inference.core import build_prompts as helpful_prompts
@@ -37,8 +39,7 @@ def span(sentence, start, end):
 
 def source_fixture(root):
     """5 common valid (3 disagree), plus one failure in each branch."""
-    parameters = {"neighbors": 50, "examples": 16, "ranking_rule": "span_f1",
-                  "ranking_version": "skill-trf-ranking-v2", "tie_break": "score_desc, similarity_desc, idx_asc"}
+    parameters = {"neighbors": 50, "examples": 16, "ranking_rule": "span_f1", **ranking_metadata("span_f1")}
     demos = []
     for idx, sentence, spans in [(200, "SQL and SQL", [span("SQL and SQL", 0, 3), span("SQL and SQL", 8, 11)]),
                                   (201, "Nothing required .", [])]:
@@ -59,11 +60,12 @@ def source_fixture(root):
                     demo["trfs"] = [{"word": "skills", "similarity": .8}]
             evidence = {"nearest": selected, "demonstrations": selected}
             query = {"idx": idx, "sentence": sentence}
+            target = {**query, "query_decision": {"status": "negative", "spans": []}}
             if branch == "trf":
-                prompts = trf_prompts(query, evidence)
+                prompts = trf_prompts(target, evidence)
                 mapping = None
             else:
-                built = helpful_prompts(query, evidence)
+                built = helpful_prompts(target, evidence)
                 prompts, mapping = built["prompts"], built["example_id_map"]
             if idx in (1, 2):
                 spans = [span(sentence, 4, 7)]
@@ -78,10 +80,11 @@ def source_fixture(root):
             prediction, audit = parse_response_with_reconstruction("stage3", tagged(sentence, spans), sentence)
             ratings = {"helpfulness": [{"example_id": i, "score": 4, "reason": f"Peer reason {i}."}
                                         for i in range(1, len(selected) + 1)]}
-            responses = {"stage1": raw('{"has_skill":false,"skills":[]}'),
+            responses = {"stage1": consensus_answer(target),
                          "stage2": raw(json.dumps(ratings) if branch == "helpfulness" else '{"trfs":["skills"]}'),
                          "stage3": raw(tagged(sentence, spans))}
-            parsed = {"stage1": None, "stage2": ratings if branch == "helpfulness" else None,
+            parsed = {"stage1": {"has_skill": False, "skills": [], "validation_status": "valid"},
+                      "stage2": ratings if branch == "helpfulness" else None,
                       "stage3": {**prediction, "reconstruction": audit}}
             status, error = "complete", None
             if branch == "trf" and idx == 6:
@@ -99,7 +102,7 @@ def source_fixture(root):
             statuses.append({"idx": idx, "status": status, "error": error})
             processes.append({"idx": idx, "retrieval": evidence,
                               "responses": responses, "parsed": parsed, "example_id_map": mapping})
-            snapshots.append({**query, "retrieval": evidence, "prompts": prompts})
+            snapshots.append({**target, "retrieval": evidence, "prompts": prompts})
             prompt_rows.append({"idx": idx, "prompts": prompts})
         settings = {**inference_source(branch), "retrieval": parameters, "model": {"name": "fixture-qwen", "enable_thinking": False, "structured_output": True},
                     "generation": {"temperature": 0., "max_tokens": 1024, "timeout_seconds": 120., "max_retries": 5}}
@@ -142,7 +145,6 @@ def track_reflection_calls(monkeypatch, reflection, stage2_parser):
 
         monkeypatch.setattr(module, name, counted)
 
-    track(reflection_state, "_stage1_payload", "stage1")
     track(reflection, stage2_parser, "stage2")
     track(reflection_state, "_stage3_payload", "saved_stage3")
     track(AskQwen_interaction, "parse_stage3_with_annotation", "stage3")
@@ -151,8 +153,8 @@ def track_reflection_calls(monkeypatch, reflection, stage2_parser):
 
 
 def extract_workspace_stage3(messages):
-    if len(messages) > 5:
-        return messages[5]["content"]
+    if len(messages) in (5, 7):
+        return messages[-2]["content"]
     if len(messages) > 1:
         for line in messages[1]["content"].splitlines():
             if line.startswith("stage3:"):
@@ -176,7 +178,7 @@ def remember_workspace_stage3(messages, cache):
 def workspace_stage3_reply(messages, cache=None):
     remember_workspace_stage3(messages, cache)
     current = extract_workspace_stage3(messages)
-    if len(messages) > 5:
+    if len(messages) in (5, 7):
         return current
     if cache is not None and messages[0]["content"] in cache:
         return cache[messages[0]["content"]]
@@ -198,8 +200,6 @@ def rendered_reflection_stage(messages):
         return 1
     if "exactly annotated_sentence" in task or "recheck missing" in task:
         return 2
-    if "Reassess possible Skill terms" in task:
-        return 0
     raise KeyError("unrecognized reflection stage task")
 
 
@@ -220,8 +220,6 @@ class Client:
             return raw(action)
         if len(messages) == 3:
             stage = rendered_reflection_stage(messages)
-            if stage == 0:
-                return raw('{"has_skill":true,"skills":["SQL"]}')
             if stage == 1:
                 return raw('{"trfs":["analysis"]}')
         return raw(workspace_stage3_reply(messages, self._baseline_stage3))
@@ -235,7 +233,7 @@ def test_six_independent_groups_and_scope_only_scheduling(fixture):
     assert result["cohort"]["D"] == 3
     assert result["cohort"]["disagreements"] == [2, 3, 4]
     assert result["cohort"]["planned_logical_calls"] == 16
-    assert len(client.messages) == 43
+    assert len(client.messages) == 34
     assert result["logical_calls_all_attempts"] == 16
     assert result["usage_all_attempts"]["total_tokens"] == 16 * 5
     assert all(p == {"temperature": 0., "max_tokens": 1024} for p in client.parameters)
@@ -248,7 +246,7 @@ def test_six_independent_groups_and_scope_only_scheduling(fixture):
             rows = read_jsonl(run_root / group / "checkpoints.jsonl")
             expected = 6 if group.endswith("_all") else 3
             assert sum(bool(r["responses"]) for r in rows) == expected
-            assert all(len(r["responses"]) == 3 for r in rows if r["status"] == "complete")
+            assert all(len(r["responses"]) == 2 for r in rows if r["status"] == "complete")
             for file in ("predictions", "statuses"):
                 assert [r["idx"] for r in read_jsonl(run_root / group / f"{file}.jsonl")] == list(range(1, 8))
             assert not (run_root / group / "attempts.jsonl").exists()
@@ -257,8 +255,8 @@ def test_six_independent_groups_and_scope_only_scheduling(fixture):
         attempts = read_jsonl(run_root / group / "attempts.jsonl")
         assert len(attempts) == expected
         for attempt in attempts:
-            assert len(attempt["messages"]) == 7
-            assert attempt["messages"][:6] == histories[attempt["idx"]]
+            assert len(attempt["messages"]) == 5
+            assert attempt["messages"][:-1] == histories[attempt["idx"]]
         for file in ("predictions", "statuses", "process", "prompts"):
             assert [r["idx"] for r in read_jsonl(run_root / group / f"{file}.jsonl")] == list(range(1, 8))
     for variant in ("evidence", "evidence_answer"):
@@ -269,9 +267,9 @@ def test_six_independent_groups_and_scope_only_scheduling(fixture):
     manifest = load_json(run_root / "manifest.json")
     assert manifest["status"] == "completed"
     usage = manifest["reflection_usage"]
-    assert usage["usage_all_attempts"]["total_tokens"] == 27 * 5
+    assert usage["usage_all_attempts"]["total_tokens"] == 18 * 5
     assert [r["group"] for r in usage["usage_requests"]] == (
-        ["self_reflection_all"] * 18 + ["self_reflection_disagree"] * 9
+        ["self_reflection_all"] * 12 + ["self_reflection_disagree"] * 6
     )
 
 
@@ -326,8 +324,9 @@ def test_trf_history_uses_snapshot_without_source_prompts_jsonl(fixture, prompt_
                         client_factory=lambda **_: client)
     assert result["statuses"] == {"complete": 1}
     assert len(client.messages) == 1
-    assert [m["content"] for m in client.messages[0][:6:2]] == [
-        saved[0]["prompts"][stage] for stage in sources.STAGES]
+    prompts = saved[0]["prompts"]
+    assert [m["content"] for m in client.messages[0][:-1:2]] == [
+        prompts["stage1"] + "\n\n" + prompts["stage2"], prompts["stage3"]]
     frozen = load_json(Path(result["run_root"]) / "input_snapshot.json")
     assert frozen["records"][0]["trf"]["prompts"] == saved[0]["prompts"]
 
@@ -362,7 +361,7 @@ def test_skip_failure_resume_frozen_sources_and_changed_spans(fixture):
     retry = Client()
     resumed = runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]), client_factory=lambda **_: retry)
     assert len(retry.messages) == 2
-    assert all(len(m) == 7 for m in retry.messages)
+    assert all(len(m) == 5 for m in retry.messages)
     assert resumed["logical_calls_all_attempts"] == 18
     assert resumed["format_errors_all_attempts"] == resumed["request_errors_all_attempts"] == 1
     assert "format_error" not in resumed["statuses"] and "request_error" not in resumed["statuses"]
@@ -409,6 +408,35 @@ def mutate_rows(path, callback):
     atomic_write_jsonl(path, rows)
     if path.name in {"predictions.jsonl", "statuses.jsonl", "process.jsonl"}:
         publish_results(path.parent)
+
+
+@pytest.mark.parametrize("rule,version", [("exact_votes", "v2"), ("span_f1", "v3"), ("span_jaccard", "v3")])
+def test_only_the_current_ranking_metadata_is_accepted(rule, version):
+    current = {"neighbors": 50, "examples": 16, "ranking_rule": rule, **ranking_metadata(rule)}
+    assert current["ranking_version"] == f"skill-trf-ranking-{version}"
+    assert sources.validate_parameters(current) == current
+    other = "span_f1" if rule == "exact_votes" else "exact_votes"
+    with pytest.raises(ValueError, match="unsupported retrieval"):
+        sources.validate_parameters({**current, **ranking_metadata(other)})
+
+
+@pytest.mark.parametrize("branch", ["trf", "helpfulness"])
+@pytest.mark.parametrize("damage", ["missing", "unknown", "wrong_status"])
+def test_reject_unmarked_or_conflicting_initial_responses(fixture, branch, damage):
+    _, roots = fixture
+
+    def damage_initial(rows):
+        initial = rows[0]["responses"]["stage1"]
+        if damage == "missing":
+            initial.pop("source")
+        elif damage == "unknown":
+            initial["source"] = "blind"
+        else:
+            initial["decision_status"] = "unsolved"
+
+    mutate_rows(roots[branch] / "process.jsonl", damage_initial)
+    with pytest.raises(ValueError, match="Stage 1 source"):
+        sources.freeze_sources(roots["trf"], roots["helpfulness"])
 
 
 def mark_source_pending(directory, indices):
@@ -591,7 +619,7 @@ def test_metadata_tolerance_and_limit(fixture):
     mutate_rows(roots["helpfulness"] / "process.jsonl", change)
     snapshot = sources.freeze_sources(roots["trf"], roots["helpfulness"], limit=1)
     assert len(snapshot["records"]) == 1 and snapshot["source_query_count"] == 7
-    assert core.cohort(snapshot["records"], core.groups())["planned_logical_calls"] == 5
+    assert core.cohort(snapshot["records"], core.groups())["planned_logical_calls"] == 4
 
 
 @pytest.mark.parametrize("branch", ["trf", "helpfulness"])
@@ -634,11 +662,11 @@ def test_source_responses_are_not_reparsed_during_run_or_resume(fixture):
     assert result["statuses"] == {"request_error": 1, "complete": 1}
     frozen = load_json(root / "input_snapshot.json")
     record = frozen["records"][0]
-    assert record["trf_history"][5]["content"] == "Original trf Stage 3 prose, not JSON."
+    assert record["trf_history"][-1]["content"] == "Original trf Stage 3 prose, not JSON."
     assert record["helpfulness"]["responses"]["stage2"]["content"] == "Original rating prose, not JSON."
     assert record["trf"]["parsed"]["stage3"] == {"historical_audit": "retained without comparison"}
     for messages in client.messages:
-        assert messages[:6] == record["trf_history"]
+        assert messages[:-1] == record["trf_history"]
         stage4 = messages[-1]["content"]
         assert 'Helpfulness score: 1\nReason: "Saved first reason."' in stage4
         assert 'Helpfulness score: 5\nReason: "Saved second reason."' in stage4
@@ -783,37 +811,34 @@ def test_recorded_source_request_failures_skip(fixture, branch, stage):
     [{"example_id": 1, "score": True, "reason": "a"}, {"example_id": 2, "score": 4, "reason": "a"}],
     [{"example_id": 1, "score": 6, "reason": "a"}, {"example_id": 2, "score": 4, "reason": "a"}],
     [{"example_id": 1, "score": 4, "reason": ""}, {"example_id": 2, "score": 4, "reason": "a"}],
+    [{"example_id": 1, "score": 4, "reason": "word " * 17}, {"example_id": 2, "score": 4, "reason": "a"}],
     [{"example_id": True, "score": 4, "reason": "a"}, {"example_id": 2, "score": 4, "reason": "a"}],
     [{"example_id": 2, "score": 4, "reason": "a"}, {"example_id": 1, "score": 4, "reason": "a"}],
     [{"example_id": 1, "score": 4}, {"example_id": 2, "score": 4, "reason": "a"}],
     [None, {"example_id": 2, "score": 4, "reason": "a"}],
 ])
-def test_saved_helpfulness_ratings_are_trusted_and_preserved(fixture, ratings):
+def test_obsolete_or_misaligned_helpfulness_ratings_are_rejected(fixture, ratings):
     _, roots = fixture
     mutate_rows(roots["helpfulness"] / "process.jsonl", lambda rows: rows[0]["parsed"].update(
         stage2={"helpfulness": ratings}))
-    frozen = sources.freeze_sources(roots["trf"], roots["helpfulness"])
-    sources.validate_snapshot(frozen)
-    record = frozen["records"][0]
-    assert record["eligible"]
-    assert record["helpfulness"]["parsed"]["stage2"] == {"helpfulness": ratings}
+    with pytest.raises(ValueError, match="(?i)stage ?2"):
+        sources.freeze_sources(roots["trf"], roots["helpfulness"])
 
 
 @pytest.mark.parametrize("value", [None, [], {}, {"helpfulness": None}, {"helpfulness": [], "extra": True}])
-def test_source_loader_does_not_revalidate_saved_rating_structure(fixture, value):
+def test_source_loader_rejects_invalid_saved_rating_structure(fixture, value):
     _, roots = fixture
     mutate_rows(roots["helpfulness"] / "process.jsonl", lambda rows: rows[0]["parsed"].update(stage2=value))
-    frozen = sources.freeze_sources(roots["trf"], roots["helpfulness"])
-    sources.validate_snapshot(frozen)
-    assert frozen["records"][0]["helpfulness"]["parsed"]["stage2"] == value
+    with pytest.raises(ValueError, match="stage2"):
+        sources.freeze_sources(roots["trf"], roots["helpfulness"])
 
 
 def test_saved_ratings_reach_prompts_unchanged_on_run_and_resume(fixture):
     _, roots = fixture
     saved = {"helpfulness": [
-        {"example_id": 1, "score": 9, "reason": "", "upstream_note": "retained"},
-        {"example_id": 2, "score": 2.5, "reason": "Saved reason."},
-    ], "upstream_note": "retained"}
+        {"example_id": 1, "score": 5, "reason": "Same terminology."},
+        {"example_id": 2, "score": 2, "reason": "Saved reason."},
+    ]}
     mutate_rows(roots["helpfulness"] / "process.jsonl", lambda rows: rows[0]["parsed"].update(stage2=saved))
     client = Client({1: QwenRequestError("fixture failure", attempts=1, retriable=True)})
     result = runner.run(args(roots, "--variant", "evidence", "--scope", "all", "--limit", "1"),
@@ -823,8 +848,8 @@ def test_saved_ratings_reach_prompts_unchanged_on_run_and_resume(fixture):
     assert result["cohort"]["N"] == 1 and result["statuses"] == {"request_error": 1}
     assert frozen["records"][0]["helpfulness"]["parsed"]["stage2"] == saved
     stage4 = client.messages[0][-1]["content"]
-    assert 'Helpfulness score: 9\nReason: ""' in stage4
-    assert 'Helpfulness score: 2.5\nReason: "Saved reason."' in stage4
+    assert 'Helpfulness score: 5\nReason: "Same terminology."' in stage4
+    assert 'Helpfulness score: 2\nReason: "Saved reason."' in stage4
     # Resume must use the frozen scores even after the source changes.
     mutate_rows(roots["helpfulness"] / "process.jsonl", lambda rows: rows[0]["parsed"].update(stage2=None))
     retry = Client()
@@ -903,7 +928,7 @@ def test_interrupt_then_resume_pending_only(fixture):
     retry = Client()
     result = runner.run(runner.parse_args(["--run-id", "experiment", "--resume"]),
                         client_factory=lambda **_: retry)
-    assert len(retry.messages) == 42
+    assert len(retry.messages) == 33
     assert result["logical_calls_all_attempts"] == 16
     assert result["statuses"]["complete"] == 16
 
@@ -970,7 +995,7 @@ def test_preview_reads_changed_baseline_prompt(fixture, variant):
                 lambda rows: rows[0]["prompts"].update(stage1="foreign text"))
     result = runner.run(args(roots, "--variant", variant, "--scope", "all"), preview=True)
     record = load_json(Path(result["preview_root"]) / "input_snapshot.json")["records"][0]
-    assert record["trf_history"][0]["content"] == "foreign text"
+    assert record["trf_history"][0]["content"].startswith("foreign text\n\n")
 
 
 def test_evidence_commits_individually_and_publishes_in_batches(fixture, monkeypatch):

@@ -7,28 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from common.io_utils import read_jsonl
+from common.provenance import SPAN_RULES, ranking_metadata as ranking_metadata
 
 
-SPAN_RULES = ("span_f1", "span_jaccard")
 RANKING_RULES = ("exact_votes", *SPAN_RULES)
 MIN_VALID_VOTES = 3
-RANKING_VERSION = "skill-trf-ranking-v3"
-V2_METADATA = {
-    "ranking_version": "skill-trf-ranking-v2",
-    "tie_break": "score_desc, similarity_desc, idx_asc",
-}
-
-
-def ranking_metadata(rule: str) -> dict[str, str]:
-    """Keep the original metadata for the unchanged exact-vote ranking."""
-    if rule == "exact_votes":
-        return V2_METADATA.copy()
-    if rule not in SPAN_RULES:
-        raise ValueError(f"Unknown ranking rule: {rule}")
-    return {
-        "ranking_version": RANKING_VERSION,
-        "tie_break": "score_desc, valid_votes_desc, similarity_desc, idx_asc",
-    }
 
 
 def cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:

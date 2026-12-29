@@ -1,2 +1,4 @@
-Task: identify possible Skill terms in the target sentence. Skill is the only label. List each possible skill term, or represent None with has_skill=false and skills=[]. Return only a JSON object with boolean has_skill and string-list skills. If has_skill=true, skills must be nonempty.
+The following is a preliminary Skill annotation from self-annotation consensus.
 Target sentence: <sentence_json>
+Preliminary annotation: <annotation_json>
+Use it as a reference. It may omit Skills or contain incorrect spans.

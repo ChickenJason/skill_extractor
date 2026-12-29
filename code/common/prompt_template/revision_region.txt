@@ -1,0 +1,1 @@
+All ranges use zero-based Unicode code points in the original sentence, end exclusive. Offset arrays follow the text arrays in order.

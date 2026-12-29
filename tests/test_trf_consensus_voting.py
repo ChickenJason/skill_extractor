@@ -269,7 +269,7 @@ def test_missing_checkpoints_never_falls_back_to_attempt_log(sampling_fixture, m
 def test_partial_sampling_revotes_after_offline_replay_and_retry(sampling_fixture):
     _, roots = sampling_fixture
     negative = '{"annotated_sentence":"Use SQL ."}'
-    client = SamplingClient({3: negative, 6: negative, 15: "not JSON"})
+    client = SamplingClient({2: negative, 4: negative, 10: "not JSON"})
     result = runner.run(args(roots), client_factory=lambda **_: client)
     assert result["has_errors"]
     # With four valid answers the 2:2 split goes to the earliest complete answer.
@@ -278,7 +278,7 @@ def test_partial_sampling_revotes_after_offline_replay_and_retry(sampling_fixtur
     assert read_jsonl(output(offline) / "predictions.jsonl")[0]["prediction"] == EMPTY
     retry = SamplingClient()
     resumed = runner.run(resume_args(), client_factory=lambda **_: retry)
-    assert len(retry.messages) == 3 and not resumed["has_errors"]
+    assert len(retry.messages) == 2 and not resumed["has_errors"]
     # The fifth answer takes SQL to three exact votes, replacing the fallback.
     assert read_jsonl(output(resumed) / "predictions.jsonl")[0]["prediction"] == POSITIVE
 
@@ -286,7 +286,7 @@ def test_partial_sampling_revotes_after_offline_replay_and_retry(sampling_fixtur
 def test_offline_reaggregation_of_current_run_preserves_source(sampling_fixture, monkeypatch):
     _, roots = sampling_fixture
     wide, narrow = '<skill>Use SQL</skill> .', 'Use <skill>SQL</skill> .'
-    client = SamplingClient({3 * i: json.dumps({"annotated_sentence": text})
+    client = SamplingClient({2 * i: json.dumps({"annotated_sentence": text})
                              for i, text in enumerate([wide, wide, narrow, narrow], 1)})
     result = runner.run(args(roots, "--samples", "4"), client_factory=lambda **_: client)
     source = Path(result["run_root"])

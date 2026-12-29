@@ -20,7 +20,7 @@ from common.io_utils import append_jsonl  # noqa: E402
 from common.qwen_runtime import create_client, require_credentials  # noqa: E402
 from demo_retrieval.runtime import resolve_retrieval  # noqa: E402
 from helpfulness_inference.AskQwen_helpfulness import run_conversation  # noqa: E402
-from helpfulness_inference.core import build_prompts, example_id_map  # noqa: E402
+from helpfulness_inference.core import MAX_REASON_WORDS, build_prompts, example_id_map  # noqa: E402
 
 
 def parse_args(argv=None):
@@ -44,16 +44,10 @@ def _same_inputs(saved: Any, generated: Any) -> bool:
     return saved == generated
 
 
-def _same_retrieval_inputs(saved, generated):
-    # The frozen validation limit is bound by the snapshot digest, not a retrieval input.
-    inputs = [{k: v for k, v in row.items() if k != "max_reason_words"} for row in saved]
-    return _same_inputs(inputs, generated)
-
-
 def _prompt_records(inputs, args, progress=None, *, render=True):
     def prepare(query, evidence):
         prepared = (build_prompts(query, evidence) if render else
-                    {"example_id_map": example_id_map(evidence)})
+                    {"example_id_map": example_id_map(evidence), "max_reason_words": MAX_REASON_WORDS})
         return {**prepared, "retrieval": evidence, "retrieval_source": inputs["source"],
                 "ranking_version": inputs["ranking_metadata"]["ranking_version"]}
 
@@ -64,7 +58,7 @@ def run(args, *, client_factory=None, progress=None):
     return run_inference(
         project_root=PROJECT_ROOT, args=args, branch="helpfulness",
         load_inputs=resolve_retrieval, generate=_prompt_records,
-        same_inputs=_same_retrieval_inputs,
+        same_inputs=_same_inputs,
         run_conversation=run_conversation, require_credentials=require_credentials,
         create_client=partial(create_client, client_factory=client_factory),
         append_attempt=append_jsonl, progress=progress,

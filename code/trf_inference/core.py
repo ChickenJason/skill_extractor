@@ -7,10 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from common.io_utils import load_json, sha256_file, sha256_json
+from common.initial_assessment import build_initial_prompt
 from common.prompt_templates import render_template
 from common.skill_prompts import (
     NO_EXAMPLES, TRF_EXAMPLE_GUIDANCE, TRF_STAGE2_SELECTION, TRF_STAGE3_BOUNDARY_GUIDANCE,
-    build_skill_terms_stage1_prompt,
 )
 from demo_retrieval.core import load_embeddings
 from demo_retrieval.ranking import cosine
@@ -58,7 +58,7 @@ def attach_trfs(
 
 def build_prompts(query: dict[str, Any], evidence: dict[str, Any]) -> dict[str, str]:
     sentence = json.dumps(query["sentence"], ensure_ascii=False)
-    stage1 = build_skill_terms_stage1_prompt(query["sentence"])
+    stage1 = build_initial_prompt(query)
     examples = "\n".join(
         render_template(
             __file__, "stage2_example", number=position,
@@ -69,7 +69,7 @@ def build_prompts(query: dict[str, Any], evidence: dict[str, Any]) -> dict[str, 
     )
     stage2 = render_template(
         __file__, "stage2", example_guidance=TRF_EXAMPLE_GUIDANCE,
-        selection=TRF_STAGE2_SELECTION, sentence_json=sentence, examples=examples or NO_EXAMPLES,
+        selection=TRF_STAGE2_SELECTION, examples=examples or NO_EXAMPLES,
     )
     stage3 = render_template(
         __file__, "stage3", boundary_guidance=TRF_STAGE3_BOUNDARY_GUIDANCE, sentence_json=sentence,

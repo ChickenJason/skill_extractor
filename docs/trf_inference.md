@@ -20,7 +20,7 @@ prompts/records.json     固定目标句、示例、匹配结果和三段提示�
         │
         ├─ preview.py    离线预览到此结束
         ▼
-AskQwen_trf.py           Stage 1 技能初判 → Stage 2 推断 TRF → Stage 3 标注原句
+AskQwen_trf.py           Stage 1 复用自标注或共享裁决 → Stage 2 推断 TRF → Stage 3 标注原句
         │
         ▼
 skill_spans.py           校验标签和原文，生成零基字符区间
@@ -56,6 +56,7 @@ TRF 提取将上游自标注身份写入 `trf.json`。嵌入阶段与推理阶�
 | TRF 词向量        | `-TrfEmbeddings`            | `--trf-embeddings`            | `output/context_embeddings/skill-annotations_trf.pkl`                                                                                                                      |
 | 示例句子          | `-ExampleSet`               | `--example-set`               | 直接检索必填，示例为 `data/raw/skill_sentences.json`                                                                                                                       |
 | 自标注决策        | `-Decisions`                | `--decisions`                 | 直接检索必填，示例为 `output/self_annotator/skill-annotations/selected/decisions.jsonl`                                                                                    |
+| 目标句决策 | `-QueryDecisions` | `--query-decisions` | 示例集决策未覆盖目标句时必填，两种检索模式均可指定 |
 | 示例句向量        | `-DemoEmbeddings`           | `--demo-embeddings`           | 直接检索时根据示例集文件名查找 `output/context_embeddings/skill_sentences.pkl`                                                                                             |
 | 目标句向量        | `-QueryEmbeddings`          | `--query-embeddings`          | 直接检索时根据测试集文件名查找，本例也用 `output/context_embeddings/skill_sentences.pkl`                                                                                   |
 | 跨度审计          | `-UncertaintyAudit`         | `--uncertainty-audit`         | 直接检索按跨度集合评分时自动查找 `output/self_annotator/skill-annotations/aggregated/uncertainty_audit.jsonl`                                                              |
@@ -76,7 +77,7 @@ TRF 提取将上游自标注身份写入 `trf.json`。嵌入阶段与推理阶�
 #### Process
 
 - PowerShell 将参数转发给 `runner.py`。公共流程读取配置，解析服务商，调用 TRF 分支加载数据、生成提示词，再按句调度模型请求。
-- 基线复用自标注配置中的模型和部分生成参数。每句只执行一条三阶段对话，温度固定为 `0.0`，不使用自标注的五次采样或投票。默认配置展开后的主要参数如下。
+- 基线复用自标注配置中的模型和部分生成参数。Stage 1 直接使用目标句的自标注共识。未决句共享一次裁决，弃权句跳过。其余句子的 Stage 2、3 分别请求一次，温度固定为 `0.0`。默认配置展开后的主要参数如下。
 
   ```text
   model.name=qwen3.7-plus
@@ -368,22 +369,18 @@ $$
 
 **恢复运行时读取的文件**
 
-- `output/trf_inference/trf-demo/prompts/records.json`（已保存的目标句、检索结果和三段提示词，恢复时直接复用）
+- `output/trf_inference/trf-demo/prompts/records.json`（已保存的目标句、目标句决策、检索结果和三段提示词，恢复时直接复用）
 - `output/trf_inference/trf-demo/manifest.json`（运行清单，从 `manifest["settings"]["model"]` 和 `manifest["settings"]["generation"]` 读取模型与生成参数）
 - `output/trf_inference/trf-demo/attempts.jsonl`（整句尝试日志，用于跳过已完成的目标句。尚无提交记录时可不存在）
 
 **`run_conversation(client, prompt_record, generation)` 使用的内存变量**
 
 - `client`（模型客户端，通过 `client.chat()` 发出请求）
-- `prompt_record`（当前目标句的记录，包含 `idx`、`sentence`、`retrieval` 和 `prompts`）
+- `prompt_record`（当前目标句的记录，包含 `idx`、`sentence`、`query_decision`、`retrieval` 和 `prompts`）
 - `generation`（取自 `manifest["settings"]["generation"]`，每次请求读取 `temperature` 和 `max_tokens`）
 - `messages`（函数为每句新建的对话列表，按阶段依次追加用户提示词和模型回答）
 
-**每个阶段使用的提示词与历史消息**
-
-- `prompt_record["prompts"]["stage1"]`（Stage 1 技能初判，发送前没有历史消息）
-- `prompt_record["prompts"]["stage2"]`（Stage 2 推断 TRF，历史包含 Stage 1 的提示词和 `responses["stage1"]["content"]`）
-- `prompt_record["prompts"]["stage3"]`（Stage 3 标注原句，历史包含前两轮提示词和回答，第二轮回答为 `responses["stage2"]["content"]`）
+**确定初判。** [公共模块](../code/common/initial_assessment.py)从 `query_decision` 读取目标句的状态和已校验的跨度。正例按位置保留技能词及重复项，负例传入空列表。两者都将[初步标注](../code/common/prompt_template/stage1.txt)放在 Stage 2 用户消息开头。只有未决句发送[五次采样裁决任务](../code/common/prompt_template/adjudicate_stage1.txt)，两路共用裁决结果。弃权句整句跳过，补齐五次有效回答后可[续跑](../README.md#trf-和-helpfulness-基线断点恢复)。
 
 以下示例沿用[自我标注器说明](self_annotator.md)中的同一句话，展示 `prompt_record` 的 `idx` 和 `sentence`。
 
@@ -396,14 +393,23 @@ $$
 
 #### Process
 
-| 阶段    | 本次请求中的消息              | 任务                                                                  |
-| ------- | ----------------------------- | --------------------------------------------------------------------- |
-| Stage 1 | 1 条，当前用户提示词          | 初判技能词。没有技能时返回 `has_skill=false` 和空 `skills`        |
-| Stage 2 | 3 条，第 1 轮问答加当前提示词 | 根据示例原句与匹配的 TRF 词名，推断目标句可能相关的 TRF，可返回空列表 |
-| Stage 3 | 5 条，前两轮问答加当前提示词  | 结合前文，在完整目标句中插入技能标签                                  |
+| 阶段 | 已有共识 | 未决句 |
+| --- | --- | --- |
+| Stage 1 | 无模型请求 | 首次发送 1 条消息，其他分支复用裁决 |
+| Stage 2 | 1 条消息，包含初标和 TRF 任务 | 3 条消息，包含裁决问答和 TRF 任务 |
+| Stage 3 | 3 条消息，结合初标、TRF 线索和标注任务 | 5 条消息，另含裁决问答 |
+
+已有共识时，Stage 2 用户消息中的初标部分如下。
+
+```text
+The following is a preliminary Skill annotation from self-annotation consensus.
+Target sentence: "Work in a way that is patient-centred and inclusive ."
+Preliminary annotation: {"has_skill": true, "skills": ["patient-centred", "inclusive"]}
+Use it as a reference. It may omit Skills or contain incorrect spans.
+```
 
 <details>
-<summary>查看三段实际提示词（为阅读换行，Stage 2 只展示第一条例句）</summary>
+<summary>查看归档示例的三段提示词（为阅读换行，Stage 2 只展示第一条例句）</summary>
 
 **Stage 1**
 
@@ -457,7 +463,7 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 
 - `prompt_record["prompts"]`（`build_prompts()` 返回的字典，键为 `stage1`、`stage2` 和 `stage3`）
 - `result`（`run_conversation()` 返回的整句尝试记录，包含 `idx`、`created_at`、`status`、`error`、`responses`、`parsed` 和 `prediction`）
-- `result["responses"]`（对应 `responses`，按阶段保存原始响应，未收到响应的阶段为 `None`。收到 Stage 3 回答后，函数先按第 1.8 节完成校验，再返回 `result`）
+- `result["responses"]`（对应 `responses`，保存初判来源及内容、后续原始响应，未收到响应的阶段为 `None`。收到 Stage 3 回答后，函数先按第 1.8 节完成校验，再返回 `result`）
 
 **正式运行保存的文件**
 
@@ -467,7 +473,7 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 
 以下三段回答取自归档文件 `output/trf_inference/TRF-f1-1215/process.jsonl` 中 `idx=1` 的记录，展示各阶段 `content` 字符串解码后的 JSON。
 
-- `responses["stage1"]["content"]`（Stage 1 返回的候选技能词）
+- `responses["stage1"]["content"]`（Stage 1 历史中的候选技能词）
 
 ```json
 {"has_skill":true,"skills":["patient-centred","inclusive"]}
@@ -499,7 +505,7 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 - `content`（取自 `raw.get("content")`，即第 1.7 节的 `responses["stage3"]["content"]`，包含带标签原句的原始 JSON 字符串）
 - `sentence`（取自 `prompt_record["sentence"]`，即未加标签的目标句，用于核对原文和计算字符区间）
 
-前两轮回答只作为对话历史，保存在 `responses` 中。`parsed["stage1"]` 和 `parsed["stage2"]` 均为 `None`，写入 JSON 时为 `null`。
+基线清单要求 `settings.prompt_schema=trf-adjudication-v1`。续跑和下游读取共用[来源校验](../code/common/run_contract.py)。`responses.stage1` 保存初判内容、`decision_status` 和 `source`，缺少[初判来源标记](../README.md#基线共用目标句初判)的旧对话无法复用。`parsed.stage1` 保存通过校验的 `has_skill`、`skills` 和 `validation_status`。`parsed.stage2` 为 `null`。模型可以在 Stage 3 增删技能、调整边界。
 
 #### Process
 
@@ -547,12 +553,13 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 
 | `statuses.jsonl` 中的状态 | 含义                                             | `prediction`             | 续跑行为        |
 | --------------------------- | ------------------------------------------------ | -------------------------- | --------------- |
-| `complete`                | 三次请求成功，Stage 3 解析通过                   | 含跨度的正例或空跨度的负例 | 校验后跳过      |
-| `request_error`           | 某阶段请求失败，保留此前已返回的响应             | `null`                   | 从 Stage 1 重试 |
-| `format_error`            | 已取得 Stage 3 回答，但 JSON、标签或原文校验失败 | `null`                   | 从 Stage 1 重试 |
-| `pending`                 | 没有已提交的整句尝试                             | `null`                   | 从 Stage 1 开始 |
+| `complete`                | 初判可用，Stage 2 请求成功，Stage 3 解析通过                   | 含跨度的正例或空跨度的负例 | 校验后跳过      |
+| `request_error`           | 某阶段请求失败，保留此前已返回的响应             | `null`                   | 复用有效初判，缺失时裁决，再从 Stage 2 重试 |
+| `format_error`            | 裁决格式有误，或 Stage 3 的 JSON、标签或原文校验失败 | `null`                   | 复用有效初判，缺失时裁决，再从 Stage 2 重试 |
+| `skipped_abstained` | 弃权，整句未调用模型 | `null` | 补齐五次有效回答后按新决策执行 |
+| `pending`                 | 没有已提交的整句尝试                             | `null`                   | 读取目标句决策，按需裁决 |
 
-若正常结束时所有查询均为 `complete`，清单状态为 `completed`。仍有失败时为 `completed_with_errors`，Python 入口返回非零退出码，PowerShell 随之报错。先查逐句状态与错误信息，再决定是否恢复。
+若正常结束时所有查询均为 `complete` 或 `skipped_abstained`，清单状态为 `completed`。仍有失败时为 `completed_with_errors`，Python 入口返回非零退出码，PowerShell 随之报错。先查逐句状态与错误信息，再决定是否恢复。
 
 #### Output
 

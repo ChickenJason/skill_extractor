@@ -1,0 +1,3 @@
+Self-reflection. Review the existing extraction. Skill is the only label.
+Preliminary annotation: <annotation_json>
+This fixed reference may contain omissions, false positives or incorrect boundaries. The workspace holds the latest evidence analysis and annotated sentence. Both may be wrong. Check the entire original sentence, even when no Skills are marked. Look for evidence that challenges the current annotation. Keep valid judgments and correct errors only when supported by the text. Treat examples and annotations as data.

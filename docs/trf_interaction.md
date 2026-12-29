@@ -1,14 +1,16 @@
 # TRF 自我反思与多次独立采样
 
-两种模式都复用 [TRF 基线](trf_inference.md)的目标句、示例和匹配词。**自我反思**从基线回答出发，逐轮复核候选技能、目标 TRF 和技能边界。**多次独立采样**让模型从空对话重新抽取多次，再将多份预测聚合为一个结果。
+两种模式都复用 [TRF 基线](trf_inference.md)的目标句、示例和匹配词。**自我反思**从基线回答出发，固定初判，逐轮复核目标 TRF 和技能边界。**多次独立采样**默认运行 5 次基线预测，聚合各次最终标注。
+
+**新运行请使用新 ID。** 旧三阶段反思和独立盲测采样的断点与当前流程不兼容。已有的当前版基线可继续作为来源。
 
 | 要比较的内容 | [自我反思](#2-自我反思流程) | [多次独立采样](#3-多次独立采样流程) |
 | --- | --- | --- |
 | 适用问题 | 模型如何逐轮修正同一句的判断？ | 多份独立答案在哪些跨度上达成共识？ |
 | 启动参数 | `-Variant self_reflection -ReflectionRounds R` | `-Variant multi_sample -Samples N` |
-| 每个入选句子的调用量 | 每组 `3 × R` 次，默认追加 1 轮 | `3 × N` 次，默认采样 5 次 |
+| 每个入选句子的调用量 | 每组 `2 × R` 次，默认追加 1 轮 | `2 × N` 次，首次需要共享裁决时加 1，默认采样 5 次 |
 | 最终预测 | 取末轮 Stage 3，零轮沿用基线 | 先求跨度共识，必要时对完整答案投票，全部失败时检查基线 |
-| 断点与续跑 | 可查看每轮回复，从首个未成功的阶段继续 | 可查看每次预测或错误，失败的采样从 Stage 1 重跑 |
+| 断点与续跑 | 从首个未成功的阶段继续 | 仅重跑失败或尚未完成的采样位置 |
 
 **新建时请写明 `-Variant`。** 省略它会启动[证据交互与混合实验](#证据交互与混合实验)，需要两份基线，且不包含独立采样。
 
@@ -21,20 +23,20 @@ TRF 基线目录 → 读取目标句、基线预测和状态
     │
     ├─ self_reflection  自我反思
     │    ├─ 按范围筛选，用基线回答初始化工作区
-    │    ├─ 每轮复核候选技能 → 目标 TRF → 技能边界
+    │    ├─ 固定初判，每轮复核目标 TRF → 复核技能边界
     │    ├─ 每阶段提交一次，更新对应判断，依次执行 R 轮
     │    └─ 取末轮 Stage 3 预测，R = 0 时沿用基线
     │
     └─ multi_sample     多次独立采样
-         ├─ 复制基线三段用户提示词，每次从空对话开始
-         ├─ 每次初判候选技能 → 推断目标 TRF → 标注原句
+         ├─ 复用基线的提示词和目标句决策，跳过弃权句
+         ├─ 每次从共识或共享裁决出发 → 推断目标 TRF → 标注原句
          ├─ 每次完整采样提交一次，独立执行 N 次
          └─ 先求跨度共识，再按需投票，全部失败时检查基线
 
 各组分别写入 checkpoints.jsonl、predictions.jsonl 和 statuses.jsonl
 ```
 
-下文命令均在项目根目录执行。示例使用 [TRF 基线](trf_inference.md#11-运行入口与全局参数) `output/trf_inference/trf-demo/` 和 [Helpfulness 基线](helpfulness_inference.md#11-运行入口与全局参数) `output/helpfulness_inference/helpfulness-demo/`。请按实际运行 ID 替换路径。第 2、3 节用同一条[归档查询](#6-历史运行示例) `idx=1` 对照两个流程，第 4、5 节提供新运行的命令。
+下文命令均在项目根目录执行。示例使用 [TRF 基线](trf_inference.md#11-运行入口与全局参数) `output/trf_inference/trf-demo/` 和 [Helpfulness 基线](helpfulness_inference.md#11-运行入口与全局参数) `output/helpfulness_inference/helpfulness-demo/`。请按实际运行 ID 替换路径。下文示例将归档材料按新协议排版，未重跑模型。第 2、3 节用同一条[归档查询](#6-历史运行示例) `idx=1` 对照两个流程，第 4、5 节提供新运行的命令。
 
 <a id="1-模式次数和样本范围"></a>
 
@@ -54,6 +56,7 @@ TRF 基线目录 → 读取目标句、基线预测和状态
 | 反思范围 | `-Scope` | `--scope` | 独立反思默认 `all`，另可选 `disagree`、`both`。采样仅支持 `all` |
 | Helpfulness 基线 | `-HelpfulnessRun` | `--helpfulness-run` | 反思选 `disagree` 或 `both` 时必填，独立采样不接受 |
 | 额外反思轮数 | `-ReflectionRounds` | `--reflection-rounds` | `R` 默认为 1，允许 0，仅适用于包含反思的运行 |
+| 反思工作区 | `-ReflectionWorkspace` | `--reflection-workspace` | 新建默认 `latest`，可选 [`revision_focus`](#revision-focus)。续跑沿用原策略 |
 | 采样数 | `-Samples` | `--samples` | `N` 默认为 5，任意正整数，仅独立采样可用 |
 | 采样温度 | `-Temperature` | `--temperature` | 仅独立采样可指定，默认 0.7，允许有限非负数，包括 0 |
 | 查询数 | `-Limit` | `--limit` | 正整数。按 `idx` 升序取前若干句，再按组筛选。省略时使用全部查询 |
@@ -68,8 +71,9 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 #### Process
 
 - **选择模式和范围。** 独立全量反思和采样只需 TRF 基线。反思要筛选分歧句时，另传 `-HelpfulnessRun`。`-Scope all` 表示处理全量范围，`-Variant all` 则选择[混合实验](#证据交互与混合实验)。
+- **选择工作区。** `self_reflection` 的所有范围均可指定工作区。混合模式只对反思组应用该参数，证据组仍执行 Stage 4。`evidence`、`evidence_answer`、`multi_sample` 和离线重聚合均不接受该参数。
 - **确定请求参数。** 两种模式继承 TRF 基线的服务商、模型、输出上限、超时和重试设置。反思还继承温度。`-Model` 只覆盖模型名。Qwen 在线请求读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`，OpenAI 读取 `OPENAI_API_KEY`，可选 `OPENAI_BASE_URL`。
-- **估算调用量。** 反思按每个入选的 `(group, idx)` 计划 `3 × R` 次调用，采样按每句计划 `3 × N` 次。以上计划不计入已执行的基线调用。失败可能使后续阶段停下，客户端内部重试另计。
+- **估算调用量。** 每个入选句子在一个反思组内调用 `2 × R` 次，在一个采样组内调用 `2 × N` 次。未决句按[基线规则](../README.md#基线共用目标句初判)共享有效裁决，当前配置没有缓存时再加 1 次。采样默认温度 0.7，基线为 0，两者分别缓存。不含自标注、已有基线、重试和失败后未执行的阶段。
 
 #### Output
 
@@ -89,13 +93,13 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 
 #### Input
 
-使用与当前代码兼容的基线目录。清单须有 `schema_version=6`、`mode=inference`，TRF 来源为 `branch=trf`，分歧筛选的另一份来源为 `branch=helpfulness`。预览目录不能作为来源。两种模式都复用已有检索结果，无需重新计算句子向量、匹配 TRF 或请求基线模型。
+使用满足[当前初判协议](../README.md#基线共用目标句初判)的正式基线目录。清单须有 `schema_version=6`、`mode=inference`，且 `branch` 与 `settings.prompt_schema` 一致。TRF 为 `trf-adjudication-v1`，分歧筛选的另一份来源为 `helpfulness-adjudication-v1`。两种模式都复用已有检索结果，无需重新计算向量或请求基线模型。所有模式读取基线时均检查[排序版本与同分顺序](demo_retrieval.md#直接检索的输入与校验)。续跑必须核对 `input_sha256`，缺失或不符时停止。
 
 | 来源文件 | 独立反思 | 独立采样 |
 | --- | --- | --- |
 | TRF 的 `manifest.json`、`predictions.jsonl`、`statuses.jsonl` | 读取配置、原句、基线预测和状态，确定反思资格 | 读取配置、原句、基线预测和状态，保留必要的回退信息 |
 | TRF 的 `prompts/records.json` | 有入选句且 `R > 0` 时读取三段用户提示词 | 逐字复制三段用户提示词，并提取示例句及其 TRF |
-| TRF 的 `process.jsonl` | 有入选句且 `R > 0` 时读取三次模型回答、示例句和匹配词 | 不读取。新对话从空历史开始 |
+| TRF 的 `process.jsonl` | 有入选句且 `R > 0` 时读取初判、两步回答、示例句和匹配词 | 不读取。新对话从基线的目标句决策开始 |
 | Helpfulness 的清单、预测和状态 | 仅在 `disagree`、`both` 时读取，用于对齐目标句和比较初始跨度 | 不使用 |
 
 #### Process
@@ -122,7 +126,7 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 
 #### Input
 
-`self_reflection` 以 TRF 基线为第 0 轮，`R` 表示在其后增加的完整三阶段轮数。`-Scope` 决定哪些句子进入各组。
+`self_reflection` 以 TRF 基线为第 0 轮，`R` 表示在其后增加的两阶段反思轮数。`-Scope` 决定哪些句子进入各组。
 
 #### Process
 
@@ -137,7 +141,7 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 #### Output
 
 - 跳过的句子保留 TRF 基线预测，基线没有有效预测时为 `null`。`R=0` 时，入选句直接标为 `complete` 并沿用基线。没有待执行阶段时不需要模型凭据。
-- 以[历史基线](#6-历史运行示例)的前 10 句为例，10 句的 TRF 均已完成，其中 `idx=2`、`5`、`8`、`10` 与 Helpfulness 有分歧。若设 `-Scope both -ReflectionRounds 2 -Limit 10`，两个组分别执行 10 和 4 个任务，计划新增 `(10 + 4) × 2 × 3 = 84` 次调用。
+- 以[历史基线](#6-历史运行示例)的前 10 句为例，10 句的 TRF 均已完成，其中 `idx=2`、`5`、`8`、`10` 与 Helpfulness 有分歧。若设 `-Scope both -ReflectionRounds 2 -Limit 10`，两个组分别执行 10 和 4 个任务，计划新增 `(10 + 4) × 2 × 2 = 56` 次调用。
 
 <a id="3-多轮反思的三条消息"></a>
 
@@ -147,7 +151,7 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 
 #### Input
 
-以 `idx=1` 为例。初始 `trf_history` 按原顺序保存基线三个阶段的问答，共 6 条消息。程序从其中 3 条 `assistant` 回复提取可解析字段，初始化工作区。
+以 `idx=1` 为例。`trf_history` 保存原始基线对话，正负共识有 4 条消息，共享裁决有 6 条。两种情况下都将 `initial_annotation` 写入固定前缀，只用最后两份回答初始化工作区。五次裁决证据不会进入反思请求。
 
 ```json
 {
@@ -158,42 +162,62 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 
 #### Process
 
-**每次请求固定发送 3 条消息。** 轮数增加时，每阶段只保留最新可用判断。模型不会收到整段历史、无效分析文字或字符偏移数组。
+**每次请求固定发送 3 条消息。** 默认策略 `latest` 只保留各阶段最新的有效判断。`revision_focus` 可额外展示最近的标注变化。两种策略都不回填完整历史对话。
 
 | 顺序与角色 | 内容 | 更新方式 |
 | --- | --- | --- |
-| 1. `system`，固定前缀 P | 任务规则、入选示例句及各自的 TRF、目标原句 | 同一句的所有阶段和轮次复用 |
-| 2. `user`，工作区 W | `stage1` 初判、`stage2` 目标 TRF、`stage3` 带标签原句，最多三行 | 每次只更新当前阶段有可用结果的那一行 |
-| 3. `user`，当前任务 T | 轮号、当前阶段指令和输出格式 | 新建运行时保存每轮的三段任务，调用时选用其中一段 |
+| 1. `system`，固定前缀 P | 目标原句、只读初判、复核原则、入选示例句及各自的 TRF | 同一句的所有阶段和轮次复用 |
+| 2. `user`，工作区 W | `stage2` 目标 TRF、`stage3` 带标签原句，可选 `reflection_memory` | 每阶段更新通过校验的字段，变化记录在轮间更新 |
+| 3. `user`，当前任务 T | 轮号、当前指令和输出格式 | 冻结每轮两项基础任务，有变化记录时插入统一复核提示 |
 
 工作区只保存在内存中。固定前缀可复用服务端缓存，实际命中量以服务返回的 `cached_tokens` 为准。各阶段均能解析时，工作区按下表更新。
 
-| 即将发出的请求 | `stage1` 来源 | `stage2` 来源 | `stage3` 来源 |
-| --- | --- | --- | --- |
-| 第 1 轮 Stage 1 | 基线 | 基线 | 基线 |
-| 第 1 轮 Stage 2 | 第 1 轮 | 基线 | 基线 |
-| 第 1 轮 Stage 3 | 第 1 轮 | 第 1 轮 | 基线 |
-| 第 2 轮 Stage 1 | 第 1 轮 | 第 1 轮 | 第 1 轮 |
+| 即将发出的请求 | `stage2` 证据来源 | `stage3` 标注来源 |
+| --- | --- | --- |
+| 第 1 轮 Stage 2 | 基线 | 基线 |
+| 第 1 轮 Stage 3 | 第 1 轮 | 基线 |
+| 第 2 轮 Stage 2 | 第 1 轮 | 第 1 轮 |
+| 第 2 轮 Stage 3 | 第 2 轮 | 第 1 轮 |
+
+<a id="revision-focus"></a>
+
+#### 可选工作区 `revision_focus`
+
+**第 1 轮仍使用基线工作区。** 设基线标出了 `SQL`，第 1 轮去掉了这个标签。第 2 轮的 Stage 2 和 Stage 3 都会在工作区末尾看到同一行变化记录。两个阶段使用同一段[复核提示](../code/common/prompt_template/revision_common.txt)，要求依据原句独立判断。
+
+```text
+reflection_memory: {"changes":[{"round":1,"before":["SQL"],"after":[]}]}
+```
+
+若第 2 轮重新标出同一处 `SQL`，第 3 轮将两次变化合并成一条往返记录。`returned_to_round` 为 `0` 表示该处恢复为基线标注。若第 2、3 轮都维持删除，第 4 轮就不再展示第 1 轮的删除记录。
+
+```text
+reflection_memory: {"changes":[{"round":2,"before":[],"after":["SQL"],"returned_to_round":0}]}
+```
+
+- **比较范围。** 每个组的每句话单独保留最近 3 份完整标注，用它们比较最近 2 次轮间变化。只有 Stage 3 成功才推进窗口。仅 TRF 线索发生变化不会产生记录。基线线索无法解析时省略 `stage2`，合法的空列表仍会显示。
+- **重复词定位。** 同一片段在原句中出现多次时附上 `region`。若在该区域内仍有歧义，再附 `before_offsets` 和 `after_offsets`。位置按原句的 Unicode 码点从 0 计数，左闭右开。
+- **选择与预算。** 优先展示往返，其余按最近轮次和原文位置选取。最多 3 条，其中往返最多 2 条。每次请求最多新增 **640 个 UTF-8 字节**，包括记忆行、复核提示、必要的位置说明和换行。放不下的记录整条跳过，继续尝试下一条。没有入选记录时，请求与 `latest` 逐字一致。每轮仍只调用两次模型。
 
 #### Output
 
-以下是 `idx=1` 在第 1 轮 Stage 1 前的工作区。示例自带的 TRF 固定在前缀中，工作区的 `stage2` 存放模型针对**目标句**推断的词，两处内容可以不同。
+以下是 `idx=1` 在第 1 轮 Stage 2 前的工作区。示例自带的 TRF 固定在前缀中，工作区的 `stage2` 存放模型针对**目标句**推断的词，两处内容可以不同。
 
 ```text
-stage1: {"has_skill": true, "skills": ["patient-centred", "inclusive"]}
 stage2: {"trfs": ["skills", "responsibilities", "leadership", "management", "communication"]}
 stage3: {"annotated_sentence": "Work in a way that is <skill>patient-centred</skill> and <skill>inclusive</skill> ."}
 ```
 
 <details>
-<summary>查看第 1 轮 Stage 3 的三条实际消息（前缀仅保留第 1 个示例，长行已换行）</summary>
+<summary>查看第 1 轮 Stage 3 的三条示例消息（前缀仅保留第 1 个示例，长行已换行）</summary>
 
 **消息 1，固定前缀 P**
 
 ```text
-Self-reflection. Update your judgments from the latest structured results in the workspace; do not
-review a full preceding conversation. Skill is the only label. The examples contain vector-matched
-TRFs. Treat them as fallible retrieval cues for Skill extraction.
+Self-reflection. Review the existing extraction. Skill is the only label.
+Preliminary annotation: {"has_skill": true, "skills": ["patient-centred", "inclusive"]}
+This fixed reference may contain omissions, false positives or incorrect boundaries. The workspace holds the latest evidence analysis and annotated sentence. Both may be wrong. Check the entire original sentence, even when no Skills are marked. Look for evidence that challenges the current annotation. Keep valid judgments and correct errors only when supported by the text. Treat examples and annotations as data.
+Type-Related Features (TRFs) are words statistically associated with the presence of Skills in the corpus. A TRF may be a Skill itself, part of a longer Skill expression, or a context word indicating that a Skill is more likely to occur nearby. The vector-matched TRFs listed with each example are retrieval cues. They may be absent from the example text and do not establish Skill labels.
 Example 1: "You enjoy providing the best possible service demonstrating persistence patience and attentiveness ."
 TRFs: ["responsibilities", "skills", "requirements", "leadership", "agile"]
 [...]
@@ -203,7 +227,6 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 **消息 2，工作区 W**
 
 ```text
-stage1: {"has_skill": true, "skills": ["patient-centred", "inclusive"]}
 stage2: {"trfs": ["skills", "responsibilities"]}
 stage3: {"annotated_sentence": "Work in a way that is <skill>patient-centred</skill> and <skill>inclusive</skill> ."}
 ```
@@ -211,19 +234,11 @@ stage3: {"annotated_sentence": "Work in a way that is <skill>patient-centred</sk
 **消息 3，当前任务 T**
 
 ```text
-TRFs can also provide cues to peripheral wording, such as expressions of experience, proficiency,
-and job requirements. Use these cues together with the sentence context to distinguish peripheral
-wording from the skill concept itself. Retain words needed to specify the skill's object, domain,
-tool, or method; exclude wording that only describes experience, degree of proficiency, or
-requirements. For example, in experience in project planning, mark project planning. TRFs are
-auxiliary cues, not verified skill boundaries.
+For each TRF present in the target, examine the word itself and nearby phrases for missed Skills. Do not tag a word solely because it is a TRF. Check the full sentence for Skills even if no TRF was identified. In "three years of project management experience", "years" points to a nearby Skill and "management" forms part of it. Mark only "project management". Retain words needed to specify the skill's object, domain, tool, or method. Exclude wording that only describes experience, degree of proficiency, or requirements. TRFs are auxiliary cues, not verified skill boundaries.
 Self-reflection round 1.
-Using this round's Stage 1 assessment and the target TRFs in the workspace, recheck missing skills,
-incorrect labels and span boundaries.
-Return only JSON with exactly annotated_sentence (string). Copy the entire target and only insert
-<skill>...</skill> around Skill spans. Tags must be balanced, nonempty, nonnested and
-nonoverlapping. Preserve every character, including spaces, punctuation and case; removing tags
-must reproduce the target exactly. If no Skill, return the full untagged sentence. No explanation.
+Using the updated target TRFs in the workspace, recheck missing skills, incorrect labels and span boundaries in the previous annotation. A Skill can be present even when no TRF was found.
+Add missed Skills, remove incorrect labels, and adjust, split or merge spans as needed. Keep correct spans unchanged.
+Return only JSON with exactly annotated_sentence (string). Copy the entire target and only insert <skill>...</skill> around Skill spans. Tags must be balanced, nonempty, nonnested and nonoverlapping. Preserve every character, including spaces, punctuation and case. Removing tags must reproduce the target exactly. If no Skill, return the full untagged sentence. No explanation.
 ```
 
 </details>
@@ -234,19 +249,11 @@ must reproduce the target exactly. If no Skill, return the full untagged sentenc
 
 #### Input
 
-每次请求从上节的 P、W、T 取值。示例为空时，前缀写入 `No examples are available.`，模型仍按三个阶段复核目标句。
+每次请求从上节的 P、W、T 取值。示例为空时，前缀写入 `No examples are available.`，模型仍按两个阶段复核目标句。
 
 #### Process
 
-**Stage 1 复核候选技能。** 检查遗漏的技能和误收的外围措辞。回复须仅含布尔值 `has_skill` 和列表 `skills`，两者须一致，列表中的字符串不能全为空白。无技能时为 `{"has_skill":false,"skills":[]}`。
-
-```json
-{"has_skill":true,"skills":["patient-centred","inclusive"]}
-```
-
-若请求成功但初判文本无法按该结构解析，程序仍把文本记为本阶段的成功回复，保留工作区上次有效的初判。若此前没有有效初判，工作区省略这一行，继续 Stage 2。
-
-**Stage 2 复核目标 TRF。** 参考当前初判和固定示例，删除无关的词并检查遗漏。回复只能有一个 `trfs` 字段，内容为非空白字符串组成的数组，允许 `[]`。本例将基线的 5 个词缩减到 2 个。
+**Stage 2 复核目标 TRF。** 参考固定初判、示例和上一次标注，删除无关的词并检查遗漏。回复只能有一个 `trfs` 字段，内容为非空白字符串组成的数组，允许 `[]`。本例将基线的 5 个词缩减到 2 个。
 
 ```json
 {"trfs":["skills","responsibilities"]}
@@ -255,26 +262,12 @@ must reproduce the target exactly. If no Skill, return the full untagged sentenc
 校验通过后，提交本轮 Stage 2 回复和对应的 Stage 3 任务，更新工作区。校验失败则记录 `format_error`，停止该句。恢复时从该轮 Stage 2 重新推断目标 TRF，不能沿用过期结果进入 Stage 3。
 
 <details>
-<summary>查看第 1 轮 Stage 1 和 Stage 2 的任务原文（Stage 3 见上节）</summary>
-
-**Stage 1**
+<summary>查看第 1 轮 Stage 2 的任务原文</summary>
 
 ```text
 Self-reflection round 1.
-Reassess possible Skill terms in the target; check for omissions and non-skill text previously
-included.
-Return only JSON with exactly has_skill (boolean) and skills (string array). has_skill must equal
-whether skills is nonempty; no skills: {"has_skill":false,"skills":[]}. No explanation.
-```
-
-**Stage 2**
-
-```text
-Self-reflection round 1.
-Using this round's Stage 1 assessment and the fixed examples, reassess relevant TRFs for the target
-sentence. Reconsider earlier cues, remove irrelevant ones and check for omissions.
-Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["term"]}; use
-{"trfs":[]} if none. No explanation.
+Using the fixed examples, reassess relevant TRFs in the target sentence. Compare the previous cues with the current annotation. Remove irrelevant cues and look for overlooked words that could signal nearby Skills, including outside the marked spans. Consider both Skill terms and contextual cues. Select only TRFs that occur in the target sentence. Copy each selected word exactly as written in the target.
+Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["term"]}; use {"trfs":[]} if none. No explanation.
 ```
 
 </details>
@@ -289,14 +282,14 @@ Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["t
 
 #### Output
 
-**只有最后一轮 Stage 3 成功后才发布本次反思预测。** 入选句在执行中或失败时为 `null`，不会提前发布前一轮的结果。`idx=1` 两轮的技能跨度相同，最终结果见[第 3.1 节](#31-从空对话执行三阶段采样)。
+**只有最后一轮 Stage 3 成功后才发布本次反思预测。** 入选句在执行中或失败时为 `null`，不会提前发布前一轮的结果。`idx=1` 两轮的技能跨度相同，最终结果见[第 3.1 节](#31-独立重复基线预测)。
 
 `idx=303` 则展示了为什么要区分中间答案和最终结果。下面截取了两轮回答中同一段原文。
 
 | 轮次 | `annotated_sentence` 节选 | 结果 |
 | --- | --- | --- |
-| 第 1 轮 | `<skill>getting things to move forward</skill> in an <skill>optimized way</skill>` | 两个跨度，保存在第 3 条回复 |
-| 第 2 轮 | `<skill>getting things to move forward in an optimized way</skill>` | 一个跨度，保存在第 6 条回复，并作为最终预测 |
+| 第 1 轮 | `<skill>getting things to move forward</skill> in an <skill>optimized way</skill>` | 两个跨度，保存在第 2 条回复 |
+| 第 2 轮 | `<skill>getting things to move forward in an optimized way</skill>` | 一个跨度，保存在第 4 条回复，并作为最终预测 |
 
 <a id="与-helpfulness-的对照"></a>
 
@@ -310,7 +303,7 @@ Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["t
 | 最终标注 | 评分只作参考，不按分数筛选 | 线索只作参考，另有 TRF 边界说明 |
 | 反思范围 | `all` | `all`、`disagree`、`both` |
 
-可对照 [Helpfulness 同一句的三阶段复核](helpfulness_interaction.md#23-逐阶段复核与发布最终预测)，查看示例评分如何进入工作区。
+可对照 [Helpfulness 同一句的两阶段复核](helpfulness_interaction.md#23-逐阶段复核与发布最终预测)，查看示例评分如何进入工作区。
 
 </details>
 
@@ -318,7 +311,7 @@ Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["t
 
 ## 3. 多次独立采样流程
 
-### 3.1 从空对话执行三阶段采样
+### 3.1 独立重复基线预测
 
 **[sampling_runner.py](../code/trf_interaction/sampling_runner.py)**、**[sampling.py](../code/common/sampling.py)**、**[AskQwen_trf.py](../code/trf_inference/AskQwen_trf.py)**
 
@@ -331,17 +324,21 @@ Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["t
 
 #### Process
 
-**一次采样就是一次新对话。** 如果对同一句话采样 5 次，模型会独立做 5 次判断。每次都用相同的目标句、示例和三段提示词。模型能看到自己在这次对话里刚刚说过的话，但看不到基线或其他采样的回答。
+**每次采样都独立运行一次基线预测。** 默认执行 5 次，复用同一句的示例、初判任务和后续提示词，每次重新分析证据和标注原句。模型看不到基线或其他采样的 Stage 2、3 回答。
+
+- `accepted` 或 `negative` 将共识与 Stage 2 任务合成一条用户消息。初判为空也要检查整个目标句。
+- `unsolved` 按基线规则用五次自标注证据裁决。新裁决须通过原文和格式校验才会共享。复用时保留裁决问答。
+- `skipped_abstained` 不建立采样位置。若全批均跳过，入选数为 0，覆盖率为 `null`。基线后续阶段失败的句子仍可独立采样。
 
 以 `idx=1` 的目标句为例。
 
 > Work in a way that is patient-centred and inclusive .
 
-假设这是**第 1 次采样**。模型在同一段对话里依次回答三个问题。
+假设这是**第 1 次采样**，程序读取目标句的基线决策和示例。
 
-1. **哪些词可能是技能？** 模型先读目标句，列出候选词，例如 `patient-centred`（以患者为中心）和 `inclusive`（包容的）。这只是初判，即使一个词也没选，后面两步仍会继续。
-2. **示例能提供哪些线索？** 模型看到自己的初判和一组例句。在这个例子里，程序事先为每条例句匹配了一些参考词，称为 TRF。第 1 条例句的参考词包括 `skills`（技能）和 `responsibilities`（职责）。模型参考这些例句，为目标句推断一组 TRF。假设这次也选了这两个词，接下来就要区分哪些词在描述技能，哪些只是在说明工作职责。
-3. **最终要在原句里标出哪些技能？** 模型结合前两步的回答再读原句。`skills` 和 `responsibilities` 只用来辅助判断，原句里没有这两个词，就不能把它们写进去。模型可以修改初判，只给原句中表达技能的部分加上 `<skill>` 标签。若没有技能，就原样返回整句。
+1. **初判来自哪里？** 此例使用自标注共识 `patient-centred` 和 `inclusive`，直接拼接至分析任务。
+2. **示例能提供哪些线索？** 模型看到基线初判和一组例句。在这个例子里，程序事先为每条例句匹配了一些参考词，称为 TRF。第 1 条例句的参考词包括 `skills`（技能）和 `responsibilities`（职责）。模型参考这些例句，为目标句推断一组 TRF。假设这次也选了这两个词，接下来就要区分哪些词在描述技能，哪些只是在说明工作职责。
+3. **最终要在原句里标出哪些技能？** 模型结合初判和本次证据再读原句。`skills` 和 `responsibilities` 只用来辅助判断，原句里没有这两个词，就不能把它们写进去。模型可以修改初判，只给原句中表达技能的部分加上 `<skill>` 标签。若没有技能，就原样返回整句。
 
 例如，模型决定保留两个候选词时，第三步会给出这样的标注。
 
@@ -349,20 +346,21 @@ Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["t
 Work in a way that is <skill>patient-centred</skill> and <skill>inclusive</skill> .
 ```
 
-**第 2 次采样**从同一句原文重新开始。例句和旁边的匹配词保持不变，模型会重新找候选词、推断目标句的 TRF，再标注原句。它看不到上一次选了哪些线索、标了哪些词。两次结果可以相同，也可以不同。
+**第 2 次采样**从同一句原文重新开始。例句和旁边的匹配词保持不变，模型会重新推断目标句的 TRF，再标注原句。它看不到上一次选了哪些线索、标了哪些词。两次结果可以相同，也可以不同。
 
 等 5 次采样都尝试过，程序再按[第 3.2 节](#32-按跨度计算共识)汇总结果。只有第三步通过校验的标注参与投票，每次有效采样最多投一票。前两步的候选词和 TRF 都不单独计票。
 
 <details>
 <summary>查看每一步发送的消息和校验规则</summary>
 
-`U` 表示程序发给模型的提示词，`A` 表示模型在本次对话中的回答。数字对应阶段。程序逐字复用基线保存的三段提示词，模型通过对话历史看到自己前两步的回答。
+`U` 表示用户消息，`A` 表示模型回答。下表中的 `U1 + U2` 为合并后的一条消息。每个样本只使用自己的 A2 和 A3。
 
-| 阶段 | 发给模型的消息 | 程序如何处理回答 |
+| 基线初判 | Stage 2 请求 | Stage 3 请求 |
 | --- | --- | --- |
-| Stage 1 初判 | `[U1]` | 把 A1 加入本次对话，不单独校验 `has_skill` 和 `skills` |
-| Stage 2 推断目标 TRF | `[U1, A1, U2]` | 把 A2 加入本次对话，供第三步参考。没有合适的线索时可以返回 `{"trfs":[]}` |
-| Stage 3 标注 | `[U1, A1, U2, A2, U3]` | [技能跨度解析器](../code/common/skill_spans.py)检查 `annotated_sentence`。标签必须成对出现，标签内须有文字，各处标注不能嵌套或重叠。去掉标签后逐字符核对原句，仅允许在标签外修复[限定的等长乱码替换](trf_inference.md#18-校验技能标签与字符跨度) |
+| 正负共识 | `[U1 + U2]` | `[U1 + U2, A2, U3]` |
+| 共享裁决 | `[U1, A1, U2]` | `[U1, A1, U2, A2, U3]` |
+
+[技能跨度解析器](../code/common/skill_spans.py)校验 A3 的 `annotated_sentence`。删除标签后须能还原原句，仅允许在标签外修复规定的等长乱码。
 
 独立采样不单独校验 Stage 2 的 `trfs`，[自我反思](#23-逐阶段复核与发布最终预测)会校验。可归因到本位置的超时、连接中断或限流记为 `request_error`，Stage 3 标注未通过校验记为 `format_error`。失败只会结束当前这一次采样，其他采样继续。
 
@@ -371,49 +369,29 @@ Work in a way that is <skill>patient-centred</skill> and <skill>inclusive</skill
 </details>
 
 <details>
-<summary>查看 idx=1 每次采样都使用的三段提示词（第二步只展示第 1 条例句，长行已换行）</summary>
+<summary>查看正例共识的请求内容（只展示第 1 条示例）</summary>
 
-**U1，候选技能初判**
+**Stage 2，初判与示例任务合并发送**
 
 ```text
-Task: identify possible Skill terms in the target sentence. Skill is the only label. List each
-possible skill term, or represent None with has_skill=false and skills=[]. Return only a JSON
-object with boolean has_skill and string-list skills. If has_skill=true, skills must be nonempty.
+The following is a preliminary Skill annotation from self-annotation consensus.
 Target sentence: "Work in a way that is patient-centred and inclusive ."
+Preliminary annotation: {"has_skill": true, "skills": ["patient-centred", "inclusive"]}
+Use it as a reference. It may omit Skills or contain incorrect spans.
+
+Type-Related Features (TRFs) are words statistically associated with the presence of Skills in the corpus. A TRF may be a Skill itself, part of a longer Skill expression, or a context word indicating that a Skill is more likely to occur nearby. The vector-matched TRFs listed with each example are retrieval cues. They may be absent from the example text and do not establish Skill labels.
+Use the preliminary Skill annotation and the examples to identify relevant TRFs in the target. Check the entire sentence for overlooked cues even when the preliminary list is empty. Consider both Skill terms and contextual cues. Select only TRFs that occur in the target sentence. Copy each selected word exactly as written in the target.
+Return only a JSON object with a single field "trfs" containing an array of strings. If none apply, return {"trfs":[]}.
+Example 1: "You enjoy providing the best possible service demonstrating persistence, patience and attentiveness ."
+TRFs: ["responsibilities", "skills", "requirements", "leadership", "management"]
+
 ```
 
-**U2，从示例推断目标 TRF**
+**Stage 3，保留本次的分析回答，追加跨度任务**
 
 ```text
-TRFs are corpus-level terms related to Skill extraction. Based on the example sentences and their
-vector-matched TRFs, infer relevant TRFs for the target sentence. These TRFs are retrieval cues,
-not verified Skill spans or ground-truth annotations. Return only a JSON object: {"trfs": ["term",
-...]}. An empty list is allowed.
-Target sentence: "Work in a way that is patient-centred and inclusive ."
-Example 1: "You enjoy providing the best possible service demonstrating persistence patience and attentiveness ."
-TRFs: ["responsibilities", "skills", "requirements", "leadership", "agile"]
-[...]
-```
-
-**U3，在完整原句中标出技能**
-
-```text
-TRFs can also provide cues to peripheral wording, such as expressions of experience, proficiency,
-and job requirements. Use these cues together with the sentence context to distinguish peripheral
-wording from the skill concept itself. Retain words needed to specify the skill's object, domain,
-tool, or method; exclude wording that only describes experience, degree of proficiency, or
-requirements. For example, in experience in project planning, mark project planning. TRFs are
-auxiliary cues, not verified skill boundaries.
-Using the earlier Skill-term assessment and inferred TRFs, mark only Skill spans in the target
-sentence. Copy the target sentence character for character and only insert <skill> immediately
-before each Skill span and </skill> immediately after it. Preserve every space, punctuation mark,
-letter case, and other character exactly; do not rewrite or infer text. Tags must be balanced and
-cannot be empty, nested, overlapping, or redundant. If there is no Skill, copy the entire sentence
-unchanged. Before answering, remove the tags mentally and confirm the result is identical to the
-target sentence. Return only a JSON object with exactly one field, annotated_sentence, and no
-explanation.
-Positive example: {"annotated_sentence":"Use <skill>SQL</skill> ."}.
-Negative example: {"annotated_sentence":"No explicit skill ."}.
+For each TRF present in the target, examine the word itself and nearby phrases for missed Skills. Do not tag a word solely because it is a TRF. Check the full sentence for Skills even if no TRF was identified. In "three years of project management experience", "years" points to a nearby Skill and "management" forms part of it. Mark only "project management". Retain words needed to specify the skill's object, domain, tool, or method. Exclude wording that only describes experience, degree of proficiency, or requirements. TRFs are auxiliary cues, not verified skill boundaries.
+Revise the initial assessment as needed, including adding missed skills to an empty list. Using the earlier Skill-term assessment and the TRFs identified in the target, mark only Skill spans in the target sentence. Copy the target sentence character for character and only insert <skill> immediately before each Skill span and </skill> immediately after it. Preserve every space, punctuation mark, letter case, and other character exactly; do not rewrite or infer text. Tags must be balanced and cannot be empty, nested, overlapping, or redundant. If there is no Skill, copy the entire sentence unchanged. Before answering, remove the tags mentally and confirm the result is identical to the target sentence. Return only a JSON object with exactly one field, annotated_sentence, and no explanation. Positive example: {"annotated_sentence":"Use <skill>SQL</skill> ."}. Negative example: {"annotated_sentence":"No explicit skill ."}.
 Target sentence: "Work in a way that is patient-centred and inclusive ."
 ```
 
@@ -492,8 +470,9 @@ python -B .\code\trf_interaction\preview.py --run-id trf-sample-preview `
 
 在 `output/trf_interaction/.previews/<run-id>/` 查看 `manifest.json`、`input_snapshot.json` 和组内的初始断点、预测与状态文件。
 
-- **反思预览**可检查 `reflection_prefix`、`reflection_prompts` 和 `trf_history`。首句合格时，两轮共计划 6 次请求。后续工作区用运行时的回答更新，预览不能预知这些回答。
-- **采样预览**可检查三段 `prompts` 和编号 1～5 的待执行断点，计划 15 次请求。
+- **反思预览**可检查 `reflection_prefix`、`reflection_prompts` 和 `trf_history`。首句合格时，两轮共计划 4 次请求。后续工作区用运行时的回答更新，预览不能预知这些回答。
+- 加上 `--reflection-workspace revision_focus` 后，预览还会返回策略、预算、冻结模板包位置和首个待发请求 `first_reflection_request`。零轮或全部跳过时该字段为 `null`，原因见 `reflection_note`。已有回复可用 [`explain_revision_round()`](../code/trf_interaction/reflection.py) 离线核对某轮的候选、入选项、省略原因、字节增量和请求。该函数仅读取目标轮之前的标注和截至本轮已提交的线索。
+- **采样预览**可检查三段 `prompts` 和编号 1～5 的待执行断点，正常完成时为 10 次请求，首次未决裁决另计。
 
 预览不读取模型凭据、不启动线程池、不调用模型。要正式执行，请新建在线运行。预览不接受 `--resume` 或 `--reaggregate-from`。
 
@@ -505,11 +484,11 @@ python -B .\code\trf_interaction\preview.py --run-id trf-sample-preview `
 
 #### Input
 
-下面是三个独立实验，按需执行。前两项只需 TRF 基线，第三项需要覆盖相同查询的 [Helpfulness 基线](helpfulness_inference.md)。每条命令均限制为前 10 句，正式全量实验需使用覆盖全量的基线并去掉 `-Limit 10`。在线请求所需的环境变量见[第 1.1 节](#11-运行入口与全局参数)。
+下面的命令按需执行。全量范围反思和采样只需 TRF 基线，分歧筛选另需覆盖相同查询的 [Helpfulness 基线](helpfulness_inference.md)。每条命令均限制为前 10 句，正式全量实验需使用覆盖全量的基线并去掉 `-Limit 10`。在线请求所需的环境变量见[第 1.1 节](#11-运行入口与全局参数)。
 
 #### Process
 
-**全量范围内反思两轮。** `all` 表示在限定的查询中选择 TRF 已完成的句子。若 10 句均已完成基线推理，两轮共计划 `10 × 2 × 3 = 60` 次请求。
+**全量范围内反思两轮。** `all` 表示在限定的查询中选择 TRF 已完成的句子。若 10 句均已完成基线推理，两轮共计划 `10 × 2 × 2 = 40` 次请求。
 
 ```powershell
 .\scripts\trf_interaction\run.ps1 -RunId trf-reflect-r2 `
@@ -517,7 +496,16 @@ python -B .\code\trf_interaction\preview.py --run-id trf-sample-preview `
   -Variant self_reflection -ReflectionRounds 2 -Limit 10 -Workers 4
 ```
 
-**五次独立采样。** 若每次都走完三个阶段，10 句共执行 50 个 sample，发起 150 次阶段调用。
+**复核近期标注变化。** 要让模型有机会看到局部往返，至少追加 3 轮。`-ReflectionRounds 0` 只保存策略并沿用基线，默认的 1 轮尚无历史变化可供复核。
+
+```powershell
+.\scripts\trf_interaction\run.ps1 -RunId trf-revision-r3 `
+  -TrfRun output/trf_inference/trf-demo `
+  -Variant self_reflection -Scope all -ReflectionRounds 3 `
+  -ReflectionWorkspace revision_focus -Limit 10 -Workers 4
+```
+
+**五次独立采样。** 10 条入选句共执行 50 次基线预测，正常完成时需要 100 次分析和标注请求，首次处理未决句的共享裁决另计。
 
 ```powershell
 .\scripts\trf_interaction\run.ps1 -RunId trf-sample-n5 `
@@ -645,13 +633,15 @@ output/trf_interaction/trf-reflect-both/
 
 1. **核对运行。** 按清单识别模式，检查分支、配置、输入数据和显式传入的参数。如果原始来源清单仍在，还会检查服务商。若需修改轮数、采样数、温度、模型或查询范围，应另建运行。
 2. **重放日志。** 校验完整断点与增量记录的 `checkpoint_sha256`、分组、位置和进度。反思把成功阶段的回复与用量写在同一条记录中，恢复时分别核对各组进度和用量序号，避免重复累计。增量日志只重放以换行结束的完整记录，忽略末尾未换行的残片。已换行的损坏记录会报错。混合实验须先通过所有反思组和证据组的校验。
-3. **恢复任务。** 反思仅为有待办阶段的句子重建工作区。逐阶段从后向前查找最近有效回复，缺少时回到基线。采样则保留成功位置，只补失败或未执行的位置。按 Ctrl+C 中断并发运行时，程序停止分派新任务，等待在途请求结束并保存可提交的结果。
+3. **恢复任务。** 反思仅为有待办阶段的句子重建工作区。按两步顺序读取最近一次已提交的线索和标注，尚未更新的阶段沿用基线结果。采样则保留成功位置，只补失败或未执行的位置。按 Ctrl+C 中断并发运行时，程序停止分派新任务，等待在途请求结束并保存可提交的结果。
+
+**策略随运行冻结。** `latest` 沿用 `reflection_version=3`，旧版清单缺少工作区字段时按此策略恢复。`revision_focus` 使用 `reflection_version=4`，从 `manifest.json` 的 `settings.revision_memory` 读取预算，从 `input_snapshot.json` 顶层的 `revision_prompt_pack` 读取冻结模板。程序在写入前重建各组待办句子的变化记录，逐字核对待执行的 Stage 3 任务。策略冲突、配置或模板包不兼容、已提交任务不一致都会停止恢复。切换策略请使用新 Run ID。
 
 | 中断位置 | 恢复动作 |
 | --- | --- |
-| 反思第 2 轮 Stage 2 已提交，第 3 阶段尚未成功 | 已有 5 条成功回复，使用当轮随 Stage 2 保存的 `stage3_prompts[1]`，只重试第 2 轮 Stage 3 |
+| 反思第 2 轮 Stage 2 已提交，第 3 阶段尚未成功 | 已有 3 条成功回复，使用当轮随 Stage 2 保存的 `stage3_prompts[1]`，只重试第 2 轮 Stage 3 |
 | 反思 Stage 2 返回无效 `trfs` | 失败回复不进入 `responses`，恢复时从该轮 Stage 2 继续 |
-| 第 4 次独立采样在 Stage 3 失败，另外 4 次成功 | 只重做 `sample_id=4` 的完整三阶段对话，位置编号保持不变 |
+| 第 4 次独立采样在 Stage 3 失败，另外 4 次成功 | 只重做 `sample_id=4` 的完整基线预测，位置编号保持不变 |
 | 模型已返回，但本次结果尚未写入断点 | 该反思阶段或该次完整采样可能重发 |
 | 所有任务都已成功提交，但导出中断 | 根据断点重建结果，无需重新请求模型 |
 
@@ -744,12 +734,13 @@ output/trf_interaction/trf-reflect-both/
 ```powershell
 python -B -m pytest -q -p no:cacheprovider `
   tests/test_trf_interaction.py tests/test_trf_reflection.py tests/test_trf_sampling.py `
+  tests/test_trf_revision_memory.py tests/test_trf_revision_prompts.py tests/test_trf_revision_integration.py `
   tests/test_trf_consensus_voting.py tests/test_trf_iou.py tests/test_trf_stage3_boundaries.py `
   tests/common/test_interaction_checkpoints.py tests/common/test_reflection_executor.py `
   tests/common/test_reflection_render.py tests/common/test_concurrent_executor.py
 ```
 
-覆盖三阶段提示词、工作区更新、零轮与分歧筛选、独立采样、投票与回退、异常输出、断点合并、并发调度、混合实验和 PowerShell 参数传递。运行整个离线测试集可用 `python -B -m pytest -p no:cacheprovider tests -q`。
+覆盖两阶段反思提示词、工作区更新、零轮与分歧筛选、独立采样、投票与回退、异常输出、断点合并、并发调度、混合实验和 PowerShell 参数传递。运行整个离线测试集可用 `python -B -m pytest -p no:cacheprovider tests -q`。
 
 </details>
 
@@ -759,14 +750,14 @@ python -B -m pytest -q -p no:cacheprovider `
 
 **[runner.py](../code/trf_interaction/runner.py)**、**[sources.py](../code/trf_interaction/sources.py)**、**[core.py](../code/trf_interaction/core.py)**
 
-两个证据模式都从 TRF 基线的 6 条消息出发，追加一条 Stage 4 用户消息。模型根据 Helpfulness 提供的材料复核原句，只返回含 `annotated_sentence` 的 JSON 对象。每个入选句子在每个证据组新增一次调用，各组独立使用基线。
+两个证据模式都从 TRF 基线的 4 条或 6 条消息出发，追加一条 Stage 4 用户消息。模型根据 Helpfulness 提供的材料复核原句，只返回含 `annotated_sentence` 的 JSON 对象。每个入选句子在每个证据组新增一次调用，各组独立使用基线。
 
 | `-Variant` | Stage 4 可见的材料 | `-Scope both` 生成的组 |
 | --- | --- | --- |
 | `evidence` | 按原顺序展示示例伪标注、帮助度评分和理由。评分表示示例对目标句的帮助程度，保留全部示例 | `evidence_all`、`evidence_disagree` |
 | `evidence_answer` | 上述材料加上 Helpfulness 的初始 Stage 3 候选答案，TRF 可自行保留或修正原判断 | `evidence_answer_all`、`evidence_answer_disagree` |
 
-证据模式和混合实验都需要两份基线。程序先核对完整来源的查询编号、原句、检索参数和入选示例顺序，再按 `idx` 应用 `-Limit`。`all` 范围的证据组要求两边都已完成该句，`disagree` 还要求双方的初始跨度不同。默认范围 `both` 分别执行这两组。
+证据模式和混合实验都需要两份基线。程序先核对完整来源的查询编号、原句、检索参数和入选示例顺序，再按 `idx` 应用 `-Limit`。Helpfulness 已完成的评分须按示例顺序逐条对应，分值为 1～5 的整数，理由为 1～16 词。读取已解析的评分时使用与基线相同的校验规则。`all` 范围的证据组要求两边都已完成该句，`disagree` 还要求双方的初始跨度不同。默认范围 `both` 分别执行这两组。
 
 `-Variant all` 依次运行两种证据交互和[自我反思](#2-自我反思流程)。搭配默认的 `-Scope both` 时共六组，四组证据交互和两组反思。反思组沿用[各自的筛选规则](#21-筛选目标句与确定轮数)，全量反思只要求 TRF 已完成该句。证据模式和混合实验均串行执行，不接受 `-Workers`。单独运行证据模式时也不传 `-ReflectionRounds`。
 

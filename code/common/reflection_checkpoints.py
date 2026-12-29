@@ -3,7 +3,9 @@
 from common.checkpoint_log import UPDATES, replay_updates
 from common.io_utils import atomic_write_json, atomic_write_jsonl, indexed, read_jsonl, require
 from common.reflection_render import record_reflection_usage, valid_usage_counts
-from common.run_contract import STAGES, bind_checkpoint, check_identity, checked_checkpoint, publish_result, track_progress
+from common.run_contract import (
+    REFLECTION_STAGES, bind_checkpoint, check_identity, checked_checkpoint, publish_result, track_progress,
+)
 
 
 def _record_usage(manifest, event):
@@ -60,9 +62,9 @@ def replay_stages(root, manifest, saved):
         checked_checkpoint(event, manifest["config_sha256"], event["group"])
         group, idx, number, stage = (event[k] for k in ("group", "idx", "round", "stage"))
         require(type(idx) is int and type(number) is int and 1 <= number <= rounds
-                and stage in STAGES, "Invalid reflection position")
+                and stage in REFLECTION_STAGES, "Invalid reflection position")
         row = saved[group][idx]
-        position = (number - 1) * len(STAGES) + STAGES.index(stage)
+        position = (number - 1) * len(REFLECTION_STAGES) + REFLECTION_STAGES.index(stage)
         responses = row["responses"]
         key = (group, idx)
         require(position == positions.get(key, position) and position <= len(responses),
@@ -82,7 +84,7 @@ def replay_stages(root, manifest, saved):
                 and type(index) is int and 0 <= index <= len(requests)
                 and (next_usage is None or index == next_usage), "Invalid stage content or usage")
         next_usage = index + 1
-        final = position + 1 == len(STAGES) * rounds
+        final = position + 1 == len(REFLECTION_STAGES) * rounds
         prediction = event["prediction"] if final else None
         if position < len(responses):
             # A group snapshot was already replaced. Still recover any missing usage.

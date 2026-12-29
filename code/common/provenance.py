@@ -1,10 +1,31 @@
 """Source stamps shared by annotation consumers and frozen inference inputs."""
 
 from common.consensus import check_consensus
+from common.consensus.config import consensus_scope
 from common.io_utils import require, sha256_file, sha256_json
 from common.run_contract import STAGES, valid_digest
 
-PROMPT_SCHEMA = {"trf": "trf-three-stage-v1", "helpfulness": "helpfulness-three-stage-v1"}
+PROMPT_SCHEMA = {"trf": "trf-adjudication-v1", "helpfulness": "helpfulness-adjudication-v1"}
+SPAN_RULES = ("span_f1", "span_jaccard")
+
+
+def ranking_metadata(rule: str) -> dict[str, str]:
+    """Each scoring rule has exactly one supported ordering."""
+    if rule == "exact_votes":
+        return {"ranking_version": "skill-trf-ranking-v2", "tie_break": "score_desc, similarity_desc, idx_asc"}
+    if rule in SPAN_RULES:
+        return {"ranking_version": "skill-trf-ranking-v3",
+                "tie_break": "score_desc, valid_votes_desc, similarity_desc, idx_asc"}
+    raise ValueError(f"Unknown ranking rule: {rule}")
+
+
+def validate_retrieval(value):
+    """Validate and return just the ranking fields shared across the two branches."""
+    require(isinstance(value, dict) and all(type(value.get(k)) is int and value[k] > 0
+                                           for k in ("neighbors", "examples")), "Invalid retrieval counts")
+    metadata = ranking_metadata(value.get("ranking_rule"))
+    require(all(value.get(k) == v for k, v in metadata.items()), "Invalid or unsupported retrieval parameters")
+    return {key: value[key] for key in ("neighbors", "examples", "ranking_rule", *metadata)}
 
 
 def annotation_origin(manifest):
@@ -34,12 +55,16 @@ def check_dataset(origin, path, records):
                 (r["idx"], r["sentence"]) for r in records)), "Example dataset or selected rows differ")
 
 
+@consensus_scope()
 def check_inference_source(settings, branch):
-    require(settings.get("prompt_schema") == PROMPT_SCHEMA[branch],
+    require(branch in PROMPT_SCHEMA and settings.get("prompt_schema") == PROMPT_SCHEMA[branch],
             f"Incompatible {branch} prompt_schema. Rebuild the baseline.")
+    require(type(settings.get("stage1_max_tokens")) is int and settings["stage1_max_tokens"] > 0,
+            "Invalid stage1_max_tokens. Rebuild the baseline.")
     upstream = settings.get("upstream")
     require(isinstance(upstream, dict), "Missing inference source")
     check_origin(upstream.get("annotation"))
+    check_origin(upstream.get("query_annotation"))
     if branch == "trf":
         trf = upstream.get("trf")
         require(isinstance(trf, dict) and valid_digest(trf.get("trf_sha256"))

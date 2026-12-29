@@ -1,4 +1,4 @@
-"""Freeze private prefixes, review tasks and first-round workspaces without online calls."""
+"""Freeze private prefixes, interaction tasks and first-round workspaces without online calls."""
 
 from pathlib import Path
 import sys
