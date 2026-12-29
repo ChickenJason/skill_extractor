@@ -13,7 +13,6 @@ import pytest
 from common import checkpoint_log, run_contract
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from common.qwen_client import QwenRequestError
-from common.skill_spans import PARSER_VERSION
 from fusion_agent import checkpoints, executor, runner
 from tests.run_fixtures import comparable_bytes, header, inference_source, publish_results
 
@@ -451,7 +450,9 @@ def test_resume_rejects_changed_fusion_provider_or_model(root, damage):
     else:
         manifest["model"] = {"provider": "openai"}
     atomic_write_json(path, manifest)
-    with pytest.raises(ValueError, match="provider|configuration"):
+    message = {"model": "unexpected .*model", "provider": "unexpected .*prompt_version",
+               "settings": "Frozen configuration changed"}
+    with pytest.raises(ValueError, match=message[damage]):
         run("--resume")
     assert load_json(path) == manifest
 

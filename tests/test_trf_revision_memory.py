@@ -1,9 +1,10 @@
 """Deterministic, position-based TRF revision history."""
 
 import pytest
-
-from trf_interaction.revision_memory import (
-    annotation_snapshot, build_revision_memory, classify_changes, compare_annotations,
+from common.revision_memory import (
+    annotation_snapshot,
+    build_revision_memory,
+    compare_annotations,
 )
 
 
@@ -17,21 +18,23 @@ def memory(sentence, *positions):
         snapshot(sentence, n, spans) for n, spans in enumerate(positions)])
 
 
-@pytest.mark.parametrize("old,new,kind", [
-    ([], [(0, 2)], "add"),
-    ([(1, 2)], [], "remove"),
-    ([(1, 2)], [(0, 2)], "expand"),
-    ([(0, 4)], [(1, 3)], "shrink"),
-    ([(0, 2), (3, 5)], [(0, 5)], "merge"),
-    ([(0, 5)], [(0, 2), (3, 5)], "split"),
-    ([(0, 2)], [(1, 4)], "replace"),
-    ([(0, 2), (2, 4)], [(1, 3), (3, 5)], "replace"),
+@pytest.mark.parametrize("old,new", [
+    ([], [(0, 2)]),
+    ([(1, 2)], []),
+    ([(1, 2)], [(0, 2)]),
+    ([(0, 4)], [(1, 3)]),
+    ([(0, 2), (3, 5)], [(0, 5)]),
+    ([(0, 5)], [(0, 2), (3, 5)]),
+    ([(0, 2)], [(1, 4)]),
+    ([(0, 2), (2, 4)], [(1, 3), (3, 5)]),
 ])
-def test_components_and_offline_classification(old, new, kind):
+def test_change_components_and_memory(old, new):
     sentence = "abcdef"
     pair = [snapshot(sentence, 0, old), snapshot(sentence, 1, new)]
     components = compare_annotations(*pair)
-    assert classify_changes(components, 1) == [kind]
+    assert len(components) == 1
+    assert components[0].before == pair[0].spans
+    assert components[0].after == pair[1].spans
     assert memory(sentence, old[::-1], new[::-1]) == [{
         "round": 1, "before": [sentence[a:b] for a, b in old],
         "after": [sentence[a:b] for a, b in new],

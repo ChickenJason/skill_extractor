@@ -1,16 +1,54 @@
 """Schedule independent reflection tasks while committing each stage on the caller."""
 
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from time import perf_counter
+from typing import Any
 
 from common.checkpoint_log import CheckpointLog
-from common.concurrent_executor import MeasuredClient, Performance, run_ready_requests, thread_clients
-from common.failed_responses import FailedResponses
-from common.io_utils import atomic_write_json
+from common.concurrent_executor import (
+    MeasuredClient,
+    Performance,
+    run_ready_requests,
+    thread_clients,
+)
+from common.failed_responses import FailedResponses, format_failure, request_failure
+from common.io_utils import atomic_write_json, require
 from common.qwen_runtime import create_client
 from common.reflection_checkpoints import commit_stage, publish_groups
+from common.reflection_render import normalized_usage
 from common.run_contract import REFLECTION_STAGES
+from common.skill_spans import parse_stage3_with_annotation
+
+
+def run_reflection_step(client: Any, prompt: dict[str, Any], generation: dict[str, Any],
+                        *, secrets: list[str] | None = None,
+                        read_stage2: Callable[[str], dict] | None = None) -> dict[str, Any]:
+    """Parse each reply once. Only a valid Stage 2 reply can commit the frozen Stage 3 task."""
+    stage = prompt["stage"]
+    try:
+        raw = client.chat(deepcopy(prompt["messages"]), temperature=float(generation["temperature"]),
+                          max_tokens=int(generation["max_tokens"]))
+    except Exception as error:  # noqa: BLE001 - Record client failures for exact-stage retry.
+        return request_failure(stage, error, secrets)
+    content = None
+    try:
+        content = raw["content"]
+        usage = normalized_usage(raw.get("usage"))
+        require(isinstance(content, str), "Missing model response text")
+        result = {"status": "complete", "content": content, "prediction": None, "error": None,
+                  "workspace_payload": None, "usage": usage}
+        if stage == "stage2" and read_stage2 is not None:
+            result["workspace_payload"] = read_stage2(content)
+            result["stage3_prompt"] = prompt["stage3_template"]
+        elif stage == "stage3":
+            result["prediction"], _, result["workspace_payload"] = parse_stage3_with_annotation(
+                content, prompt["sentence"])
+    except (ValueError, TypeError, KeyError) as error:
+        return format_failure(stage, error, content, secrets)
+    return result
 
 
 def _remaining(state):

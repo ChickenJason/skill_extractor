@@ -12,7 +12,6 @@ from common.inline_spans import (
 )
 
 JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
-PARSER_VERSION = "inline-parser-v5.1"
 
 
 def _json_object(value: str) -> dict[str, Any] | None:
@@ -216,7 +215,6 @@ def parse_raw_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "request_status": sample["status"],
                     "parse_status": parse_status,
                     "parse_error": parse_error,
-                    "parser_version": PARSER_VERSION,
                     "recovery_methods": parsed["recovery_methods"],
                     "reconstruction_status": parsed["reconstruction_status"],
                     "source_edit_summary": parsed["source_edit_summary"],

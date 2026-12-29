@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-RESERVED_TAGS = ("<skill>", "</skill>")
+from common.io_utils import validate_sentence_records
 
 
 def load_prompt_template(path: Path) -> str:
@@ -21,31 +21,7 @@ def load_prompt_template(path: Path) -> str:
 
 
 def validate_records(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        raise TypeError("Dataset root must be a JSON list")
-
-    indexes: set[int] = set()
-    records: list[dict[str, Any]] = []
-    for position, item in enumerate(value):
-        if not isinstance(item, dict):
-            raise TypeError(f"record[{position}] must be a JSON object")
-        if {"idx", "sentence"} - set(item):
-            raise ValueError(f"record[{position}] must contain idx and sentence")
-        idx = item["idx"]
-        sentence = item["sentence"]
-        if type(idx) is not int:
-            raise TypeError(f"record[{position}].idx must be an integer")
-        if idx in indexes:
-            raise ValueError(f"Duplicate idx: {idx}")
-        if not isinstance(sentence, str) or not sentence.strip():
-            raise ValueError(f"record[{position}].sentence must be non-empty")
-        if any(tag in sentence for tag in RESERVED_TAGS):
-            raise ValueError(
-                f"record[{position}].sentence contains a reserved inline tag"
-            )
-        indexes.add(idx)
-        records.append({"idx": idx, "sentence": sentence})
-    return records
+    return validate_sentence_records(value, forbid_inline_tags=True)
 
 
 def render_prompt(template: str, sentence: str) -> str:

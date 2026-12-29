@@ -1,27 +1,27 @@
 """Offline source validation and independent Stage 4 experiments with a fake client."""
 
+import json
+import sys
 from collections import Counter
 from copy import deepcopy
-import json
 from pathlib import Path
-import sys
 
 import pytest
 
-CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
-if str(CODE_ROOT) not in sys.path:
+if str(CODE_ROOT := Path(__file__).resolve().parents[1] / "code") not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header, publish_results, inference_source
-from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from common.initial_assessment import consensus_answer
-from demo_retrieval.ranking import ranking_metadata
+from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from common.qwen_client import QwenRequestError
-from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction
+from common.skill_spans import parse_response_with_reconstruction
+from demo_retrieval.ranking import ranking_metadata
 from helpfulness_inference.core import build_prompts as helpful_prompts
 from trf_inference.core import build_prompts as trf_prompts
 from trf_interaction import core, runner, sources
 from trf_interaction.AskQwen_interaction import run_stage4
+
+from tests.run_fixtures import header, inference_source, publish_results
 
 
 def raw(content):
@@ -39,7 +39,6 @@ def span(sentence, start, end):
 
 def source_fixture(root):
     """5 common valid (3 disagree), plus one failure in each branch."""
-    parameters = {"neighbors": 50, "examples": 16, "ranking_rule": "span_f1", **ranking_metadata("span_f1")}
     demos = []
     for idx, sentence, spans in [(200, "SQL and SQL", [span("SQL and SQL", 0, 3), span("SQL and SQL", 8, 11)]),
                                   (201, "Nothing required .", [])]:
@@ -77,7 +76,7 @@ def source_fixture(root):
                 spans = []
             if idx == 2 and branch == "helpfulness":
                 spans = []
-            prediction, audit = parse_response_with_reconstruction("stage3", tagged(sentence, spans), sentence)
+            prediction, audit = parse_response_with_reconstruction(tagged(sentence, spans), sentence)
             ratings = {"helpfulness": [{"example_id": i, "score": 4, "reason": f"Peer reason {i}."}
                                         for i in range(1, len(selected) + 1)]}
             responses = {"stage1": consensus_answer(target),
@@ -104,7 +103,7 @@ def source_fixture(root):
                               "responses": responses, "parsed": parsed, "example_id_map": mapping})
             snapshots.append({**target, "retrieval": evidence, "prompts": prompts})
             prompt_rows.append({"idx": idx, "prompts": prompts})
-        settings = {**inference_source(branch), "retrieval": parameters, "model": {"name": "fixture-qwen", "enable_thinking": False, "structured_output": True},
+        settings = {**inference_source(branch, ranking_rule="span_f1"), "model": {"name": "fixture-qwen", "enable_thinking": False, "structured_output": True},
                     "generation": {"temperature": 0., "max_tokens": 1024, "timeout_seconds": 120., "max_retries": 5}}
         manifest = {**header(branch=branch, records=snapshots), "run_id": branch, "status": "completed_with_errors", "settings": settings,
                     "summary": {"expected_queries": 7, "statuses": {"complete": 6, "format_error": 1}}}
@@ -131,8 +130,7 @@ def args(roots, *extra):
 
 
 def track_reflection_calls(monkeypatch, reflection, stage2_parser):
-    from common import reflection_state
-    from trf_interaction import AskQwen_interaction
+    from common import reflection_executor, reflection_state
 
     counts = Counter()
 
@@ -147,7 +145,7 @@ def track_reflection_calls(monkeypatch, reflection, stage2_parser):
 
     track(reflection, stage2_parser, "stage2")
     track(reflection_state, "_stage3_payload", "saved_stage3")
-    track(AskQwen_interaction, "parse_stage3_with_annotation", "stage3")
+    track(reflection_executor, "parse_stage3_with_annotation", "stage3")
     track(reflection_state, "render_reflection_messages", "messages")
     return counts
 
@@ -226,7 +224,7 @@ class Client:
 
 
 def test_six_independent_groups_and_scope_only_scheduling(fixture):
-    root, roots = fixture
+    _, roots = fixture
     client = Client()
     result = runner.run(args(roots), client_factory=lambda **_: client)
     assert result["cohort"]["N"] == 5
@@ -344,6 +342,7 @@ def test_skip_failure_resume_frozen_sources_and_changed_spans(fixture):
     predictions = read_jsonl(root / "evidence_all/predictions.jsonl")
     assert predictions[0]["prediction"] is None and predictions[1]["prediction"] is None
     processed = read_jsonl(root / "evidence_all/process.jsonl")
+    assert all("parser_version" not in row for row in processed)
     assert processed[0]["baseline_prediction"] is not None
     assert processed[0]["prediction_origin"] == "none"
     assert processed[1]["responses"]["stage4"]["content"] == client.actions[2]
@@ -410,11 +409,15 @@ def mutate_rows(path, callback):
         publish_results(path.parent)
 
 
-@pytest.mark.parametrize("rule,version", [("exact_votes", "v2"), ("span_f1", "v3"), ("span_jaccard", "v3")])
-def test_only_the_current_ranking_metadata_is_accepted(rule, version):
+@pytest.mark.parametrize("rule", ["exact_votes", "span_f1", "span_jaccard"])
+def test_only_the_current_ranking_metadata_is_accepted(rule):
+    order = ("score_desc, similarity_desc, idx_asc" if rule == "exact_votes"
+             else "score_desc, valid_votes_desc, similarity_desc, idx_asc")
+    assert ranking_metadata(rule) == {"tie_break": order}
     current = {"neighbors": 50, "examples": 16, "ranking_rule": rule, **ranking_metadata(rule)}
-    assert current["ranking_version"] == f"skill-trf-ranking-{version}"
     assert sources.validate_parameters(current) == current
+    with pytest.raises(ValueError, match="unsupported retrieval"):
+        sources.validate_parameters({**current, "ranking_version": "skill-trf-ranking-v3"})
     other = "span_f1" if rule == "exact_votes" else "exact_votes"
     with pytest.raises(ValueError, match="unsupported retrieval"):
         sources.validate_parameters({**current, **ranking_metadata(other)})
@@ -645,7 +648,7 @@ def test_source_responses_are_not_reparsed_during_run_or_resume(fixture):
     mutate_rows(roots["trf"] / "predictions.jsonl", lambda rows: rows[0].update(
         prediction={"has_skill": False, "spans": []}))
     for branch, directory in roots.items():
-        def change_process(rows):
+        def change_process(rows, branch=branch):
             rows[0]["responses"]["stage3"]["content"] = f"Original {branch} Stage 3 prose, not JSON."
             rows[0]["parsed"]["stage3"] = {"historical_audit": "retained without comparison"}
             if branch == "helpfulness":
@@ -970,12 +973,12 @@ def test_source_manifests_are_read_once_and_frozen(fixture, monkeypatch, changed
     assert settings["generation"] == original["trf"]["settings"]["generation"]
 
 
-@pytest.mark.parametrize("field", ["schema_version", "parser_version"])
-def test_interaction_snapshot_versions_are_still_checked(fixture, field):
+@pytest.mark.parametrize("field", ["schema_version", "parser_version", "future_field"])
+def test_interaction_snapshot_rejects_unexpected_fields(fixture, field):
     _, roots = fixture
     frozen = sources.freeze_sources(roots["trf"], roots["helpfulness"])
     frozen[field] = "unsupported"
-    with pytest.raises(ValueError, match="Unsupported interaction snapshot version"):
+    with pytest.raises(ValueError, match="interaction snapshot fields"):
         sources.validate_snapshot(frozen)
 
 

@@ -153,7 +153,7 @@ class SharedAdjudication:
         self.directory = directory
         self.max_tokens = settings["stage1_max_tokens"]
         self.scope = sha256_json([
-            "skill-adjudication-v1",
+            "shared_stage1",
             manifest["provider"]["resolved"], manifest["provider"].get("base_url"),
             settings["model"], self.max_tokens, settings["generation"]["temperature"],
         ])

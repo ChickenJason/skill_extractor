@@ -14,10 +14,10 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header, inference_source, publish_results
-from common.run_contract import RUN_SCHEMA, bind_checkpoint, checked_checkpoint, inference_inputs
+from tests.run_fixtures import header, inference_source, publish_results, with_extra_field
+from common.run_contract import bind_checkpoint, checked_checkpoint, inference_inputs
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, sha256_json
-from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction
+from common.skill_spans import parse_response_with_reconstruction
 from bidirectional_interaction import checkpoints, prompts, runner, sources, state
 from bidirectional_interaction.prompts import BRANCHES, prediction_payload
 
@@ -32,7 +32,14 @@ ANSWERS = [
 
 
 def prediction(content):
-    return parse_response_with_reconstruction("stage3", content, SENTENCE)[0]
+    return parse_response_with_reconstruction(content, SENTENCE)[0]
+
+
+def test_prediction_payload_uses_original_offsets_for_unsorted_spans():
+    value = prediction(ANSWERS[2])
+    value["spans"].reverse()
+    assert prediction_payload(SENTENCE, value) == json.loads(ANSWERS[2])
+    assert value["spans"][0]["text"] == "Python"
 
 
 def make_sources(root, count=1):
@@ -218,7 +225,7 @@ def test_private_prefix_and_latest_frozen_pair_only(setup, monkeypatch, rounds):
     assert result["planned_logical_calls"] == 2 * rounds and not result["has_errors"]
     root = root_of(result)
     manifest = load_json(root / "manifest.json")
-    assert manifest["schema_version"] == RUN_SCHEMA
+    assert {"schema_version", "parser_version"}.isdisjoint(manifest)
     assert {"template_sha256", "prompts_sha256"}.isdisjoint(manifest)
     snapshot = load_json(root / "input_snapshot.json")["records"][0]
     steps = read_jsonl(root / "checkpoints.jsonl")[0]["rounds"]
@@ -797,20 +804,32 @@ def test_retry_uses_saved_user_text_and_task_without_comparison(setup, branch):
     assert load_json(path) == snapshot
 
 
-@pytest.mark.parametrize("field", ["prompts_sha256", "template_sha256", "prompt_schema"])
-def test_resume_rejects_retired_metadata_and_unmarked_sources(setup, field):
+def test_bidirectional_snapshot_fields_are_checked_with_intact_record_digest(setup):
+    roots, _, factory, _ = setup
+    root = root_of(runner.run(args(roots), client_factory=factory))
+    path = root / "input_snapshot.json"
+    original = load_json(path)
+    assert set(original) == {"records"}
+    for field in ("parser_version", "future"):
+        atomic_write_json(path, {**original, field: 1})
+        with pytest.raises(ValueError, match="bidirectional snapshot fields"):
+            runner.run(args(None, "--resume"), client_factory=factory)
+
+
+@pytest.mark.parametrize("layer,field", [
+    ((), "prompts_sha256"), ((), "template_sha256"), ((), "future"),
+    (("settings",), "parser_version"), (("settings", "branches", "trf"), "future"),
+    (("sources", "trf"), "schema_version"), (("sources", "helpfulness"), "prompt_schema"),
+])
+def test_resume_rejects_extra_manifest_fields_with_valid_identity(setup, layer, field):
     roots, clients, factory, _ = setup
     clients["trf"].actions[1] = RuntimeError("retry")
     root = root_of(runner.run(args(roots), client_factory=factory))
     path = root / "manifest.json"
-    manifest = load_json(path)
-    if field == "prompt_schema":
-        manifest["sources"]["helpfulness"].pop(field)
-    else:
-        manifest[field] = "a" * 64
+    manifest = with_extra_field(load_json(path), layer, field, "a" * 64)
     atomic_write_json(path, manifest)
     before = {f.name: f.read_bytes() for f in root.iterdir() if f.is_file()}
-    with pytest.raises(ValueError, match="Incompatible bidirectional"):
+    with pytest.raises(ValueError, match=field):
         runner.run(args(None, "--resume"), client_factory=factory)
     assert all(len(client.messages) == 1 for client in clients.values())
     assert before == {f.name: f.read_bytes() for f in root.iterdir() if f.is_file()}

@@ -92,7 +92,7 @@ def test_review_only_changes_annotations_and_preserves_every_rating(setup, empty
 
 
 @pytest.mark.parametrize("rounds", [0, 1, 3])
-def test_preview_resume_and_fusion_accept_only_matching_version(setup, rounds, monkeypatch):
+def test_preview_resume_and_fusion_accept_only_matching_workspace(setup, rounds, monkeypatch):
     project, source = setup
     opts = options(source, rounds)
     with monkeypatch.context() as mp:
@@ -111,7 +111,7 @@ def test_preview_resume_and_fusion_accept_only_matching_version(setup, rounds, m
     snapshot = load_json(root / "input_snapshot.json")
     assert snapshot["revision_prompt_pack"] == revision_prompts.freeze_revision_pack()
     assert "revision_prompt_pack" not in snapshot["records"][0]
-    assert manifest["reflection_version"] == 4
+    assert "reflection_version" not in manifest and manifest["settings"]["reflection_workspace"] == "revision_focus"
     assert manifest["settings"]["revision_memory"] == revision_config()
     assert manifest["groups"] == [reflection.GROUP]
     for damage in ({"groups": []}, {"reflection_version": 3}, {"sources": {"trf": {}}},
@@ -123,7 +123,7 @@ def test_preview_resume_and_fusion_accept_only_matching_version(setup, rounds, m
     atomic_write_json(pair, {"trf": str(source_fixture(project / "parents")["trf"]),
                              "helpfulness": str(root)})
     frozen, sources, *_ = fusion.freeze_sources(project, pair, limit=1)
-    assert sources["helpfulness"]["reflection_version"] == 4
+    assert set(sources["helpfulness"]) == {"mode", "path", "run_id"}
     assert frozen["records"][0]["idx"] == 1
     monkeypatch.setattr(reflection_runner, "require_credentials", unexpected)
     assert not runner.run(resume_args())["has_errors"]
@@ -133,7 +133,7 @@ def test_preview_resume_and_fusion_accept_only_matching_version(setup, rounds, m
     assert files(root) == before
 
 
-def test_latest_omitted_and_explicit_are_identical_v3_runs(setup):
+def test_latest_omitted_and_explicit_are_identical_runs(setup):
     _, source = setup
     runs = []
     for extra in (("--run-id", "default"), ("--reflection-workspace", "latest")):
@@ -142,9 +142,9 @@ def test_latest_omitted_and_explicit_are_identical_v3_runs(setup):
         client = ReflectionClient({2: PLAIN})
         root = group(runner.run(opts, client_factory=lambda **_: client)).parent
         manifest, snapshot = load_json(root / "manifest.json"), load_json(root / "input_snapshot.json")
-        assert manifest["reflection_version"] == 3 and "groups" not in manifest
+        assert "reflection_version" not in manifest and manifest["groups"] == [reflection.GROUP]
         assert "revision_prompt_pack" not in snapshot
-        assert {"reflection_workspace", "revision_memory"}.isdisjoint(manifest["settings"])
+        assert manifest["settings"]["reflection_workspace"] == "latest" and "revision_memory" not in manifest["settings"]
         assert "reflection_memory" not in str(client.messages)
         runs.append((manifest["settings"], snapshot, client.messages))
     assert runs[0] == runs[1]

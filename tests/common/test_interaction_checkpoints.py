@@ -4,16 +4,25 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
-
-from tests.run_fixtures import comparable_bytes
-
-from tests import test_trf_sampling as ts, test_helpfulness_sampling as hs
-from tests import test_trf_reflection as tr, test_helpfulness_reflection as hr
-from tests.test_trf_interaction import fixture, args as mixed_args, Client
 from common import checkpoint_log, io_utils
-from common.qwen_client import QwenRequestError
-from common.run_contract import bind_checkpoint, checkpoint_identity
 from common.io_utils import load_json, read_jsonl
+from common.qwen_client import QwenRequestError
+from common.run_contract import (
+    bind_checkpoint,
+    checkpoint_identity,
+    require_run_header,
+    revision_config,
+)
+
+from tests import test_helpfulness_reflection as hr
+from tests import test_helpfulness_sampling as hs
+from tests import test_trf_reflection as tr
+from tests import test_trf_sampling as ts
+from tests.run_fixtures import comparable_bytes, with_extra_field
+from tests.test_trf_interaction import Client
+from tests.test_trf_interaction import args as mixed_args
+
+fixture = tr.fixture
 
 
 @pytest.fixture(params=["trf-reflect", "help-reflect", "trf-sample", "help-sample"])
@@ -47,6 +56,67 @@ def run_case(request, fixture, monkeypatch):
         return result, api.messages
 
     return run, group, reflect
+
+
+def test_run_and_snapshot_field_sets_are_checked_before_resume(run_case):
+    from common.revision_prompts import freeze_revision_pack
+
+    run, group, reflect = run_case
+    run()
+    path = group.parent / "manifest.json"
+    original = load_json(path)
+    mode, branch = original["mode"], original["branch"]
+    require_run_header(original, mode, branch)
+    for layer in ((), ("settings",), ("sources", branch)):
+        for field in ("schema_version", "offline_reaggregation", "prompt_schema", "future"):
+            damaged = with_extra_field(original, layer, field)
+            with pytest.raises(ValueError, match=field):
+                require_run_header(damaged, mode, branch)
+            io_utils.atomic_write_json(path, damaged)
+            with pytest.raises(ValueError, match=field):
+                run(resume=True)
+    if reflect:
+        assert original["groups"] == [group.name]
+        assert original["settings"]["reflection_workspace"] == "latest"
+        for field, error in (("groups", "groups"), ("reflection_workspace", "reflection workspace")):
+            damaged = {**original, "settings": original["settings"].copy()}
+            target = damaged if field == "groups" else damaged["settings"]
+            del target[field]
+            damaged["config_sha256"] = checkpoint_identity(damaged)
+            io_utils.atomic_write_json(path, damaged)
+            with pytest.raises(ValueError, match=error):
+                run(resume=True)
+        damaged = with_extra_field(original, ("settings",), "revision_memory", revision_config())
+        io_utils.atomic_write_json(path, damaged)
+        with pytest.raises(ValueError, match="revision_memory"):
+            run(resume=True)
+    else:
+        assert original["run_kind"] == "online" and "reaggregation_source" not in original
+        assert original["config_sha256"] != checkpoint_identity({**original, "run_kind": "offline_reaggregation"})
+        missing_kind = original.copy()
+        del missing_kind["run_kind"]
+        missing_kind["config_sha256"] = checkpoint_identity(missing_kind)
+        missing_kind["round_sha256"] = io_utils.sha256_json([missing_kind["config_sha256"], missing_kind["round"]])
+        io_utils.atomic_write_json(path, missing_kind)
+        with pytest.raises(ValueError, match="run_kind"):
+            run(resume=True)
+        for field, value in (("reaggregation_source", {}), ("run_kind", "other")):
+            damaged = with_extra_field(original, (), field, value)
+            io_utils.atomic_write_json(path, damaged)
+            with pytest.raises(ValueError, match=field):
+                run(resume=True)
+    io_utils.atomic_write_json(path, original)
+    snapshot_path = group.parent / "input_snapshot.json"
+    snapshot = load_json(snapshot_path)
+    assert set(snapshot) == {"records"}
+    for field, value in (("revision_prompt_pack", freeze_revision_pack()), ("parser_version", 1), ("future", True)):
+        # The digest covers records only, so adding a top-level key keeps it valid.
+        io_utils.atomic_write_json(snapshot_path, {**snapshot, field: value})
+        error = "revision prompt pack" if reflect and field == "revision_prompt_pack" else "snapshot"
+        with pytest.raises(ValueError, match=error):
+            run(resume=True)
+    io_utils.atomic_write_json(snapshot_path, snapshot)
+    assert not run(resume=True)[1]
 
 
 def test_failed_response_keeps_raw_text_and_retry_history(run_case):
@@ -328,10 +398,24 @@ def test_offline_voting_reads_durable_log_without_changing_source(module, fixtur
     assert before == {f: f.read_bytes() for f in root.rglob("*") if f.is_file()}
     header = group.parent / "manifest.json"
     saved = load_json(header)
-    del saved["offline_reaggregation"]
-    io_utils.atomic_write_json(header, saved)
-    with pytest.raises(ValueError, match="Frozen configuration changed"):
-        module.runner.run(module.runner.parse_args(["--run-id", "revote", "--resume"]))
+    assert saved["run_kind"] == "offline_reaggregation" and "offline_reaggregation" not in saved
+    assert saved["reaggregation_source"]["recovered_interruption"] is True
+    args = module.runner.parse_args(["--run-id", "revote", "--resume"])
+    require_run_header(saved, "multi_sample", saved["branch"])
+    for layer in ((), ("settings",), ("reaggregation_source",)):
+        for field in ("offline_reaggregation", "future"):
+            damaged = with_extra_field(saved, layer, field)
+            io_utils.atomic_write_json(header, damaged)
+            with pytest.raises(ValueError, match=field):
+                module.runner.run(args)
+    for field in ("run_kind", "reaggregation_source"):
+        damaged = saved.copy()
+        del damaged[field]
+        damaged["config_sha256"] = checkpoint_identity(damaged)
+        damaged["round_sha256"] = io_utils.sha256_json([damaged["config_sha256"], damaged["round"]])
+        io_utils.atomic_write_json(header, damaged)
+        with pytest.raises(ValueError, match=field):
+            module.runner.run(args)
     assert before == {f: f.read_bytes() for f in root.rglob("*") if f.is_file()}
 
 
@@ -480,8 +564,7 @@ def test_auto_dispatch_rechecks_sampling_header_under_lock(fixture, monkeypatch,
         if path == root / "manifest.json":
             reads.append(path)
         return load_json(path)
-    from trf_interaction import reflection_runner
-    from common import sampling
+    from common import reflection_runner, sampling
     for module in (tr.runner, reflection_runner, sampling):
         monkeypatch.setattr(module, "load_json", observe)
     assert not tr.runner.run(resume)["has_errors"]
@@ -523,8 +606,9 @@ def test_bad_evidence_metadata_is_retryable(fixture, mode, damage):
 
 
 def test_reflection_rejects_bad_usage_before_recording_success():
-    from trf_interaction.AskQwen_interaction import run_reflection_step
     from unittest.mock import Mock
+
+    from common.reflection_executor import run_reflection_step
 
     api = Mock()
     api.chat.return_value = {"content": "ok", "usage": {"total_tokens": -1}}
@@ -580,6 +664,7 @@ def test_resume_requires_published_progress_before_repair(run_case, monkeypatch,
     missing = group / "statuses.jsonl"
     missing.unlink()
     monkeypatch.setattr(io_utils, "_atomic_write", lambda *_: pytest.fail("unexpected repair"))
-    with pytest.raises(ValueError, match="checkpoint progress"):
+    message = "checkpoint_progress" if damage == "missing" else "checkpoint progress"
+    with pytest.raises(ValueError, match=message):
         run(resume=True)
     assert not missing.exists()

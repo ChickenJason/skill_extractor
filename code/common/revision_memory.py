@@ -35,6 +35,7 @@ def _regions(*sides):
     """Sweep connected components of positive overlap. Touching endpoints start a new one."""
     ordered = sorted((span, side) for side, spans in enumerate(sides) for span in spans)
     start = end = None
+    members: list[list[Span]] = []
     for span, side in ordered:
         if end is None or span[0] >= end:
             if end is not None:
@@ -52,27 +53,6 @@ def compare_annotations(prev, curr):
     old, new = set(prev.spans), set(curr.spans)
     return [Change(curr.number, start, end, before, after)
             for start, end, (before, after) in _regions(old - new, new - old)]
-
-
-def classify_changes(components, round_number):
-    """Optional offline labels, kept out of ranking, serialization and model inputs."""
-    def classify(old, new):
-        if not old or not new:
-            return "add" if new else "remove"
-        if len(old) == len(new) == 1:
-            a, b, _ = old[0]
-            c, d, _ = new[0]
-            if c <= a and b <= d:
-                return "expand"
-            if a <= c and d <= b:
-                return "shrink"
-        elif len(new) == 1:
-            return "merge"
-        elif len(old) == 1:
-            return "split"
-        return "replace"
-
-    return [classify(c.before, c.after) for c in components if c.number == round_number]
 
 
 def detect_reversions(history, changes):

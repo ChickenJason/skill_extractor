@@ -1,12 +1,10 @@
 {
-  "consensus_schema": "skill-span-exact-first-v1",
   "aggregation": {
     "min_valid_samples": 3,
     "min_support_ratio": 0.60,
     "min_no_skill_ratio": 0.80,
     "pair_iou": 0.10,
     "cluster_iou": 0.10,
-    "direct_iou": 0.40,
     "min_weighted_support": 0.34
   }
 }

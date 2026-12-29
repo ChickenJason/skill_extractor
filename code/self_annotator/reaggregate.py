@@ -16,11 +16,12 @@ if str(CODE_ROOT) not in sys.path:
 
 from self_annotator.config import load_annotation_run, load_config  # noqa: E402
 from common.consensus.config import consensus_scope  # noqa: E402
-from common.run_contract import RUN_SCHEMA, checkpoint_identity  # noqa: E402
+from common.run_contract import checkpoint_identity  # noqa: E402
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
     atomic_write_jsonl,
     build_self_annotation_run_paths,
+    jsonl_sha256,
     load_json,
     read_jsonl,
     require,
@@ -30,7 +31,9 @@ from common.io_utils import (  # noqa: E402
 )
 from self_annotator.ask_qwen import validate_config  # noqa: E402
 from self_annotator.parse_answers import parse_raw_records  # noqa: E402
-from self_annotator.validator import _validate_files, validate_outputs  # noqa: E402
+from self_annotator.validator import (  # noqa: E402
+    _check_evidence, _validate_artifacts, _validate_projections,
+)
 from self_annotator.records import (  # noqa: E402
     ARTIFACTS, AttemptLog, check_artifact, check_reference, frozen_records, published_hashes, verify_publication,
 )
@@ -44,9 +47,7 @@ from self_annotator.consensus import (  # noqa: E402
 )
 
 
-def _validate_source(
-    source_root: Path, config: dict[str, Any]
-) -> tuple[Path, list[dict[str, Any]], dict[str, Any]]:
+def _validate_source(source_root: Path) -> tuple[Path, list[dict[str, Any]], dict[str, Any]]:
     manifest_path = source_root / "manifest.json"
     raw_path = source_root / "raw" / "responses.jsonl"
     if not manifest_path.is_file():
@@ -56,8 +57,6 @@ def _validate_source(
     source_manifest = load_json(manifest_path)
     verify_publication(source_manifest)
     source_settings = source_manifest["settings"]
-    if source_settings["annotation_schema"] != config["annotation_schema"]:
-        raise ValueError("Source annotation schema is incompatible with the active config")
     if source_manifest["run_kind"] != "online":
         raise ValueError("Expected an online source")
     latest = AttemptLog(source_root, source_manifest,
@@ -69,16 +68,20 @@ def _validate_source(
 
 
 def _write_derived(paths, settings, parsed):
-    consensus, audit, uncertainty = aggregate_records(parsed, settings["aggregation"])
+    evidence = aggregate_records(parsed, settings["aggregation"])
+    selected = _write_projections(paths, settings, evidence)
+    return selected, evidence
+
+
+def _write_projections(paths, settings, evidence):
+    consensus, audit, uncertainty = evidence
     write_aggregation_outputs(paths.aggregated, consensus, audit, uncertainty)
     formal, decisions = select_annotations(consensus)
     write_selection_outputs(
         paths.selected, formal, decisions,
-        annotation_schema=settings["annotation_schema"],
-        consensus_schema=settings["consensus_schema"],
         dataset_id=settings["dataset_id"], source_sha256=settings["input_sha256"],
     )
-    return len(consensus), len(formal)
+    return len(formal)
 
 
 @consensus_scope()
@@ -100,10 +103,12 @@ def repair_derived(*, config_path, run_id):
     report = "selected/summary.json"
     if not (paths.root / report).exists():
         missing.append(report)
+    # Independently replay the local parsed file once, even when nothing is missing.
+    evidence = _check_evidence(paths, manifest)
     if missing:
         with TemporaryDirectory() as folder:
             temp = build_self_annotation_run_paths(Path(folder), {"runs_root": "."}, run_id)
-            _write_derived(temp, manifest["settings"], read_jsonl(parsed_path))
+            _write_projections(temp, manifest["settings"], evidence)
             for key, name in ARTIFACTS.items():
                 if key != "parsed_sha256":
                     check_artifact(temp.root / name, manifest[key])
@@ -119,7 +124,8 @@ def repair_derived(*, config_path, run_id):
                     atomic_write_jsonl(target, read_jsonl(source))
                 else:
                     atomic_write_json(target, load_json(source))
-    return _validate_files(paths, manifest)
+    check_reference(paths, manifest)
+    return _validate_projections(paths, manifest)
 
 
 @consensus_scope()
@@ -132,7 +138,7 @@ def reaggregate_run(
     paths = build_self_annotation_run_paths(PROJECT_ROOT, config["output"], run_id)
     source_root = source_root.resolve()
     before = sha256_file(source_root / "manifest.json")
-    raw_path, raw_records, source_manifest = _validate_source(source_root, config)
+    raw_path, raw_records, source_manifest = _validate_source(source_root)
     source_manifest_path = source_root / "manifest.json"
     raw_sha_before = sha256_file(raw_path)
     manifest_sha_before = sha256_file(source_manifest_path)
@@ -157,7 +163,6 @@ def reaggregate_run(
         "network_called": False,
     }
     manifest: dict[str, Any] = {
-        "schema_version": RUN_SCHEMA,
         "mode": "self_annotation",
         "provider": {"resolved": source_manifest["provider"]["resolved"]},
         "run_id": run_id,
@@ -170,43 +175,51 @@ def reaggregate_run(
     }
     manifest["config_sha256"] = checkpoint_identity(manifest)
     atomic_write_json(paths.manifest, manifest)
-    atomic_write_json(
-        paths.raw / "source_reference.json",
-        {
-            "source_run_root": str(source_root),
-            "source_run_id": source_manifest["run_id"],
-            "source_attempts_sha256": log_before,
-            "source_raw_path": str(raw_path),
-            "source_raw_sha256": raw_sha_before,
-            "source_manifest_path": str(source_manifest_path),
-            "source_manifest_sha256": manifest_sha_before,
-            "source_record_count": len(raw_records),
-            "network_called": False,
-        },
-    )
+    reference_path = paths.raw / "source_reference.json"
+    reference = {
+        "source_run_root": str(source_root),
+        "source_run_id": source_manifest["run_id"],
+        "source_attempts_sha256": log_before,
+        "source_raw_path": str(raw_path),
+        "source_raw_sha256": raw_sha_before,
+        "source_manifest_path": str(source_manifest_path),
+        "source_manifest_sha256": manifest_sha_before,
+        "source_record_count": len(raw_records),
+        "network_called": False,
+    }
 
     try:
+        atomic_write_json(reference_path, reference)
         parsed = parse_raw_records(raw_records)
-        atomic_write_jsonl(paths.parsed / "samples.jsonl", parsed)
+        parsed_path = paths.parsed / "samples.jsonl"
+        parsed_digest = jsonl_sha256(parsed)
+        atomic_write_jsonl(parsed_path, parsed)
+        require(sha256_file(parsed_path) == parsed_digest, "Written samples.jsonl differs from parsed samples")
 
-        count, selected = _write_derived(paths, settings, parsed)
+        selected, evidence = _write_derived(paths, settings, parsed)
+        hashes = published_hashes(paths)
+        require(hashes["parsed_sha256"] == parsed_digest, "Parsed samples.jsonl changed during reaggregation")
         manifest.update(
             {
                 "status": source_manifest["status"],
                 "publication_status": "published",
                 "completed_at": utc_now(),
                 "source_unchanged": True,
-                **published_hashes(paths),
+                **hashes,
                 "summary": {
                     "source_records": len(raw_records),
                     "parsed_samples": len(parsed),
-                    "consensus_records": count,
+                    "consensus_records": len(evidence[0]),
                     "formal_annotations": selected,
                 },
             }
         )
-        validate_outputs(paths, manifest)
+        verify_publication(manifest)
+        check_reference(paths, manifest)
+        _validate_artifacts(paths, manifest, expected_aggregation=evidence)
+
         def verify_source():
+            require(load_json(reference_path) == reference, "Derived source reference differs from source")
             if (sha256_file(log_path) != log_before or sha256_file(raw_path) != raw_sha_before
                     or sha256_file(source_manifest_path) != manifest_sha_before):
                 raise RuntimeError("Source files changed during offline reaggregation")

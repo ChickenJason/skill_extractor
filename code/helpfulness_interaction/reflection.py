@@ -4,12 +4,12 @@ import json
 
 from common.io_utils import require
 from common.prompt_templates import render_template
-from common.reflection_checkpoints import load_groups
+from common.reflection_executor import run_reflection_step as request_step
 from common.reflection_state import TwoStageReflection
-from common.revision_reflection import RevisionWorkspaceMixin, explain_revision_round as _explain_round
+from common.revision_reflection import RevisionWorkspaceMixin
+from common.revision_reflection import explain_revision_round as _explain_round
 from common.skill_prompts import NO_EXAMPLES, REFLECTION_STAGE3_OUTPUT, reflection_context
 from helpfulness_inference.core import MAX_REASON_WORDS, parse_stage2, validate_reason_limit
-from trf_interaction.AskQwen_interaction import run_reflection_step as request_step
 
 GROUP = "self_reflection_all"
 
@@ -63,6 +63,11 @@ def _validate_examples(record):
 
 
 class ReflectionState(TwoStageReflection):
+    @staticmethod
+    def group_args(group, rounds):
+        require(group == GROUP, "Invalid Helpfulness reflection group")
+        return (rounds,)
+
     def __init__(self, record, rounds, checkpoint=None, *, validate_tasks=None):
         _validate_examples(record)
         super().__init__(record, rounds, checkpoint,
@@ -104,26 +109,3 @@ def explain_revision_round(record, responses, round_number, pack, budget, *, sta
                           baseline=record["history"], baseline_prediction=record["baseline_prediction"],
                           read_stage2=lambda content: parse_stage2(content, record["examples"]),
                           rating_output=rating_output(record), stage3_prompts=stage3_prompts)
-
-
-def prepare_states(records, rounds, manifest, *, saved=None, revision_pack=None):
-    settings = manifest["settings"]
-    revision = settings.get("reflection_workspace", "latest") == "revision_focus"
-    states = {}
-    validate_tasks = RevisionReflectionState.task_validator() if revision else None
-    for record in records:
-        idx = record["idx"]
-        checkpoint = saved[idx] if saved is not None else None
-        if revision:
-            states[idx] = RevisionReflectionState.prepare(
-                record, rounds, group_name=GROUP, checkpoint=checkpoint,
-                pack=revision_pack, budget=settings["revision_memory"]["budget"],
-                validate_tasks=validate_tasks)
-        else:
-            states[idx] = ReflectionState(record, rounds, checkpoint)
-    return states
-
-
-def load_states(root, records, rounds, manifest, *, revision_pack=None):
-    saved = load_groups(root, manifest, records, [GROUP])[GROUP]
-    return prepare_states(records, rounds, manifest, saved=saved, revision_pack=revision_pack)

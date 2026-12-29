@@ -16,7 +16,6 @@ if str(CODE_ROOT) not in sys.path:
 from common.provenance import check_origin
 from common.io_utils import atomic_write_json, require, sha256_file, sha256_json
 from embedding.context_embedding import DIMENSIONS, MODEL
-from common.run_contract import RUN_SCHEMA  # noqa: E402
 from common.io_utils import load_json, resolve_project_path  # noqa: E402
 from embedding.context_embedding import MAX_BATCH_SIZE, create_client, embed_texts  # noqa: E402
 from embedding.pickle_io import atomic_write_pickle  # noqa: E402
@@ -25,7 +24,9 @@ from embedding.pickle_io import atomic_write_pickle  # noqa: E402
 def validate_trfs(value: Any) -> list[str]:
     if not isinstance(value, dict) or not isinstance(value.get("trfs"), list):
         raise TypeError("TRF input must contain a trfs array")
-    if value.get("schema_version") != RUN_SCHEMA or value.get("mode") != "trf":
+    if value.get("mode") != "trf" or set(value) != {
+        "mode", "parameters", "corpus", "trfs", "annotation", "inputs",
+    }:
         raise ValueError("Expected a current TRF file. Run extract_trf with a new run-id.")
     ranked: list[tuple[int, str]] = []
     seen_ranks: set[int] = set()
@@ -50,7 +51,7 @@ def validate_trfs(value: Any) -> list[str]:
 
 def vector_metadata(path, words, dimension):
     return {"words_sha256": sha256_json(sorted(words)), "model": MODEL, "dimension": dimension,
-            "preprocessing": "literal-word-v1", "vectors_sha256": sha256_file(path)}
+            "preprocessing": "literal_word", "vectors_sha256": sha256_file(path)}
 
 
 def metadata_path(path):

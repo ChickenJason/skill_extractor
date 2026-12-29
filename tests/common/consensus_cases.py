@@ -34,9 +34,9 @@ CASES = {
               [(44, 51), (56, 70), (78, 90)], [(44, 51), (56, 63)]],
              "accepted", 1, "all_span_families_resolved", (56, 70)),
     202: Case([long202, [(0, 41)], [(10, 16), (17, 28), (33, 41)], long202, [(0, 41)]],
-              "unsolved", 0, "family_insufficient_overlap_votes"),
+              "accepted", 1, "all_span_families_resolved", (0, 16)),
     282: Case([long282, [], [(57, 102), (123, 131), (156, 168)], [], long282],
-              "unsolved", 1, "family_insufficient_overlap_votes", (148, 168)),
+              "accepted", 1, "all_span_families_resolved", (114, 137)),
     306: Case([base306 + extra for extra in [
         [(98, 148), (207, 291)], [(98, 148), (207, 243)], [(98, 148), (207, 291)],
         [(98, 148)], [(98, 118), (119, 148), (207, 243)],

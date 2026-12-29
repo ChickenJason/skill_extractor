@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
@@ -11,29 +10,18 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from common.io_utils import atomic_write_json, validate_run_id  # noqa: E402
+from common.inference_lifecycle import inference_main, preview_inference
 from trf_inference.runner import _prompt_records, load_inputs, parse_args  # noqa: E402
 
 
 def run(args):
-    validate_run_id(args.run_id)
-    if args.resume:
-        raise ValueError("--resume is only for online inference")
-    inputs = load_inputs(PROJECT_ROOT, args)
-    records = _prompt_records(inputs, args)
-    root = PROJECT_ROOT / "output" / "trf_inference" / ".previews" / args.run_id
-    root.mkdir(parents=True, exist_ok=False)
-    atomic_write_json(root / "prompts" / "records.json", records)
-    return {"preview_root": str(root), "queries": len(records)}
+    return preview_inference(
+        PROJECT_ROOT, args, "trf", load_inputs=load_inputs, generate=_prompt_records,
+    )
 
 
 def main(argv=None):
-    try:
-        print(json.dumps(run(parse_args(argv)), ensure_ascii=False, indent=2))
-        return 0
-    except Exception as error:
-        print(f"TRF preview failed: {error}", file=sys.stderr)
-        return 1
+    return inference_main(argv, "TRF", parse_args, run, preview=True)
 
 
 if __name__ == "__main__":

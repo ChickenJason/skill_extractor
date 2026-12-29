@@ -46,9 +46,9 @@ runner.py         按句子编号导出结果
 - `[]` 表示专家给出了答案，认为这句话里没有技能。即使两位专家都这样判断，Fusion 也会请模型再检查一次。
 - `null` 表示这位专家没有给出可用答案。只要另一位有答案，Fusion 就会继续处理。两份答案都是 `null` 时才跳过。
 
-以下命令在项目根目录用 PowerShell 执行，预览名为 `fusion-preview`，正式运行名为 `fusion-demo`。命令使用当前协议的专家目录。文中 `1222` 的预测及用量来自旧版提示词的归档实验，仅供参考。
+以下命令在项目根目录用 PowerShell 执行，预览名为 `fusion-preview`，正式运行名为 `fusion-demo`。命令使用通过来源校验的专家目录。文中 `1222` 的预测及用量来自当时的归档实验，仅供参考。
 
-Fusion 在读取两路专家结果前检查[来源协议](../code/fusion_agent/README.md)。基线必须提供当前分支的 `settings.prompt_schema` 及自标注来源，双向交互必须保存两路协议。续跑时核对 Fusion 清单中的 `sources.<branch>.prompt_schema` 和输入摘要，无需原始专家目录。缺少协议标记或带旧提示词摘要的目录请保留归档，另用新 Run ID 运行。
+Fusion 在读取两路专家结果前检查[来源清单](../code/fusion_agent/README.md)。`mode="fusion"` 的 `settings` 仅含 `model`、`generation`、`limit`。`sources.trf` 与 `sources.helpfulness` 各含 `mode`、`path`、`run_id`。只有 `multi_sample` 来源还须保存 `settings`、`config_sha256`、`input_sha256` 和 `results_sha256`。续跑时检查字段集合、Fusion 的 `config_sha256` 及输入快照的 `input_sha256`，无需原始专家目录。
 
 ## 1. 准备输入与离线预览
 
@@ -157,21 +157,21 @@ TRF 使用[两轮自我反思](trf_interaction.md#2-自我反思流程)，Helpfu
 #### Input
 
 - `config/fusion_demo.json`（第 1.1 节的来源清单）
-- `output/trf_inference/trf-demo/manifest.json`（TRF 的运行模式、版本和模型设置）
+- `output/trf_inference/trf-demo/manifest.json`（TRF 的运行模式、分支和模型设置）
 - `output/trf_inference/trf-demo/predictions.jsonl`（TRF 的句子编号、原句和技能预测）
 - `output/trf_inference/trf-demo/statuses.jsonl`（TRF 的逐句状态和错误信息）
-- `output/helpfulness_inference/helpfulness-demo/manifest.json`（Helpfulness 的运行模式、版本和模型设置）
+- `output/helpfulness_inference/helpfulness-demo/manifest.json`（Helpfulness 的运行模式、分支和模型设置）
 - `output/helpfulness_inference/helpfulness-demo/predictions.jsonl`（Helpfulness 的句子编号、原句和技能预测）
 - `output/helpfulness_inference/helpfulness-demo/statuses.jsonl`（Helpfulness 的逐句状态和错误信息）
 
 #### Process
 
-1. **检查运行目录。** 预览目录没有模型的最终预测，所以要选正式运行目录。程序核对专家名称、运行方式、版本、服务商和模型设置。当前要求 `schema_version=6`。采样和反思的清单要写明所用的基础推理结果，双向交互的清单要写明两位专家各自的来源。
+1. **检查运行目录。** 预览目录不可用。程序按专家的运行模式和分支核对清单、服务商及模型设置。基线须通过上游来源校验。独立反思须有与范围一致的 `groups` 和显式的 `settings.reflection_workspace`。`latest` 不带修订记忆和模板包，`revision_focus` 要求两者齐全。双向交互须提供两路来源。
 2. **核对句子编号。** 例如，TRF 的预测文件里有 `idx=5`，它的状态文件里就必须有且只有一条 `idx=5` 的记录，反过来也一样。每个文件里的编号都必须是整数，不能重复。Helpfulness 也按同样的规则检查。两位专家可以处理不同数量的句子。
 3. **核对原句和预测。** 原句要有实际内容，不能只有空白，也不能预先带有技能标签。状态为 `complete` 时，记录里不能有错误。只要标出了技能，`has_skill` 就应为 `true`。没有标出技能时，`has_skill` 应为 `false`，`spans` 应为 `[]`。
 4. **检查位置是否准确。** 按 `start` 和 `end` 从原句取出一段文字，结果必须和 `text` 完全相同，且不能全是空白。起止位置都要是整数，满足 `0 ≤ start < end ≤ len(sentence)`。程序按位置排序，两段技能可以挨着，但不能重叠。
 
-多次采样来源须为正式发布的 `completed` 或 `completed_with_errors` 运行。核对当前投票协议、输入和配置身份，以及 `multi_sample_all/` 下预测、状态、投票审计的索引和摘要。未发布的中断目录须先离线恢复。其他模式沿用原有来源检查。
+多次采样来源须为正式发布的 `completed` 或 `completed_with_errors` 运行。核对采样设置、输入摘要格式和配置身份，以及 `multi_sample_all/` 下预测、状态、投票审计的索引和摘要。未发布的中断目录须先离线恢复。在线来源禁止带 `reaggregation_source`，离线重聚合来源必须带此对象。
 
 合法空答 `[]` 和带 `has_errors=true` 的合法预测都提供证据。技术失败在 `source_statuses` 保留 `technical_error`，原因见 `sampling_evidence`。分支未选中该句时记为 `missing`。任一侧提供证据即计划一次裁决，双方均无证据则写 `skipped_source_invalid`。任一侧缺失均计入 `partial_inputs`。恢复校验冻结的来源、输入及请求计划，不依赖父目录。
 
@@ -226,7 +226,6 @@ TRF 使用[两轮自我反思](trf_interaction.md#2-自我反思流程)，Helpfu
 
 #### Input
 
-- `snapshot["schema_version"]`（快照的格式版本）
 - `snapshot["records"]`（入选的句子以及两位专家的预测和状态）
 
 #### Process
@@ -270,7 +269,7 @@ TRF 使用[两轮自我反思](trf_interaction.md#2-自我反思流程)，Helpfu
 
 #### Output
 
-- `output/fusion_agent/.previews/fusion-preview/input_snapshot.json`（保存 `schema_version` 和 `records`。每条记录包含 `idx`、`sentence`、`predictions` 和 `source_statuses`）
+- `output/fusion_agent/.previews/fusion-preview/input_snapshot.json`（顶层仅含 `records`。每条记录包含 `idx`、`sentence`、`predictions` 和 `source_statuses`）
 - `output/fusion_agent/.previews/fusion-preview/manifest.json`（记录上述两项统计、来源清单路径 `sources_config`、两位专家的运行信息 `sources.trf` 和 `sources.helpfulness`，以及快照摘要 `input_sha256`）
 - `output/fusion_agent/.previews/fusion-preview/checkpoints.jsonl`（每句一条初始断点，`prediction` 为 `null`，`attempts` 为空列表）
 

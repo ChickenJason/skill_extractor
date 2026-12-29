@@ -10,15 +10,17 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from common.consensus import canonical_prediction
 from common.consensus.config import consensus_scope
 from common.io_utils import (
+    SentenceRecordErrors,
     atomic_write_json,
     load_json,
     resolve_project_path,
     sha256_file,
     validate_run_id,
+    validate_sentence_records,
 )
-from common.run_contract import RUN_SCHEMA
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -49,19 +51,15 @@ def space_tokens(sentence: str) -> list[tuple[str, int, int]]:
 
 
 def validate_sources(value: Any) -> dict[int, str]:
-    if not isinstance(value, list):
-        raise TypeError("Sentence input must be a JSON array")
-    sentences: dict[int, str] = {}
-    for position, item in enumerate(value):
-        if not isinstance(item, dict):
-            raise TypeError(f"Input record {position} must be an object")
-        idx, sentence = item.get("idx"), item.get("sentence")
-        if type(idx) is not int or not isinstance(sentence, str) or not sentence.strip():
-            raise ValueError(f"Input record {position} needs an integer idx and non-empty sentence")
-        if idx in sentences:
-            raise ValueError(f"Duplicate input idx: {idx}")
-        sentences[idx] = sentence
-    return sentences
+    invalid = "Input record {position} needs an integer idx and non-empty sentence"
+    records = validate_sentence_records(
+        value, errors=SentenceRecordErrors(
+            root="Sentence input must be a JSON array", item="Input record {position} must be an object",
+            missing=None, invalid_idx=invalid, idx_error=ValueError, sentence=invalid,
+            duplicate="Duplicate input idx: {idx}",
+        ),
+    )
+    return {record["idx"]: record["sentence"] for record in records}
 
 
 def validate_decisions(
@@ -79,27 +77,18 @@ def validate_decisions(
             raise ValueError(f"Decision sentence differs from source for idx={idx}")
         status = item.get("status")
         details = item.get("accepted_span_details", [])
-        if not isinstance(details, list) or (status == "accepted" and not details):
+        if not isinstance(details, list) or (status == "accepted" and not details) or (
+            status == "negative" and details
+        ):
             raise ValueError(f"Decision spans are invalid for idx={idx}")
-        ranges: list[tuple[int, int]] = []
-        for span in details:
-            if not isinstance(span, dict):
-                raise TypeError(f"Accepted span must be an object for idx={idx}")
-            start, end, text = span.get("start"), span.get("end"), span.get("text")
-            if (
-                type(start) is not int
-                or type(end) is not int
-                or not isinstance(text, str)
-                or not 0 <= start < end <= len(sentence)
-                or not text.strip() or sentence[start:end] != text
-            ):
-                raise ValueError(f"Accepted span does not match the sentence for idx={idx}")
-            ranges.append((start, end))
-        ranges.sort()
-        if any(previous[1] > current[0] for previous, current in zip(ranges, ranges[1:])):
-            raise ValueError(f"Accepted spans overlap for idx={idx}")
+        if any(not isinstance(span, dict) for span in details):
+            raise TypeError(f"Accepted span must be an object for idx={idx}")
+        try:
+            canonical_prediction(sentence, {"has_skill": bool(details), "spans": details})
+        except ValueError as error:
+            raise ValueError(f"Invalid decision spans for idx={idx}: {error}") from error
         seen.add(idx)
-        decisions.append({"idx": idx, "status": status, "spans": ranges})
+        decisions.append({"idx": idx, "status": status})
     if seen != sentences.keys():
         raise ValueError("Decisions do not cover every input idx")
     return sorted(decisions, key=lambda item: item["idx"])
@@ -207,7 +196,7 @@ def extract_trfs(
     candidates.sort(key=lambda item: (-item["mutual_information"], item["word"]))
     selected = [{"rank": rank, **item} for rank, item in enumerate(candidates[:num_per_domain], 1)]
     return {
-        "schema_version": RUN_SCHEMA, "mode": "trf",
+        "mode": "trf",
         "parameters": {
             "rho": rho,
             "num_per_domain": num_per_domain,

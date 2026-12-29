@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from functools import partial
-import math
 from pathlib import Path
 import sys
 from typing import Any
@@ -16,7 +15,7 @@ if str(CODE_ROOT) not in sys.path:
 from common.inference_lifecycle import (  # noqa: E402
     inference_main, parse_inference_args, prompt_records, run_inference,
 )
-from common.io_utils import append_jsonl  # noqa: E402
+from common.io_utils import append_jsonl, approximately_equal
 from common.qwen_runtime import create_client, require_credentials  # noqa: E402
 from demo_retrieval.runtime import resolve_retrieval  # noqa: E402
 from helpfulness_inference.AskQwen_helpfulness import run_conversation  # noqa: E402
@@ -29,27 +28,14 @@ def parse_args(argv=None):
 
 def _same_inputs(saved: Any, generated: Any) -> bool:
     """Allow harmless floating-point drift in retrieval metadata on resume."""
-    if type(saved) is not type(generated):
-        return False
-    if isinstance(saved, dict):
-        return (saved.keys() == generated.keys() and all(
-            _same_inputs(saved[key], generated[key]) for key in saved
-        ))
-    if isinstance(saved, list):
-        return len(saved) == len(generated) and all(
-            _same_inputs(left, right) for left, right in zip(saved, generated)
-        )
-    if isinstance(saved, float):
-        return math.isclose(saved, generated, rel_tol=0.0, abs_tol=1e-12)
-    return saved == generated
+    return approximately_equal(saved, generated)
 
 
 def _prompt_records(inputs, args, progress=None, *, render=True):
     def prepare(query, evidence):
         prepared = (build_prompts(query, evidence) if render else
                     {"example_id_map": example_id_map(evidence), "max_reason_words": MAX_REASON_WORDS})
-        return {**prepared, "retrieval": evidence, "retrieval_source": inputs["source"],
-                "ranking_version": inputs["ranking_metadata"]["ranking_version"]}
+        return {**prepared, "retrieval": evidence, "retrieval_source": inputs["source"]}
 
     return prompt_records(inputs, args, progress, prepare)
 

@@ -27,8 +27,7 @@ def _load_source(root, branch):
     return {
         "predictions": predictions, "statuses": statuses, "process": process, "prompts": prompts,
         "settings": settings, "provider": manifest["provider"]["resolved"],
-        "metadata": {"path": str(root.resolve()), "run_id": manifest["run_id"],
-                     "parser_version": manifest["parser_version"], "prompt_schema": source_settings["prompt_schema"]},
+        "metadata": {"path": str(root.resolve()), "run_id": manifest["run_id"]},
     }
 
 

@@ -25,13 +25,9 @@ def _vote(value: Any, field: str, idx: int) -> int:
     return number
 
 
-def _reported_votes(consensus: Any) -> dict[str, int | None]:
-    """Preserve optional vote counts in retrieval evidence without requiring them to score."""
-    counts = {}
-    for field in ("valid_votes", "has_skill_votes", "no_skill_votes"):
-        value = consensus.get(field) if isinstance(consensus, dict) else None
-        counts[field] = value if type(value) is int and value >= 0 else None
-    return counts
+def _reported_votes(consensus: Any, idx: int) -> dict[str, int]:
+    return {field: _vote(consensus, field, idx)
+            for field in ("valid_votes", "has_skill_votes", "no_skill_votes")}
 
 
 def score_decision(decision: dict[str, Any]) -> dict[str, Any]:
@@ -49,7 +45,7 @@ def score_decision(decision: dict[str, Any]) -> dict[str, Any]:
         return {
             "ranking_rule": "exact_votes",
             "formula": "mean(accepted_span_details[].exact_votes)",
-            **_reported_votes(consensus),
+            **_reported_votes(consensus, idx),
             "accepted_span_exact_votes": exact_votes,
             "accepted_by": [item.get("accepted_by") for item in details],
             "mean_exact_votes": exact_mean,
@@ -58,11 +54,12 @@ def score_decision(decision: dict[str, Any]) -> dict[str, Any]:
     if status == "negative":
         if decision.get("accepted_span_details") != []:
             raise ValueError(f"Negative decision idx={idx} must have no accepted spans")
+        counts = _reported_votes(consensus, idx)
         return {
             "ranking_rule": "exact_votes",
             "formula": "no_skill_votes",
-            **_reported_votes(consensus),
-            "score": float(_vote(consensus, "no_skill_votes", idx)),
+            **counts,
+            "score": float(counts["no_skill_votes"]),
         }
     raise ValueError(f"Cannot score decision status {status!r} for idx={idx}")
 
@@ -95,7 +92,8 @@ def score_span_sets(
     idx = decision["idx"]
     _check_audit_identity(decision, audit)
     consensus = decision.get("existence_consensus")
-    valid = _vote(consensus, "valid_votes", idx)
+    counts = _reported_votes(consensus, idx)
+    valid = counts["valid_votes"]
     invalid = _vote(consensus, "invalid_votes", idx)
     indexes = audit.get("valid_sample_indexes")
     sample_labels = audit.get("sample_label_ids")
@@ -128,7 +126,7 @@ def score_span_sets(
     return {
         "ranking_rule": rule,
         "formula": f"sum(valid_sample_to_final_{rule}) / valid_votes",
-        **_reported_votes(consensus),
+        **counts,
         "invalid_votes": invalid,
         "per_sample": [{"sample_index": index, "score": float(value)}
                        for index, value in zip(indexes, per_sample)],
@@ -161,7 +159,7 @@ def load_span_scores(
             label_sets = list(audit["sample_label_ids"].values())
             for span in decision["accepted_span_details"]:
                 exact = sum(span["label_id"] in labels for labels in label_sets)
-                if not exact or ("exact_votes" in span and _vote(span, "exact_votes", idx) != exact):
+                if _vote(span, "exact_votes", idx) != exact or not exact:
                     raise ValueError(f"Uncertainty audit disagrees with exact_votes for idx={idx}")
         else:
             _check_audit_identity(decision, audits[idx])

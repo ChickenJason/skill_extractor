@@ -6,6 +6,7 @@ from copy import deepcopy
 import json
 from typing import Any
 
+from common.inline_spans import render_inline_spans
 from common.prompt_templates import render_template
 from common.run_contract import REFLECTION_STAGES
 from common.skill_prompts import (
@@ -22,10 +23,7 @@ def span_keys(prediction: dict[str, Any]) -> list[tuple[int, int, str]]:
 
 
 def annotate(sentence: str, prediction: dict[str, Any]) -> str:
-    result = sentence
-    for start, end, _ in reversed(span_keys(prediction)):
-        result = result[:start] + "<skill>" + result[start:end] + "</skill>" + result[end:]
-    return result
+    return render_inline_spans(sentence, prediction["spans"])
 
 
 def changed_spans(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:

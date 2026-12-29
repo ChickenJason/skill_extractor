@@ -3,19 +3,17 @@
 from common.consensus import check_consensus
 from common.consensus.config import consensus_scope
 from common.io_utils import require, sha256_file, sha256_json
-from common.run_contract import STAGES, valid_digest
+from common.run_contract import STAGES, annotation_settings, check_fields, valid_digest
 
-PROMPT_SCHEMA = {"trf": "trf-adjudication-v1", "helpfulness": "helpfulness-adjudication-v1"}
 SPAN_RULES = ("span_f1", "span_jaccard")
 
 
 def ranking_metadata(rule: str) -> dict[str, str]:
     """Each scoring rule has exactly one supported ordering."""
     if rule == "exact_votes":
-        return {"ranking_version": "skill-trf-ranking-v2", "tie_break": "score_desc, similarity_desc, idx_asc"}
+        return {"tie_break": "score_desc, similarity_desc, idx_asc"}
     if rule in SPAN_RULES:
-        return {"ranking_version": "skill-trf-ranking-v3",
-                "tie_break": "score_desc, valid_votes_desc, similarity_desc, idx_asc"}
+        return {"tie_break": "score_desc, valid_votes_desc, similarity_desc, idx_asc"}
     raise ValueError(f"Unknown ranking rule: {rule}")
 
 
@@ -24,27 +22,32 @@ def validate_retrieval(value):
     require(isinstance(value, dict) and all(type(value.get(k)) is int and value[k] > 0
                                            for k in ("neighbors", "examples")), "Invalid retrieval counts")
     metadata = ranking_metadata(value.get("ranking_rule"))
-    require(all(value.get(k) == v for k, v in metadata.items()), "Invalid or unsupported retrieval parameters")
+    require(value.keys() <= {"neighbors", "examples", "ranking_rule", "tie_break", "trf_top_k", "source"}
+            and value.get("tie_break") == metadata["tie_break"], "Invalid or unsupported retrieval parameters")
     return {key: value[key] for key in ("neighbors", "examples", "ranking_rule", *metadata)}
 
 
+@consensus_scope()
 def annotation_origin(manifest):
-    settings = manifest["settings"]
+    settings = annotation_settings(manifest)
     origin = {key: settings[key] for key in (
         "dataset_id", "input_sha256", "selected_count", "selected_indexes_sha256",
-        "selected_sentences_sha256", "consensus_schema", "aggregation", "aggregation_sha256")}
+        "selected_sentences_sha256", "aggregation", "aggregation_sha256")}
     origin.update({key: manifest[key] for key in ("run_id", "decisions_sha256", "audit_sha256")})
     check_origin(origin)
     return origin
 
 
 def check_origin(origin):
-    require(isinstance(origin, dict) and origin.get("run_id") and origin.get("dataset_id")
+    fields = {"dataset_id", "input_sha256", "selected_count", "selected_indexes_sha256",
+              "selected_sentences_sha256", "run_id", "decisions_sha256", "audit_sha256"}
+    require(isinstance(origin, dict) and set(origin) == fields | {"aggregation", "aggregation_sha256"}
+            and origin.get("run_id") and origin.get("dataset_id")
             and type(origin.get("selected_count")) is int and origin["selected_count"] >= 0
             and all(valid_digest(origin.get(key)) for key in (
                 "input_sha256", "selected_indexes_sha256", "selected_sentences_sha256",
                 "decisions_sha256", "audit_sha256")), "Missing self-annotation source identity")
-    check_consensus(origin)
+    check_consensus(origin, allowed_fields=fields)
 
 
 def check_dataset(origin, path, records):
@@ -56,21 +59,51 @@ def check_dataset(origin, path, records):
 
 
 @consensus_scope()
-def check_inference_source(settings, branch):
-    require(branch in PROMPT_SCHEMA and settings.get("prompt_schema") == PROMPT_SCHEMA[branch],
-            f"Incompatible {branch} prompt_schema. Rebuild the baseline.")
+def check_upstream(settings, branch):
+    """Validate the evidence shared by baseline runs and sampling."""
+    require(branch in ("trf", "helpfulness"), "Unknown inference branch")
     require(type(settings.get("stage1_max_tokens")) is int and settings["stage1_max_tokens"] > 0,
             "Invalid stage1_max_tokens. Rebuild the baseline.")
     upstream = settings.get("upstream")
-    require(isinstance(upstream, dict), "Missing inference source")
-    check_origin(upstream.get("annotation"))
-    check_origin(upstream.get("query_annotation"))
+    fields = {"annotation", "query_annotation"}
     if branch == "trf":
-        trf = upstream.get("trf")
-        require(isinstance(trf, dict) and valid_digest(trf.get("trf_sha256"))
-                and valid_digest(trf.get("vectors_sha256")) and valid_digest(trf.get("metadata_sha256")),
-                "Missing TRF inputs")
-        check_origin(trf.get("annotation"))
+        fields.add("trf")
+    check_fields(upstream, fields, "self-annotation source", optional={"snapshot"})
+    if "snapshot" in upstream:
+        require(valid_digest(upstream["snapshot"]), "Invalid retrieval snapshot identity")
+    check_origin(upstream["annotation"])
+    check_origin(upstream["query_annotation"])
+    if branch == "trf":
+        trf = upstream["trf"]
+        digests = {"trf_sha256", "vectors_sha256", "metadata_sha256"}
+        check_fields(trf, digests | {"annotation"}, "TRF inputs")
+        require(all(valid_digest(trf[key]) for key in digests), "Missing TRF inputs")
+        check_origin(trf["annotation"])
+
+
+def check_inference_source(settings, branch):
+    from common.qwen_runtime import validate_settings
+
+    check_fields(settings, {"config_path", "model", "generation", "stage1_max_tokens", "limit",
+                            "upstream", "inputs", "retrieval"}, "inference settings")
+    validate_settings(settings)
+    check_upstream(settings, branch)
+    retrieval = validate_retrieval(settings["retrieval"])
+    extra = "trf_top_k" if branch == "trf" else "source"
+    check_fields(settings["retrieval"], {*retrieval, extra}, "inference retrieval")
+    paths = {"query_input"}
+    if "snapshot" in settings["upstream"]:
+        paths.update({"retrieval_input", "snapshot_decisions"})
+    else:
+        paths.update({"demo_input", "decisions", "demo_embeddings", "query_embeddings"})
+        if retrieval["ranking_rule"] in SPAN_RULES:
+            paths.add("uncertainty_audit")
+    if branch == "trf":
+        paths.update({"trf_input", "trf_embeddings"})
+    check_fields(settings["inputs"], paths, "inference inputs", optional={"query_decisions"})
+    for entry in settings["inputs"].values():
+        check_fields(entry, {"path"}, "inference input path")
+        require(isinstance(entry["path"], str) and entry["path"].strip(), "Invalid inference input path")
 
 
 def validate_prompt(record, branch):

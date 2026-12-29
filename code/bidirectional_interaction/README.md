@@ -28,9 +28,9 @@
 
 程序先读取双方文件，检查各文件的 `idx` 唯一性及索引集合对齐。然后按 `idx` 升序应用 `-Limit`，仅对入选样本核对原句、状态和三阶段内容，构造固定前缀与任务。未入选样本的跨度、原句或回答有误不影响本次运行。文件无法解析、缺少索引或集合不匹配仍会阻止运行。
 
-每个来源的 `manifest.json` 只读一次。先核对[当前基线协议](../../README.md#基线共用目标句初判)和自标注来源，再从 `settings` 读取模型和生成参数。允许模型、参数和示例不同，两个分支须使用同一模型服务提供方。
+每个来源的 `manifest.json` 只读一次。先核对[基线初判](../../README.md#基线共用目标句初判)和自标注来源，再从 `settings` 读取模型和生成参数。允许模型、参数和示例不同，两个分支须使用同一模型服务提供方。
 
-- 两边均需 `manifest.json`、`predictions.jsonl`、`statuses.jsonl` 和 `process.jsonl`。原始回答来自 `process.jsonl` 中的 `responses`。
+- 两边均需 `manifest.json`、`predictions.jsonl`、`statuses.jsonl` 和 `process.jsonl`。原始回答来自 `process.jsonl` 中的 `responses`。程序按各基线清单的 `results_sha256` 核对读取的预测、状态和过程记录。
 - TRF 使用 `prompts/records.json`。Helpfulness 使用 `prompts.jsonl` 还原实际发送的提示词，评分和理由保留在 Stage 2 问答中。还原时检查 `responses.stage1.source` 与 `decision_status`，缺失或冲突时停止。
 - 入选样本的双方原句须逐字符一致。已完成的来源必须具有完整三阶段上下文及合法预测。任一来源未完成的样本标记为 `skipped_source_invalid`，跳过交互。`-Limit` 包含这些跳过项。
 
@@ -97,7 +97,7 @@ Workers 不参与恢复时的参数校验。可在串行与并发间切换，以
 
 恢复时核对运行、分支配置、轮数和输入数据。重试直接使用快照中的 `prefix`、`task` 和断点中的 `workspace`，不重新生成或比对提示词。下一轮的 `workspace` 根据上一轮双方的预测生成。更改轮数或使用新版 T 时，请用新 Run ID 开始运行。续跑会沿用快照中的 T。
 
-恢复必须核对 `input_sha256` 和两份来源的 `sources.<branch>.prompt_schema`。旧清单含 `prompts_sha256`、`template_sha256` 等已停用字段，或缺少两路协议标记时，请使用当前基线和新 Run ID 创建实验。原目录可保留查阅。
+`mode="bidirectional"` 的清单以 `sources.trf`、`sources.helpfulness` 记录两路来源，每路只含 `path` 和 `run_id`。`settings` 只含 `interaction_rounds`、`limit` 和 `branches`，每路配置只含 `model`、`generation`。`input_snapshot.json` 顶层只有 `records`。恢复时先检查字段集合，再核对 `config_sha256` 和 `input_sha256`。后者绑定原句、来源预测和实际回复。缺少必需字段、混入额外键或摘要不符时停止恢复。
 
 正式断点与增量日志逐条核对 `checkpoint_sha256`，再检查当前轮位置、待执行分支的工作区和已完成分支的预测。恢复用量汇总时一并核对历史预测的跨度及各次用量，无需重新解析历史回复。所有检查通过后才修复输出并继续。原始来源可移走，若来源清单仍在则核对模型服务商。已全部完成的运行无需凭据。
 

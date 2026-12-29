@@ -6,13 +6,7 @@ import json
 from typing import Any
 
 from common.consensus.samples import canonical_prediction
-from common.inline_spans import (
-    inline_annotation_text,
-    project_tagged_spans,
-    scan_inline_tags,
-)
-
-PARSER_VERSION = "skill-trf-stage3-mojibake-v1"
+from common.inline_spans import inline_annotation_text, scan_inline_tags
 
 _UNDEFINED_CP1252 = {0x81, 0x8D, 0x8F, 0x90, 0x9D}
 _MOJIBAKE_REPLACEMENTS = {
@@ -41,10 +35,8 @@ def _allowed_mojibake_repairs(source: str, reconstructed: str) -> list[dict[str,
 
 
 def parse_response_with_reconstruction(
-    stage: str, content: str, sentence: str,
+    content: str, sentence: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    if stage != "stage3":
-        raise ValueError(f"Unknown stage: {stage}")
     prediction, reconstruction, _ = parse_stage3_with_annotation(content, sentence)
     return prediction, reconstruction
 
@@ -67,7 +59,8 @@ def parse_stage3_with_annotation(
         replacements = _allowed_mojibake_repairs(sentence, reconstructed)
         if any(sentence[span["start"]:span["end"]] != span["text"] for span in spans):
             raise ValueError("Stage 3 changed text inside a Skill tag")
-        spans = project_tagged_spans(spans, sentence)
+        if not spans:
+            raise ValueError("A modified negative response cannot be recovered safely")
         reconstruction = {"status": "projected", "replacements": replacements}
     if any(not span["text"].strip() for span in spans):
         raise ValueError("stage3 Skill tags cannot contain only whitespace")

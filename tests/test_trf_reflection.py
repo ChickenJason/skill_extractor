@@ -1,25 +1,35 @@
 """Reflection behavior and minimal durable checkpoints, with no online calls."""
 
-from copy import deepcopy
 import json
-from pathlib import Path
 import shutil
 import subprocess
+from copy import deepcopy
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-
-from tests.run_fixtures import publish_results
-
-from tests.test_trf_interaction import (
-    Client, fixture, load_json, read_jsonl, atomic_write_jsonl,
-    mark_source_pending, raw, args as mixed_args,
-    rendered_reflection_stage, workspace_stage3_reply, remember_workspace_stage3, track_reflection_calls,
-)
-from common import checkpoint_log
+from common import checkpoint_log, reflection_runner
 from common.io_utils import atomic_write_json
 from common.qwen_client import QwenRequestError
-from trf_interaction import runner, reflection
+from trf_interaction import reflection, runner
+
+from tests import test_trf_interaction
+from tests.run_fixtures import publish_results
+from tests.test_trf_interaction import (
+    Client,
+    atomic_write_jsonl,
+    load_json,
+    mark_source_pending,
+    raw,
+    read_jsonl,
+    remember_workspace_stage3,
+    rendered_reflection_stage,
+    track_reflection_calls,
+    workspace_stage3_reply,
+)
+from tests.test_trf_interaction import args as mixed_args
+
+fixture = test_trf_interaction.fixture
 
 
 def reflection_args(roots, *extra):
@@ -325,13 +335,13 @@ def test_unused_process_fields_and_helpfulness_do_not_block_all_scope(fixture):
 def test_incremental_workspace_and_no_checkpoint_reload_on_new_run(fixture, monkeypatch, mixed):
     _, roots = fixture
     counts = track_reflection_calls(monkeypatch, reflection, "_stage2_payload")
-    load = Mock(wraps=reflection.load_groups)
-    monkeypatch.setattr(reflection, "load_groups", load)
+    load = Mock(wraps=reflection_runner.load_groups)
+    monkeypatch.setattr(reflection_runner, "load_groups", load)
     options = (mixed_args(roots, "--scope", "all", "--limit", "1", "--reflection-rounds", "3")
                if mixed else reflection_args(roots, "--reflection-rounds", "3"))
     assert not runner.run(options, client_factory=lambda **_: Client())["has_errors"]
     load.assert_not_called()
-    expected = dict(stage2=4, saved_stage3=1, stage3=3, messages=6)
+    expected = {"stage2": 4, "saved_stage3": 1, "stage3": 3, "messages": 6}
     assert counts == expected
     assert not runner.run(resume_args())["has_errors"]
     load.assert_called_once()
@@ -353,7 +363,7 @@ def test_resume_uses_latest_evidence_and_annotation_for_stage2(fixture, monkeypa
     assert retry.messages[0] == client.messages[-1]
     assert 'stage2: {"trfs": ["SQL"]}' in retry.messages[0][1]["content"]
     assert 'stage3: {"annotated_sentence": "Use SQL ."}' in retry.messages[0][1]["content"]
-    assert counts == dict(stage2=2, saved_stage3=1, stage3=1, messages=2)
+    assert counts == {"stage2": 2, "saved_stage3": 1, "stage3": 1, "messages": 2}
 
 
 @pytest.mark.parametrize("rounds", [0, 2])
@@ -361,7 +371,7 @@ def test_resume_uses_latest_evidence_and_annotation_for_stage2(fixture, monkeypa
 def test_preview_freezes_prompts_without_calls_or_statistics(fixture, monkeypatch, rounds, mixed):
     _, roots = fixture
     monkeypatch.setattr(runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
-    monkeypatch.setattr(reflection, "load_groups", lambda *a: pytest.fail("Reloaded new checkpoints"))
+    monkeypatch.setattr(reflection_runner, "load_groups", lambda *a: pytest.fail("Reloaded new checkpoints"))
     options = (mixed_args(roots, "--scope", "all", "--limit", "1", "--reflection-rounds", str(rounds))
                if mixed else reflection_args(roots, "--reflection-rounds", str(rounds)))
     result = runner.run(options, preview=True)
@@ -434,7 +444,7 @@ def test_resume_requires_new_format_and_never_reads_old_logs(fixture, monkeypatc
         manifest = load_json(root / "manifest.json")
         if variant == "self_reflection":
             manifest.pop("mode")
-        manifest.pop("reflection_version")
+        manifest["settings"].pop("reflection_workspace")
         atomic_write_json(root / "manifest.json", manifest)
         expected = "Incompatible|Invalid run mode"
     else:
@@ -457,12 +467,12 @@ def test_new_reflection_rejects_obsolete_source_layout(fixture, mixed, schema):
     path = roots["trf"] / "manifest.json"
     manifest = load_json(path)
     if schema is None:
-        manifest.pop("schema_version")
+        manifest.pop("vector_dimension")
     else:
         manifest["schema_version"] = schema
     atomic_write_json(path, manifest)
     options = mixed_args(roots, "--scope", "all", "--limit", "1") if mixed else reflection_args(roots)
-    with pytest.raises(ValueError, match="new run-id"):
+    with pytest.raises(ValueError, match="vector_dimension" if schema is None else "schema_version"):
         runner.run(options, preview=True)
     assert not (project / "output/trf_interaction/.previews/experiment").exists()
 
@@ -601,13 +611,14 @@ def test_powershell_forwards_zero_and_resume_flags(fixture, tmp_path):
             "-PythonExecutable", str(capture)]
     result = subprocess.run(base + ["-Variant", "self_reflection", "-TrfRun", str(roots["trf"]),
                                     "-ReflectionRounds", "0", "-Workers", "4",
-                                    "-ReflectionWorkspace", "revision_focus"], capture_output=True, text=True)
+                                    "-ReflectionWorkspace", "revision_focus"],
+                            capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     cli = json.loads(output.read_text(encoding="utf-8-sig"))
     parsed = runner.parse_args(cli[1:])
     assert parsed.reflection_rounds == 0 and parsed.helpfulness_run is None and parsed.workers == 4
     assert parsed.reflection_workspace == "revision_focus"
-    result = subprocess.run(base + ["-Resume", "-Workers", "2"], capture_output=True, text=True)
+    result = subprocess.run(base + ["-Resume", "-Workers", "2"], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     cli = json.loads(output.read_text(encoding="utf-8-sig"))
     parsed = runner.parse_args(cli[1:])
@@ -616,5 +627,5 @@ def test_powershell_forwards_zero_and_resume_flags(fixture, tmp_path):
                   ["-Variant", "self_reflection", "-TrfRun", str(roots["trf"]), "-ReflectionRounds", "-1"],
                   ["-Resume", "-Variant", "evidence", "-ReflectionWorkspace", "latest"],
                   ["-ReaggregateFrom", "other", "-ReflectionWorkspace", "revision_focus"]):
-        result = subprocess.run(base + extra, capture_output=True, text=True)
+        result = subprocess.run(base + extra, capture_output=True, text=True, check=False)
         assert result.returncode != 0

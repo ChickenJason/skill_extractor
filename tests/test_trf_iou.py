@@ -1,33 +1,37 @@
 """Self-annotation and both inference branches share the same boundary decisions."""
 
+from fractions import Fraction
+
 import pytest
 
 from tests.test_trf_consensus_voting import prediction, samples, consensus_for, projected_prediction
-from common.consensus.intervals import character_iou
+from common.consensus.intervals import span_iou
 
 
 @pytest.mark.parametrize("left,right,expected", [
-    ((4, 20), (4, 20), (16, 16, 1.0)),
-    ((4, 20), (12, 20), (8, 16, 0.5)),
-    ((0, 6), (2, 8), (4, 8, 0.5)),
-    ((0, 3), (3, 7), (0, 7, 0.0)),
-    ((0, 3), (9, 13), (0, 7, 0.0)),
+    ((4, 20), (4, 20), Fraction(16, 16)),
+    ((4, 20), (12, 20), Fraction(8, 16)),
+    ((0, 6), (2, 8), Fraction(4, 8)),
+    ((0, 3), (3, 7), Fraction(0, 7)),
+    ((0, 3), (9, 13), Fraction(0, 7)),
 ])
 def test_iou_is_symmetric_and_union_excludes_uncovered_gaps(left, right, expected):
     a, b = (dict(zip(("start", "end"), pair)) for pair in (left, right))
-    assert character_iou(a, b) == character_iou(b, a) == expected
+    assert span_iou(a, b) == span_iou(b, a) == expected
 
 
 def test_iou_counts_positions_including_repeated_and_unicode_characters():
     sentence = "机机😀aa"
-    assert character_iou({"start": 0, "end": len(sentence), "text": sentence},
-                         {"start": 2, "end": 5, "text": sentence[2:]}) == (3, 5, 0.6)
+    assert span_iou(
+        {"start": 0, "end": len(sentence), "text": sentence},
+        {"start": 2, "end": 5, "text": sentence[2:]},
+    ) == Fraction(3, 5)
 
 
 @pytest.mark.parametrize("bad", [(1, 1), (2, 1)])
 def test_iou_rejects_empty_or_reversed_intervals(bad):
     with pytest.raises(ValueError):
-        character_iou({"start": bad[0], "end": bad[1]}, {"start": 0, "end": 3})
+        span_iou({"start": bad[0], "end": bad[1]}, {"start": 0, "end": 3})
 
 
 def audited(sentence, values):
@@ -78,22 +82,23 @@ def test_split_merge_conflict_only_for_supported_families():
     assert projected_prediction(samples(*values), 5, sentence=sentence) == split
 
 
-def test_overlap_chain_fails_and_falls_back_to_most_frequent_answer():
+def test_overlap_chain_uses_weighted_consensus():
     sentence = "alpha beta gamma delta"
     modal = prediction(sentence, "alpha beta")
     values = [modal, modal, prediction(sentence, "beta gamma"), prediction(sentence, "gamma delta"),
               prediction(sentence)]
     decision, audit = audited(sentence, values)
-    assert audit["families"][0]["reason"] == "family_insufficient_overlap_votes"
-    assert consensus_for(sentence, values)["status"] == decision["status"] == "unsolved"
+    assert audit["families"][0]["winner_label_id"] == "span:17:0:10"
+    assert consensus_for(sentence, values)["status"] == decision["status"] == "accepted"
+    assert decision["accepted_span_details"][0]["accepted_by"] == "weighted_cluster"
     assert projected_prediction(samples(*values), 5, sentence=sentence) == modal
 
 
-def test_direct_support_accepts_exact_iou_threshold():
-    sentence = "abcde SQL"
-    broad = prediction(sentence, "abcde")
-    values = [broad, broad, prediction(sentence, "ab", "SQL"), prediction(sentence, "SQL"),
+def test_cluster_accepts_exact_iou_threshold():
+    sentence = "abcdefghij SQL"
+    broad = prediction(sentence, "abcdefghij")
+    values = [broad, broad, prediction(sentence, "a", "SQL"), prediction(sentence, "SQL"),
               prediction(sentence, "SQL")]
     decision, audit = audited(sentence, values)
     assert audit["families"][0]["outcome"] == decision["status"] == "accepted"
-    assert projected_prediction(samples(*values), 5, sentence=sentence) == prediction(sentence, "abcde", "SQL")
+    assert projected_prediction(samples(*values), 5, sentence=sentence) == prediction(sentence, "abcdefghij", "SQL")

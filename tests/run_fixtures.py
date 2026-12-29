@@ -1,9 +1,9 @@
 """Current-format headers for isolated offline experiments."""
 
+from copy import deepcopy
+
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, sha256_file, sha256_json
-from common.skill_spans import PARSER_VERSION
 from common.run_contract import (
-    RUN_SCHEMA, REFLECTION_CHECKPOINT, VOTING_VERSION,
     checkpoint_identity, inference_inputs, interaction_input_digest,
 )
 
@@ -18,18 +18,36 @@ def header(mode="inference", branch=None, records=()):
         metadata = {"input_sha256": input_digest(records)}
     else:
         metadata = {}
+    if mode not in ("multi_sample", "self_reflection"):
+        metadata["created_at"] = "2026-01-01T00:00:00Z"
+    if mode in ("inference", "self_reflection", "bidirectional", "multi_sample"):
+        metadata["checkpoint_progress"] = {}
+    if mode == "inference":
+        metadata.update(vector_dimension=2, eligible_examples=2)
+    elif mode == "multi_sample":
+        metadata.update(run_kind="online", round={"id": 1, "targets": []}, round_sha256="a" * 64)
+    elif mode == "self_reflection":
+        metadata.update(groups=["self_reflection_all"], usage_all_attempts={}, usage_requests=[])
+    elif mode == "bidirectional":
+        metadata["usage_summary"] = {}
     return {
-        "schema_version": RUN_SCHEMA, "mode": mode, "run_id": "fixture",
+        "mode": mode, "run_id": "fixture", "status": "completed",
         **({"branch": branch} if branch else {}),
-        "provider": {"resolved": "qwen"},
-        **({"parser_version": PARSER_VERSION} if mode != "self_annotation" else {}),
-        **({"voting_version": VOTING_VERSION} if mode == "multi_sample" else {}),
-        **({"reflection_version": REFLECTION_CHECKPOINT} if (
-            mode == "self_reflection"
-            or (mode == "trf_interaction" and branch is None)
-        ) else {}),
-        **metadata,
+        "provider": {"resolved": "qwen"}, **metadata,
     }
+
+
+def with_extra_field(manifest, path, field, value=True):
+    """Recompute the relevant digests so a damaged header fails its structural checks."""
+    damaged = deepcopy(manifest)
+    target = damaged
+    for key in path:
+        target = target[key]
+    target[field] = value
+    damaged["config_sha256"] = checkpoint_identity(damaged)
+    if damaged["mode"] == "multi_sample":
+        damaged["round_sha256"] = sha256_json([damaged["config_sha256"], damaged["round"]])
+    return damaged
 
 
 def origin():
@@ -44,6 +62,7 @@ def trf_metadata(path, vector_path, decisions):
     from common.provenance import annotation_origin
     from embedding.embed_trfs import metadata_path, vector_metadata
     value = load_json(path)
+    value.update(parameters={}, corpus={}, inputs={})
     value["annotation"] = annotation_origin(load_json(decisions.parent.parent / "manifest.json"))
     atomic_write_json(path, value)
     atomic_write_json(metadata_path(vector_path),
@@ -71,9 +90,7 @@ def publish_samples(path, rows, valid_counts=None):
 
 
 def publish_decisions(path, audit=None, **kwargs):
-    from common.run_contract import SLOT_SCHEMA
     from common.consensus import frozen_consensus
-    from self_annotator.parse_answers import PARSER_VERSION as PARSER
     from self_annotator.records import ARTIFACTS
     rows = read_jsonl(path)
     if "parsed_sha256" not in kwargs and any(row["status"] == "unsolved" for row in rows):
@@ -85,12 +102,12 @@ def publish_decisions(path, audit=None, **kwargs):
     atomic_write_jsonl(path, rows)
     manifest = {
         **header("self_annotation"), "status": "completed", "run_id": path.parent.parent.name,
-        "publication_status": "published", "run_kind": "offline_reaggregation",
+        "publication_status": "published", "run_kind": "offline_reaggregation", "network_called": False,
         "settings": {"dataset_id": "fixture", "input_sha256": digest, "selected_count": len(rows),
-                     "parser": PARSER, "sampling_schema": SLOT_SCHEMA,
-                     "annotation_schema": "skill-inline-span-v1",
                      "generation": {"samples": 5}, "model": {"name": "mock"},
                      "source_run_id": "parent", "source_raw_sha256": "b"*64,
+                     "source_raw_path": "raw", "source_manifest_path": "source", "network_called": False,
+                     "limit": None,
                      "source_manifest_sha256": "c"*64, "source_attempts_sha256": "d"*64,
                      "selected_indexes_sha256": sha256_json([r["idx"] for r in rows]),
                      "selected_sentences_sha256": sha256_json(sorted((r["idx"], r["sentence"]) for r in rows)),
@@ -140,15 +157,22 @@ def comparable_bytes(path):
     return data
 
 
-def inference_source(branch):
-    from common.provenance import PROMPT_SCHEMA, ranking_metadata
+def inference_source(branch, *, ranking_rule="exact_votes"):
+    from common.provenance import ranking_metadata
     upstream = {"annotation": origin(), "query_annotation": origin()}
     if branch == "trf":
         upstream["trf"] = {"annotation": origin(), "trf_sha256": "b"*64,
                            "vectors_sha256": "c"*64, "metadata_sha256": "d"*64}
-    return {"upstream": upstream, "prompt_schema": PROMPT_SCHEMA[branch], "stage1_max_tokens": 1024,
-            "retrieval": {"neighbors": 50, "examples": 16, "ranking_rule": "exact_votes",
-                          **ranking_metadata("exact_votes")}}
+    paths = ["query_input", "demo_input", "demo_embeddings", "query_embeddings", "decisions"]
+    if branch == "trf":
+        paths.extend(("trf_input", "trf_embeddings"))
+    if ranking_rule != "exact_votes":
+        paths.append("uncertainty_audit")
+    extra = {"trf_top_k": 3} if branch == "trf" else {"source": "direct"}
+    return {"upstream": upstream, "stage1_max_tokens": 1024, "limit": None, "config_path": "config.json",
+            "inputs": {name: {"path": name} for name in paths},
+            "retrieval": {"neighbors": 50, "examples": 16, "ranking_rule": ranking_rule,
+                          **ranking_metadata(ranking_rule), **extra}}
 
 
 def publish_results(root):
@@ -182,7 +206,8 @@ def publish_sampling_fixture(root, branch, manifest):
     rows = read_jsonl(group / "predictions.jsonl")
     indexes = [r["idx"] for r in rows]
     missing = [r["idx"] for r in rows if r["prediction"] is None]
-    manifest["settings"].update(**frozen_consensus(), **inference_source(branch),
+    manifest["settings"].update(**frozen_consensus(), upstream=inference_source(branch)["upstream"],
+                                stage1_max_tokens=1024,
                                 samples=1, variant="multi_sample", scope="all", limit=None,
                                 source_count=len(rows), selected_count=len(rows),
                                 selected_indexes_sha256=sha256_json(indexes),

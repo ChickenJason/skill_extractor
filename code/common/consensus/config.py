@@ -9,25 +9,16 @@ import math
 from pathlib import Path
 from types import MappingProxyType
 
-from common.io_utils import require, sha256_json
+from common.io_utils import require, sha256_json, unique_fields
 
-SCHEMA = "skill-span-exact-first-v1"
 CONFIG = Path(__file__).resolve().parents[3] / "config/consensus.json"
 RATIOS = {"min_support_ratio", "min_no_skill_ratio", "pair_iou", "cluster_iou",
-          "direct_iou", "min_weighted_support"}
-
-
-def unique_fields(pairs):
-    result = {}
-    for key, value in pairs:
-        require(key not in result, f"Duplicate configuration key: {key}")
-        result[key] = value
-    return result
+          "min_weighted_support"}
 
 
 def validate_consensus_config(config):
-    require(isinstance(config, dict) and set(config) == {"consensus_schema", "aggregation"}
-            and config["consensus_schema"] == SCHEMA, f"Expected consensus_schema {SCHEMA}")
+    require(isinstance(config, dict) and set(config) == {"aggregation"},
+            "Invalid consensus configuration fields")
     params = config["aggregation"]
     require(isinstance(params, dict) and set(params) == RATIOS | {"min_valid_samples"},
             "Invalid aggregation fields")
@@ -39,7 +30,6 @@ def validate_consensus_config(config):
                 f"Invalid aggregation.{key}")
     require(params["min_support_ratio"] > 0.5 and params["min_no_skill_ratio"] > 0.5,
             "Existence votes require a strict majority")
-    require(params["cluster_iou"] <= params["direct_iou"], "cluster_iou exceeds direct_iou")
     return config
 
 
@@ -63,7 +53,7 @@ class _Rules:
 def _prepare_rules(validated):
     raw = dict(validated["aggregation"])
     thresholds = {key: Fraction(str(raw[key])) for key in RATIOS}
-    return _Rules(MappingProxyType(raw), MappingProxyType(thresholds), sha256_json(validated))
+    return _Rules(MappingProxyType(raw), MappingProxyType(thresholds), sha256_json({"aggregation": raw}))
 
 
 _PENDING = object()
@@ -102,23 +92,26 @@ def _matching_rules(params):
 def prepare_aggregation(params):
     """Reuse exact matches only. Standalone callers can supply their own valid settings."""
     return _matching_rules(params) or _prepare_rules(
-        validate_consensus_config({"consensus_schema": SCHEMA, "aggregation": params}))
+        validate_consensus_config({"aggregation": params}))
 
 
 def aggregation_digest(settings):
     require(isinstance(settings, dict), "Expected consensus settings object")
-    config = {k: settings.get(k) for k in ("consensus_schema", "aggregation")}
-    if config["consensus_schema"] == SCHEMA and (rules := _matching_rules(config["aggregation"])):
+    params = settings.get("aggregation")
+    if rules := _matching_rules(params):
         return rules.digest
-    return sha256_json(validate_consensus_config(config))
+    return sha256_json(validate_consensus_config({"aggregation": params}))
 
 
 def frozen_consensus():
     rules = current_rules()
-    return {"consensus_schema": SCHEMA, "aggregation": dict(rules.raw), "aggregation_sha256": rules.digest}
+    return {"aggregation": dict(rules.raw), "aggregation_sha256": rules.digest}
 
 
-def check_consensus(settings):
+def check_consensus(settings, *, allowed_fields=()):
+    require(isinstance(settings, dict), "Expected consensus settings object")
+    if extra := settings.keys() - {"aggregation", "aggregation_sha256", *allowed_fields}:
+        raise ValueError(f"Unexpected consensus settings: {sorted(extra)}")
     digest = aggregation_digest(settings)
     require(settings.get("aggregation_sha256") == digest == current_rules().digest,
             "Consensus configuration or aggregation_sha256 differs. Rebuild with a new run-id.")

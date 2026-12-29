@@ -47,6 +47,10 @@ def test_packing_orders_breaks_v3_tie_and_preserves_retrieval_contract():
     assert score_decision(row)["score"] == 3
     for rule in ("span_f1", "span_jaccard"):
         assert 0 < score_span_sets(row, uncertainty, rule)["score"] < 1
+    labels = audit["exact_labels"]
+    assert all(set(label) == {"label_id", "text", "start", "end", "sample_indexes", "exact_votes", "is_accepted"}
+               for label in labels)
+    assert [label["text"] for label in labels if label["is_accepted"]] == ["picking"]
     evidence = audit["weight_evidence"]
     assert list(evidence["weights"].values()) == pytest.approx(
         [0.102041, 0.219728, 0.227211, 0.231293, 0.219728], abs=1e-6)
@@ -125,7 +129,7 @@ def test_disjoint_answers_fall_back_to_uniform_without_publishing():
 @pytest.mark.parametrize("ranges, reason", [
     ([[(0, 4)], [(0, 4)], [(0, 10)], [(0, 10)], []], "family_boundary_tie"),
     ([[(0, 4), (6, 10)]] * 2 + [[(0, 10)]] * 2 + [[]], "family_split_merge_conflict"),
-    ([[(i, i + 10)] for i in range(0, 35, 7)], "family_insufficient_overlap_votes"),
+    ([[(i, i + 10)] for i in range(0, 35, 7)], "family_boundary_tie"),
 ])
 def test_unresolved_family_blocks_partial_results(ranges, reason):
     data = samples([coords + [(80, 81)] if coords else [] for coords in ranges])

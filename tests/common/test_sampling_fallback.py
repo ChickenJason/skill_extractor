@@ -60,7 +60,11 @@ def test_t16_t29_summary_rejects_missing_and_contradictory_projections():
     with pytest.raises(ValueError):
         lifecycle.summary({0: outputs[0], 1: outputs[1]}, states, manifest, records)
     for idx, column, field, value in ((2, 0, "prediction", prediction([])), (1, 0, "prediction", None),
-                                      (0, 2, "final_source", None), (2, 2, "idx", 0), (0, 0, "sentence", "x")):
+                                      (0, 2, "final_source", None), (2, 2, "idx", 0), (0, 0, "sentence", "x"),
+                                      (0, 2, "valid_votes", 3.0), (0, 2, "invalid_votes", False),
+                                      (1, 2, "has_skill_votes", False), (1, 1, "has_errors", 0),
+                                      (2, 2, "consensus_status", "negative"), (2, 2, "fallback_used", 0),
+                                      (2, 2, "no_prediction_reason", None), (0, 2, "baseline_eligible", 0)):
         row = outputs[idx][column]
         old, row[field] = row[field], value
         with pytest.raises(ValueError):
@@ -142,7 +146,7 @@ def test_t15_internal_errors_stop_before_persisting_a_bad_sample(branch, monkeyp
     elif damage == "parser":
         from trf_inference import AskQwen_trf
         from helpfulness_inference import AskQwen_helpfulness
-        def broken(*args, **kwargs):
+        def broken(content, sentence):
             raise TypeError("unexpected parser bug")
         monkeypatch.setattr(AskQwen_trf if module is ts else AskQwen_helpfulness,
                             "parse_response_with_reconstruction", broken)

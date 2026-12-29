@@ -46,14 +46,14 @@ def test_examples_and_audit_independence(idx):
         if idx in (55, 306):
             assert winner["exact_votes"] == 2
             assert len(result.locked_coordinates) == (1 if idx == 55 else 6)
-    if idx == 282:
-        assert not result.accepted_span_details
-        assert families[1]["winner_label_id"] == "span:282:148:168"
     if idx in (202, 282):
-        assert all(c["direct_support"] < 3 and "direct_weight" not in c
-                   for c in families[0]["candidates"])
+        assert families[0]["support"] == 3
+        assert all(c["eligible"] and c["exact_weight"] > 0 for c in families[0]["candidates"])
+        assert len(result.accepted_span_details) == 3
+    if idx == 282:
+        assert families[1]["winner_label_id"] == "span:282:148:168"
     if idx == 904:
-        assert [c["direct_support"] for c in families[0]["candidates"]] == [2, 3, 2]
+        assert [c["eligible"] for c in families[0]["candidates"]] == [True, True, True]
 
 
 @pytest.mark.parametrize("v,k,status", [
@@ -83,8 +83,8 @@ def test_reject_bad_stored_sample(bad):
         vote([bad, Sample(1, prediction([]))])
 
 
-@pytest.mark.parametrize("field,value", [("min_valid_samples", True), ("cluster_iou", .5),
-    ("direct_iou", True), ("pair_iou", float("nan")), ("min_support_ratio", float("inf")),
+@pytest.mark.parametrize("field,value", [("min_valid_samples", True), ("cluster_iou", 1.01),
+    ("direct_iou", .4), ("pair_iou", float("nan")), ("min_support_ratio", float("inf")),
     ("unknown", 1), ("min_weighted_support", 0)])
 def test_invalid_config(field, value):
     params = {**CFG["aggregation"], field: value}
@@ -93,6 +93,30 @@ def test_invalid_config(field, value):
     with pytest.raises(ValueError):
         aggregate_consensus(idx=1, sentence=SENTENCE, samples=samples([[]] * 5),
                             total_samples=5, config=params)
+
+
+def test_family_only_config_rejects_previous_protocol():
+    assert set(CFG) == {"aggregation"}
+    assert rules.prepare_aggregation(CFG["aggregation"]).digest == aggregation_digest(CFG)
+    assert frozen_consensus() == {**CFG, "aggregation_sha256": rules.sha256_json(CFG)}
+    assert "direct_iou" not in CFG["aggregation"]
+    assert CFG["aggregation"]["cluster_iou"] == CFG["aggregation"]["pair_iou"] == .1
+    aggregation_digest({**CFG, "aggregation": {**CFG["aggregation"], "cluster_iou": .5}})
+    for old in ("skill-span-exact-first-v1", "skill-span-exact-first-v2"):
+        with pytest.raises(ValueError, match="consensus_schema"):
+            check_consensus({**frozen_consensus(), "consensus_schema": old})
+
+
+def test_reject_extra_consensus_fields_at_read_and_validation(tmp_path):
+    config = {**CFG, "consensus_schema": "skill-span-exact-first-v2"}
+    path = tmp_path / "consensus.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="configuration fields"):
+        rules.validate_consensus_config(config)
+    with pytest.raises(ValueError, match="configuration fields"):
+        load_consensus_config(path)
+    with pytest.raises(ValueError, match="aggregation_sha256"):
+        check_consensus({**frozen_consensus(), "aggregation_sha256": "0" * 64})
 
 
 @pytest.mark.parametrize("bad", [None, [], 1, {"min_valid_samples": 3}])

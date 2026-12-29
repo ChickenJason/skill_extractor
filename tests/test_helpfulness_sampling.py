@@ -13,8 +13,8 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "code"))
 
-from common.skill_spans import PARSER_VERSION
 from common import checkpoint_log
+from common.consensus import frozen_consensus
 from tests.run_fixtures import header, publish_results, rebind_sampling_inputs
 from common.sampling_lifecycle import GROUP
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
@@ -170,7 +170,8 @@ def test_defaults_and_overrides(setup):
     result = runner.run(args(source), preview=True)
     settings = load_json(group(result).parent / "manifest.json")["settings"]
     assert settings["samples"] == 5 and settings["generation"]["temperature"] == 0.7
-    assert settings["aggregation"]["direct_iou"] == 0.4
+    assert frozen_consensus().items() <= settings.items()
+    assert "direct_iou" not in settings["aggregation"]
     assert settings["model"]["name"] == "qwen-fake"
     assert settings["generation"]["max_tokens"] == 4096
     client = FakeClient()
@@ -179,7 +180,7 @@ def test_defaults_and_overrides(setup):
     settings = load_json(group(online).parent / "manifest.json")["settings"]
     assert client.parameters == [{"temperature": 0.0, "max_tokens": 8192}] * 2
     assert settings["model"]["name"] == "overridden"
-    assert settings["aggregation"]["direct_iou"] == .4 and "voting" not in settings
+    assert frozen_consensus().items() <= settings.items() and "voting" not in settings
 
 
 def test_sampling_combines_consensus_and_empty_example_task(setup, monkeypatch):
@@ -475,16 +476,16 @@ def test_parse_once_no_audit_and_offline_reaggregate(setup, monkeypatch):
     original = AskQwen_helpfulness.parse_response_with_reconstruction
     calls = []
 
-    def tracked(*a):
-        calls.append(a)
-        return original(*a)
+    def tracked(content, sentence):
+        calls.append((content, sentence))
+        return original(content, sentence)
 
     monkeypatch.setattr(AskQwen_helpfulness, "parse_response_with_reconstruction", tracked)
     result = runner.run(args(source, "--samples", "2"),
                         client_factory=lambda **_: FakeClient())
     assert len(calls) == 2
     monkeypatch.setattr(AskQwen_helpfulness, "parse_response_with_reconstruction",
-                        lambda *a: pytest.fail("Reparse"))
+                        lambda content, sentence: pytest.fail("Reparse"))
     monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     assert not runner.run(resume_args())["has_errors"]
     revoted = runner.run(runner.parse_args([
@@ -492,7 +493,8 @@ def test_parse_once_no_audit_and_offline_reaggregate(setup, monkeypatch):
     ]))
     assert not revoted["has_errors"]
     assert read_jsonl(group(revoted) / "predictions.jsonl") == read_jsonl(group(result) / "predictions.jsonl")
-    assert load_json(group(revoted).parent / "manifest.json")["settings"]["aggregation"]["direct_iou"] == .4
+    settings = load_json(group(revoted).parent / "manifest.json")["settings"]
+    assert frozen_consensus().items() <= settings.items()
     with pytest.raises(ValueError, match="cannot resume"):
         runner.run(runner.parse_args(["--run-id", "revoted", "--resume"]))
 
@@ -723,7 +725,7 @@ def test_sampling_rejects_legacy_baseline_before_output(setup, monkeypatch, prev
     if damage == "max_reason_words":
         records[0].pop(damage)
     else:
-        records[0]["prompts"][damage] = "Old task\nExample 1 (helpfulness=<score from Stage 2>)"
+        records[0]["prompts"][damage] = "Task with missing output constraints"
     atomic_write_json(path, records)
     before = path.read_bytes()
     monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_: pytest.fail("Premature request"))
@@ -755,8 +757,8 @@ def test_s16_reject_malformed_tasks_even_with_matching_input_digest(setup, monke
         elif fault == "max_reason_words":
             record.pop(fault)
         else:
-            record["prompts"][fault] = "<score from Stage 2>\n" + (
-                record["prompts"][fault] if fault == "stage3" else "Old task")
+            record["prompts"][fault] = ("Missing output constraints" if fault == "stage2"
+                                        else "No annotation instructions\nTarget sentence: x")
     rebind_sampling_inputs(source, prompts, root, frozen)
     for opts in (args(source, "--run-id", "new"), resume_args(),
                  runner.parse_args(["--run-id", "derived", "--reaggregate-from", str(root)])):
@@ -773,6 +775,7 @@ def test_legacy_like_example_text_does_not_rewrite_frozen_tasks(setup):
         record["prompts"]["stage2"] = "Example 1 (helpfulness=<score from Stage 2>)\n" + record["prompts"]["stage2"]
         record["prompts"]["stage3"] = record["prompts"]["stage3"].replace(
             "No skill here .", "Example 1 (helpfulness=<score from Stage 2>)")
+        record["prompts"]["stage3"] = "<reason from Stage 2>\n" + record["prompts"]["stage3"]
         assert "<score from Stage 2>" in record["prompts"]["stage3"]
     atomic_write_json(path, records)
     result = runner.run(args(source, "--samples", "1"), preview=True)

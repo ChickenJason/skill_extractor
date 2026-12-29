@@ -146,7 +146,7 @@ class PromptAndPathTests(unittest.TestCase):
             atomic_write_json(path, full)
             with self.assertRaisesRegex(ValueError, "Consensus settings"):
                 load_config(path)
-            atomic_write_json(path, {k: v for k, v in full.items() if k not in ("aggregation", "consensus_schema")})
+            atomic_write_json(path, {k: v for k, v in full.items() if k != "aggregation"})
             self.assertEqual(load_config(path), full)
             atomic_write_json(path, {"model": full["model"], "generation": full["generation"], "provider": full["provider"]})
             with self.assertRaisesRegex(KeyError, "Missing config fields"):
@@ -407,7 +407,10 @@ class SpanConsensusTests(unittest.TestCase):
         self.assertEqual(consensus[0]["spans"], ["Python"])
         self.assertEqual(consensus[0]["accepted_span_details"][0]["accepted_by"], "exact_vote")
         self.assertNotIn("sample_indexes", consensus[0]["accepted_span_details"][0])
-        self.assertIn("sample_indexes", audit[0]["exact_labels"][0])
+        self.assertEqual(audit[0]["exact_labels"], [{
+            "label_id": "span:1:4:10", "text": "Python", "start": 4, "end": 10,
+            "sample_indexes": [0, 1, 2], "exact_votes": 3, "is_accepted": True,
+        }])
         formal, _ = select_annotations(consensus)
         self.assertEqual(formal[0]["spans"], ["Python"])
         self.assertEqual(uncertainty, [{
@@ -531,7 +534,7 @@ class SpanConsensusTests(unittest.TestCase):
         self.assertEqual(family["support"], 3)
         self.assertEqual(family["conflict_sample_indexes"], [0, 1])
 
-    def test_middle_boundary_can_win_but_chain_without_support_fails(self) -> None:
+    def test_middle_boundary_can_win_in_nested_and_chained_families(self) -> None:
         long_sentence = "Develop our atomic-scale model for SCR catalysis."
         broad = annotation_for_text(long_sentence, "atomic-scale model for SCR catalysis")
         middle = annotation_for_text(long_sentence, "model for SCR catalysis")
@@ -557,9 +560,10 @@ class SpanConsensusTests(unittest.TestCase):
             for index in range(5)
         ]
         consensus, audits, _ = aggregate(chain_samples)
-        self.assertEqual(consensus[0]["status"], "unsolved")
-        self.assertIn("family_insufficient_overlap_votes", consensus[0]["reasons"])
-        self.assertEqual(audits[0]["families"][0]["reason"], "family_insufficient_overlap_votes")
+        self.assertEqual(consensus[0]["status"], "accepted")
+        self.assertEqual(consensus[0]["spans"], ["beta gamma"])
+        self.assertEqual(consensus[0]["accepted_span_details"][0]["accepted_by"], "weighted_cluster")
+        self.assertEqual(audits[0]["families"][0]["support"], 5)
 
     def test_two_overlapping_votes_among_three_valid_answers_keep_original_indexes(self) -> None:
         sentence = "Use project planning."

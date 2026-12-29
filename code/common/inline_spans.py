@@ -1,9 +1,18 @@
 """Pure tag parsing shared by self-annotation and inference."""
 
+from collections.abc import Iterable
 from typing import Any
 
 OPEN_TAG = "<skill>"
 CLOSE_TAG = "</skill>"
+
+
+def render_inline_spans(sentence: str, spans: Iterable[dict[str, Any]]) -> str:
+    """Insert tags from right to left so validated source offsets stay unchanged."""
+    for span in sorted(spans, key=lambda item: (item["start"], item["end"]), reverse=True):
+        start, end = span["start"], span["end"]
+        sentence = sentence[:start] + OPEN_TAG + sentence[start:end] + CLOSE_TAG + sentence[end:]
+    return sentence
 
 
 def scan_inline_tags(

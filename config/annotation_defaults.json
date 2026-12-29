@@ -1,7 +1,5 @@
 {
-  "schema_version": 1,
   "module": "self_annotator",
-  "annotation_schema": "skill-inline-span-v1",
   "model": {
     "enable_thinking": false,
     "structured_output": true

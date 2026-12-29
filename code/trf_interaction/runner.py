@@ -23,12 +23,13 @@ from common.qwen_runtime import (  # noqa: E402
     apply_resolved_provider, check_resume_request, inherited_request, create_client, require_credentials, require_resume_provider,
     validate_settings,
 )
-from common.skill_spans import PARSER_VERSION, canonical_prediction, parse_response_with_reconstruction  # noqa: E402
+from common.skill_spans import canonical_prediction, parse_response_with_reconstruction  # noqa: E402
 from common.reflection_checkpoints import publish_groups  # noqa: E402
 from common.reflection_render import empty_usage  # noqa: E402
+from common.reflection_runner import prepare_group_states
 from common.reflection_state import validate_reflection_metadata  # noqa: E402
 from common.run_contract import (  # noqa: E402
-    RUN_SCHEMA, bind_checkpoint, check_identity, check_interaction_inputs,
+    bind_checkpoint, check_identity, check_interaction_inputs,
     checked_checkpoint, checkpoint_identity, interaction_input_digest, publish_result, require_run, track_attempts,
 )
 from trf_interaction.AskQwen_interaction import check_stage4_response, run_stage4  # noqa: E402
@@ -40,7 +41,7 @@ from trf_interaction.core import (  # noqa: E402
     schedule, source_errors,
 )
 from trf_interaction.reflection import (  # noqa: E402
-    freeze_prompts, prepare_group_states, has_errors,
+    ReflectionState, RevisionReflectionState, freeze_prompts, has_errors,
 )
 from trf_interaction.sources import freeze_sources, validate_history, validate_snapshot  # noqa: E402
 
@@ -136,14 +137,12 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
         if settings["variant"] == "all":
             validate_reflection_metadata(manifest, mixed=True)
         snapshot = load_json(root / "input_snapshot.json")
-        validate_snapshot(snapshot)
-        _validate_settings(settings, snapshot["sources"])
-        pack = validate_workspace_snapshot(args, settings, snapshot)
+        pack = validate_snapshot(snapshot)
         require(manifest.get("sources") == snapshot["sources"]
                 and manifest.get("retrieval") == snapshot["parameters"]
                 and settings["limit"] == snapshot["limit"]
                 and settings == snapshot.get("interaction_settings"), "Manifest differs from frozen inputs")
-        check_resume_request(args, settings, "variant", "scope", "reflection_rounds")
+        check_resume_request(args, settings, "variant", "scope", "reflection_rounds", "reflection_workspace")
         for arg, branch in ((args.trf_run, "trf"), (args.helpfulness_run, "helpfulness")):
             require(arg is None or str(_path(arg)) == snapshot["sources"].get(branch, {}).get("path"),
                     "Resume source path conflicts with frozen source")
@@ -173,7 +172,8 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
         )
         reflection_states = prepare_group_states(
             root, snapshot["records"], [g for g in selected_groups if g.startswith("self_reflection_")],
-            settings["reflection_rounds"], manifest, resume=True, revision_pack=pack,
+            settings["reflection_rounds"], manifest, state_cls=ReflectionState,
+            revision_cls=RevisionReflectionState, resume=True, revision_pack=pack,
         )
         if not reflection_states:
             check_identity(manifest)
@@ -190,8 +190,8 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
                 "limit": args.limit, "reflection_rounds": rounds, "model": model, "generation": generation}
     _validate_settings(settings, snapshot["sources"])
     selected_groups = groups(settings["variant"], settings["scope"])
-    manifest = {"schema_version": RUN_SCHEMA, "mode": "trf_interaction", "branch": "trf",
-                "parser_version": PARSER_VERSION, "run_id": args.run_id, "created_at": utc_now(),
+    manifest = {"mode": "trf_interaction", "branch": "trf",
+                "run_id": args.run_id, "created_at": utc_now(),
                 "status": "preview" if preview else "prepared", "settings": settings,
                 "groups": selected_groups, "sources": snapshot["sources"],
                 "retrieval": snapshot["parameters"], "provider": {"api_key": "<redacted>", "base_url": None}}
@@ -201,7 +201,7 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
     evidence_groups = [g for g in selected_groups if not g.startswith("self_reflection_")]
     reflection_groups = [g for g in selected_groups if g.startswith("self_reflection_")]
     if reflection_groups:
-        manifest["reflection_version"] = resolve_workspace_settings(args, settings, snapshot)
+        resolve_workspace_settings(args, settings, snapshot)
         freeze_prompts(snapshot["records"], rounds or 0, reflection_groups)
         manifest["reflection_usage"] = {"usage_all_attempts": empty_usage(), "usage_requests": []}
     snapshot["interaction_settings"] = deepcopy(settings)
@@ -213,8 +213,10 @@ def _prepare(args: argparse.Namespace, saved_manifest, *, preview: bool):
     for group in evidence_groups:
         track_attempts(manifest, group, snapshot["records"], [], {})
     pack = validate_workspace_snapshot(args, settings, snapshot)
-    reflection_states = prepare_group_states(root, snapshot["records"], reflection_groups, rounds,
-                                             manifest, revision_pack=pack)
+    reflection_states = prepare_group_states(
+        root, snapshot["records"], reflection_groups, rounds, manifest,
+        state_cls=ReflectionState, revision_cls=RevisionReflectionState, revision_pack=pack,
+    )
     root.mkdir(parents=True, exist_ok=False)
     try:
         atomic_write_json(root / "input_snapshot.json", snapshot)
@@ -260,7 +262,7 @@ def _attempts(root: Path, records: list[dict[str, Any]], group: str, identity):
         if status == "complete":
             require(raw is not None, f"{group}: invalid response idx={idx}")
             canonical_prediction(by_id[idx]["sentence"], attempt["prediction"])
-            prediction, audit = parse_response_with_reconstruction("stage3", raw["content"], by_id[idx]["sentence"])
+            prediction, audit = parse_response_with_reconstruction(raw["content"], by_id[idx]["sentence"])
             require(attempt.get("prediction") == prediction and parsed == {**prediction, "reconstruction": audit}
                     and attempt.get("reconstruction") == audit and attempt.get("error") is None,
                     f"{group}: corrupt successful attempt")
@@ -300,7 +302,7 @@ def _write_group(root: Path, records: list[dict[str, Any]], group: str,
         messages = attempt["messages"] if attempt else prepared["messages"]
         prompts.append({"idx": idx, "prompts": {"stage4": messages[-1]["content"] if messages else None}})
         statuses.append({"idx": idx, "status": status, "error": attempt["error"] if attempt else None})
-        process.append({"idx": idx, "parser_version": PARSER_VERSION,
+        process.append({"idx": idx,
                         "group": group, "baseline_prediction": baseline, "prediction_origin": origin,
                         "eligible": record["eligible"], "baseline_disagreement": record["disagrees"],
                         "source_errors": source_errors(record, group), "changed": changed,

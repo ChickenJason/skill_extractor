@@ -146,6 +146,9 @@ def test_one_adjudication_per_target_direct_and_snapshot(paired, first):
 
 
 def test_simultaneous_baselines_share_and_isolate_models(paired):
+    from common.initial_assessment import SharedAdjudication
+    from common.io_utils import sha256_json
+
     run, calls = paired
     sync = Barrier(2, timeout=10)
 
@@ -155,6 +158,13 @@ def test_simultaneous_baselines_share_and_isolate_models(paired):
 
     with ThreadPoolExecutor(max_workers=2) as workers:
         results = list(workers.map(start, (trf, helpfulness)))
+    for root, _ in results:
+        manifest = load_json(root / "manifest.json")
+        settings, provider = manifest["settings"], manifest["provider"]
+        assert SharedAdjudication(root, manifest, {}).scope == sha256_json([
+            "shared_stage1", provider["resolved"], provider.get("base_url"),
+            settings["model"], settings["stage1_max_tokens"], settings["generation"]["temperature"],
+        ])
     assert sum(r["successful_stage_calls"] for _, r in results) == len(calls) == 13
     assert sorted(q for _, q, s in calls if s == 1) == ["Unsolved"]
     _, other = run(trf, "--model", "other", name="other")
@@ -321,9 +331,10 @@ def test_real_annotation_retries_unblock_all_skipped_run_without_premature_crede
     (trf, "trf", t_runner), (helpfulness, "helpfulness", h_runner),
 ])
 @pytest.mark.parametrize("damage,error", [
-    ("missing_schema", "prompt_schema"), ("wrong_schema", "prompt_schema"),
-    ("missing_origin", "self-annotation source"), ("missing_retrieval", "Invalid retrieval counts"),
-    ("span_v2", "unsupported retrieval"),
+    ("missing_tokens", "stage1_max_tokens"), ("wrong_schema", "prompt_schema"),
+    ("missing_origin", "self-annotation source"), ("missing_retrieval", "inference settings.*retrieval"),
+    ("span_v2", "unsupported retrieval"), ("ranking_version", "unsupported retrieval"),
+    ("consensus_schema", "self-annotation source"),
 ])
 def test_all_consumers_reject_obsolete_baselines_before_requests(
     paired, tmp_path, monkeypatch, branch, name, interaction, damage, error,
@@ -338,14 +349,18 @@ def test_all_consumers_reject_obsolete_baselines_before_requests(
     root = a if branch is trf else b
     manifest = load_json(root / "manifest.json")
     settings = manifest["settings"]
-    if damage == "missing_schema":
-        settings.pop("prompt_schema")
+    if damage == "missing_tokens":
+        settings.pop("stage1_max_tokens")
     elif damage == "wrong_schema":
         settings["prompt_schema"] = "blind-v1"
     elif damage == "missing_origin":
         settings["upstream"].pop("query_annotation")
     elif damage == "missing_retrieval":
         settings.pop("retrieval")
+    elif damage == "ranking_version":
+        settings["retrieval"][damage] = "skill-trf-ranking-v2"
+    elif damage == "consensus_schema":
+        settings["upstream"]["annotation"][damage] = "skill-span-exact-first-v2"
     else:
         settings["retrieval"]["ranking_rule"] = "span_f1"  # Still carries the exact-vote ordering.
     manifest["config_sha256"] = checkpoint_identity(manifest)

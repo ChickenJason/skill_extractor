@@ -14,7 +14,7 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-from common.run_contract import RUN_SCHEMA, SLOT_SCHEMA, annotation_identity_settings, checkpoint_identity  # noqa: E402
+from common.run_contract import annotation_identity_settings, checkpoint_identity
 from common.concurrent_executor import (  # noqa: E402
     MeasuredClient, Performance, run_ready_requests, thread_clients,
 )
@@ -45,7 +45,6 @@ from common.qwen_runtime import (  # noqa: E402
 )
 from self_annotator.records import AttemptLog, check_resume_manifest  # noqa: E402
 from common.consensus import aggregation_digest
-from self_annotator.parse_answers import PARSER_VERSION
 from self_annotator.config import validate_structure  # noqa: E402
 
 
@@ -197,12 +196,8 @@ def settings_payload(
     source_path = source_input_path.resolve()
     input_sha256 = source_input_sha256 if source_input_sha256 is not None else sha256_file(source_path)
     return {
-        "annotation_schema": config["annotation_schema"],
-        "sampling_schema": SLOT_SCHEMA,
-        "parser": PARSER_VERSION,
         "aggregation_sha256": aggregation_digest(config),
         "selected_sentences_sha256": sha256_json(sorted((r["idx"], r["sentence"]) for r in records)),
-        "consensus_schema": config["consensus_schema"],
         "input_path": str(source_path),
         "input_sha256": input_sha256,
         "prompt_input_path": str(prompt_input_path.resolve()),
@@ -279,7 +274,6 @@ def create_manifest(
             )
     paths.root.mkdir(parents=True, exist_ok=True)
     manifest = {
-        "schema_version": RUN_SCHEMA,
         "mode": "self_annotation",
         "run_kind": "online",
         "publication_status": "collecting",

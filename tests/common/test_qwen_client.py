@@ -207,7 +207,7 @@ class QwenTests(unittest.TestCase):
         ):
             config_path = Path(directory) / "config.json"
             config_path.write_text(json.dumps({k: v for k, v in config.items()
-                                            if k not in ("aggregation", "consensus_schema")}), encoding="utf-8")
+                                            if k != "aggregation"}), encoding="utf-8")
             loaded = ASK.RuntimeConfig(load_config(config_path))
             settings = ASK.settings_payload(
                 prompt_input_path=Path(directory)/"prompts.json", source_input_path=Path(directory)/"source.json",
@@ -272,12 +272,14 @@ class QwenTests(unittest.TestCase):
             path = Path(directory) / "config.json"
             config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             path.write_text(json.dumps({k: v for k, v in config.items()
-                                            if k not in ("aggregation", "consensus_schema")}), encoding="utf-8")
+                                            if k != "aggregation"}), encoding="utf-8")
             with patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(MissingEnvironmentVariable):
                     ASK.RuntimeConfig(load_config(path)).credentials
 
-    def test_manifest_settings_contains_schema_and_aggregation(self) -> None:
+    def test_manifest_settings_contains_aggregation_and_digest(self) -> None:
+        from common.io_utils import sha256_json
+
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "sentences.json"
             source.write_text("[]", encoding="utf-8")
@@ -286,10 +288,8 @@ class QwenTests(unittest.TestCase):
                 prompt_input_path=Path(directory) / "prompts.json", source_input_path=source,
                 records=[], config=config, limit=None,
             )
-            self.assertEqual(
-                payload["consensus_schema"],
-                "skill-span-exact-first-v1",
-            )
+            self.assertTrue({"consensus_schema", "annotation_schema", "sampling_schema", "parser"}.isdisjoint(payload))
+            self.assertEqual(payload["aggregation_sha256"], sha256_json({"aggregation": config["aggregation"]}))
             self.assertEqual(payload["aggregation"], config["aggregation"])
             self.assertEqual(payload["input_sha256"], sha256_file(source))
             self.assertNotIn("template_sha256", payload)
@@ -344,7 +344,7 @@ class QwenTests(unittest.TestCase):
             ASK.validate_config(config)
         del config["aggregation"]["hard_match_family_votes"]
         for value in (0, True, -1, 1.01, float("inf"), float("nan"), "0.4", 0.5):
-            config["aggregation"]["direct_iou"] = value
+            config["aggregation"]["cluster_iou"] = value
             with self.assertRaises(ValueError):
                 ASK.validate_config(config)
 
@@ -354,7 +354,7 @@ class QwenTests(unittest.TestCase):
             config = load_config(PROJECT_ROOT / "config/self_annotator_qwen.json")
             config["provider"]["name"] = "chatgpt"
             path.write_text(json.dumps({k: v for k, v in config.items()
-                                            if k not in ("aggregation", "consensus_schema")}), encoding="utf-8")
+                                            if k != "aggregation"}), encoding="utf-8")
             with patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(MissingEnvironmentVariable) as ctx:
                     ASK.RuntimeConfig(load_config(path)).credentials

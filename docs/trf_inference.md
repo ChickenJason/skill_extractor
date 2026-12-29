@@ -38,7 +38,7 @@ inference_outputs.py     按 idx 导出预测、提示词、状态、过程和�
 
 直接检索和快照检索保留相同的自标注来源字段，基线将其写入 `settings.upstream`。新建、预览和续跑均检查来源，续跑复用冻结提示词。当前模板的文字变动仅影响新运行。
 
-TRF 提取将上游自标注身份写入 `trf.json`。嵌入阶段与推理阶段均核对该身份。词向量 PKL 的配套 `.meta.json` 记录词集合、模型、维度、预处理及向量摘要。复用前验证这些证据，允许相同词集合与嵌入配置复用向量，排名以本次词表为准。运行身份还包括实际 TRF、向量及元数据摘要。缺少元数据的向量需要重建。
+TRF 提取将上游自标注身份写入 `trf.json`。完整文件仅含 `mode`（值为 `trf`）、`parameters`、`corpus`、`trfs`、`annotation`、`inputs`。`extract_trfs()` 的内存结果只有前四项。嵌入阶段与推理阶段均核对该身份。词向量 PKL 的配套 `.meta.json` 记录词集合、模型、维度、预处理方式（`preprocessing="literal_word"`）及向量摘要。复用前验证这些证据，允许相同词集合与嵌入配置复用向量，排名以本次词表为准。运行身份还包括实际 TRF、向量及元数据摘要。缺少元数据的向量需要重建。
 
 ## 1. TRF 推理主流程
 
@@ -231,9 +231,9 @@ TRF 提取将上游自标注身份写入 `trf.json`。嵌入阶段与推理阶�
 - `inputs["trf_words"]`（按 `rank` 升序排列的 TRF 词名列表）
 - `inputs["trf_vectors"]`（TRF 单位向量，以字符串 `word` 为键）
 - `inputs["dimension"]`（句向量与 TRF 词向量的共同维度）
-- `inputs["eligible_examples"]`（合格示例总数，快照未记录时为 `None`）
+- `inputs["eligible_examples"]`（合格示例总数，读取快照时取自清单）
 - `inputs["parameters"]`（实际使用的近邻数、示例数和排序规则）
-- `inputs["ranking_metadata"]`（排序版本与平局处理规则）
+- `inputs["ranking_metadata"]`（仅含与排序规则配套的 `tie_break`）
 - `inputs["paths"]`（各输入文件或目录的绝对路径）
 - `inputs["source"]`（检索方式及快照目录，直接检索时目录为 `None`）
 
@@ -499,21 +499,24 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 
 #### Input
 
-`run_conversation()` 收到 Stage 3 回答后，直接把以下三个内存变量传给 `parse_response_with_reconstruction(stage, content, sentence)`，无需再读文件。
+`run_conversation()` 收到 Stage 3 回答后，直接把以下两个内存变量传给 `parse_response_with_reconstruction(content, sentence)`，无需再读文件。
 
-- `stage`（当前阶段，固定为 `"stage3"`）
 - `content`（取自 `raw.get("content")`，即第 1.7 节的 `responses["stage3"]["content"]`，包含带标签原句的原始 JSON 字符串）
 - `sentence`（取自 `prompt_record["sentence"]`，即未加标签的目标句，用于核对原文和计算字符区间）
 
-基线清单要求 `settings.prompt_schema=trf-adjudication-v1`。续跑和下游读取共用[来源校验](../code/common/run_contract.py)。`responses.stage1` 保存初判内容、`decision_status` 和 `source`，缺少[初判来源标记](../README.md#基线共用目标句初判)的旧对话无法复用。`parsed.stage1` 保存通过校验的 `has_skill`、`skills` 和 `validation_status`。`parsed.stage2` 为 `null`。模型可以在 Stage 3 增删技能、调整边界。
+基线清单以 `mode="inference"`、`branch="trf"` 标识分支。`settings` 仅含 `config_path`、`model`、`generation`、`stage1_max_tokens`、`limit`、`upstream`、`inputs`、`retrieval`。`upstream` 必含 `annotation`、`query_annotation` 和 `trf`。其中 `trf` 仅含 `trf_sha256`、`vectors_sha256`、`metadata_sha256` 和 `annotation`。`retrieval` 在通用排序参数外还须提供 `trf_top_k`。使用检索快照时，`upstream` 另存 `snapshot` 身份摘要，`inputs` 改用相应的快照路径集合。
+
+新建运行以 `config_sha256` 绑定检查点身份，以 `input_sha256` 绑定冻结输入。发布的 `results_sha256` 用于核验结果文件，不含 `prompts.jsonl`。
+
+续跑和下游读取共用[来源校验](../code/common/run_contract.py)。`responses.stage1` 保存初判内容、`decision_status` 和 `source`，缺少[初判来源标记](../README.md#基线共用目标句初判)的旧对话无法复用。`parsed.stage1` 保存通过校验的 `has_skill`、`skills` 和 `validation_status`。`parsed.stage2` 为 `null`。模型可以在 Stage 3 增删技能、调整边界。
 
 #### Process
 
 1. 直接解析完整 JSON。
 2. 扫描 `<skill>` 和 `</skill>`，拒绝空白跨度、标签嵌套、重叠、未配对或未闭合的标签。
 3. 去掉标签后若与原句逐字符一致，记为 `exact`。每个跨度按 Python 字符串的零基半开区间 `[start, end)` 定位，满足 `sentence[start:end] == text`。
-4. 若文本不一致，只允许代码列出的少数等长乱码替换，例如原句的 `\u0095` 被模型写成 `•`。差异必须位于标签外，标签内至少有一个技能，且整组技能能按顺序、无重叠地唯一映射回原句。通过后记为 `projected`，保存替换位置及前后字符。
-5. 普通改写、增删字符、改动标签内的文字、歧义映射或改写无技能句都会触发 `format_error`。
+4. 若文本不一致，只允许代码列出的少数等长乱码替换，例如原句的 `\u0095` 被模型写成 `•`。差异必须位于标签外，回答必须标出至少一个技能，且各跨度都与原句同坐标的切片完全相同。即使同名技能多次出现，也保留实际标记的位置。通过后记为 `projected`，保存替换位置及前后字符。
+5. 普通改写、增删字符、改动标签内的文字、坐标不符或改写无技能句都会触发 `format_error`。
 
 #### Output
 

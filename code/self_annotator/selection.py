@@ -66,21 +66,28 @@ def select_annotations(
 
 def annotation_records(formal, dataset_id, source_sha256):
     return [
-        {"schema_version": "skill-annotation-record-v1", "dataset_id": dataset_id,
+        {"dataset_id": dataset_id,
          "record_id": str(item["idx"]), "source_sha256": source_sha256,
          **{key: item[key] for key in ("idx", "sentence", "has_skill", "spans")}}
         for item in formal
     ]
 
 
+def checked_decision_fields(row):
+    fields = {"idx", "sentence", "status", "has_skill", "spans", "existence_consensus", "reasons",
+              "accepted_span_details", "dataset_id", "record_id", "source_sha256"}
+    if extra := row.keys() - fields:
+        raise ValueError(f"Unexpected selected decision fields: {sorted(extra)}")
+    return row
+
+
 def decision_records(decisions, dataset_id, source_sha256):
     return [
         {
-            "schema_version": "demonstration-record-v1",
             "dataset_id": dataset_id,
             "record_id": str(item["idx"]),
             "source_sha256": source_sha256,
-            **item,
+            **checked_decision_fields(item),
         }
         for item in decisions
     ]
@@ -91,8 +98,6 @@ def write_selection_outputs(
     formal: list[dict[str, Any]],
     decisions: list[dict[str, Any]],
     *,
-    annotation_schema: str,
-    consensus_schema: str,
     dataset_id: str,
     source_sha256: str,
 ) -> None:
@@ -100,29 +105,25 @@ def write_selection_outputs(
     decisions = decision_records(decisions, dataset_id, source_sha256)
     atomic_write_json(output_dir / "annotations.json", formal)
     atomic_write_jsonl(output_dir / "decisions.jsonl", decisions)
-    write_selection_summary(output_dir, formal, decisions, annotation_schema, consensus_schema)
+    write_selection_summary(output_dir, formal, decisions)
 
 
 def write_selection_summary(
     output_dir: Path,
     formal: list[dict[str, Any]],
     decisions: list[dict[str, Any]],
-    annotation_schema: str,
-    consensus_schema: str,
 ) -> None:
     atomic_write_json(output_dir / "summary.json", {
-        "updated_at": utc_now(), **summary_fields(formal, decisions, annotation_schema, consensus_schema)
+        "updated_at": utc_now(), **summary_fields(formal, decisions)
     })
 
 
-def summary_fields(formal, decisions, annotation_schema, consensus_schema):
+def summary_fields(formal, decisions):
     counts = {
         status: sum(item["status"] == status for item in decisions)
         for status in DECISION_STATUSES
     }
     return {
-        "annotation_schema": annotation_schema,
-        "consensus_schema": consensus_schema,
         "decisions": len(decisions),
         "statuses": counts,
         "formal_annotations": len(formal),

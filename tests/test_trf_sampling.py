@@ -14,6 +14,7 @@ from tests.test_trf_interaction import (
     fixture, raw, load_json, read_jsonl, atomic_write_jsonl, mutate_json, mark_source_pending,
 )
 from common import checkpoint_log
+from common.consensus import frozen_consensus
 from common.sampling_lifecycle import GROUP
 from common.io_utils import atomic_write_json
 from common.qwen_client import QwenRequestError
@@ -269,13 +270,13 @@ def test_parse_once_and_no_audit_calculation(sampling_fixture, monkeypatch):
     monkeypatch.setattr(consensus, "uncertainty_record", lambda *a: pytest.fail("Audit computation"))
     parse = AskQwen_trf.parse_response_with_reconstruction
     seen = []
-    def tracked(*a):
-        seen.append(a)
-        return parse(*a)
+    def tracked(content, sentence):
+        seen.append((content, sentence))
+        return parse(content, sentence)
     monkeypatch.setattr(AskQwen_trf, "parse_response_with_reconstruction", tracked)
     runner.run(args(roots, "--samples", "2"), client_factory=lambda **_: SamplingClient())
     assert len(seen) == 2
-    monkeypatch.setattr(AskQwen_trf, "parse_response_with_reconstruction", lambda *a: pytest.fail("Reparse"))
+    monkeypatch.setattr(AskQwen_trf, "parse_response_with_reconstruction", lambda content, sentence: pytest.fail("Reparse"))
     assert not runner.run(resume_args())["has_errors"]
 
 
@@ -407,4 +408,5 @@ def test_current_configuration_is_frozen(sampling_fixture):
     reaggregated = runner.run(runner.parse_args(["--run-id", "revoted", "--reaggregate-from", str(root)]))
     for saved_root in (root, Path(reaggregated["run_root"])):
         settings = load_json(saved_root / "manifest.json")["settings"]
-        assert settings["aggregation"]["direct_iou"] == .4 and "voting" not in settings
+        assert frozen_consensus().items() <= settings.items()
+        assert "direct_iou" not in settings["aggregation"] and "voting" not in settings

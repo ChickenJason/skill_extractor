@@ -241,6 +241,36 @@ def write_outputs(root, files):
         atomic_write_jsonl(root / name, rows)
 
 
+def validate_sampling_audit(idx, state, audit, samples):
+    """Check one published status and vote audit without needing the parent checkpoints."""
+    status = state["status"]
+    valid, invalid = audit.get("valid_votes"), audit.get("invalid_votes")
+    consensus = audit.get("consensus_status")
+    require(type(valid) is int and type(invalid) is int and min(valid, invalid) >= 0
+            and valid + invalid == samples and state.get("has_errors") is (invalid > 0)
+            and all(type(audit.get(key)) is int and audit[key] >= 0
+                    for key in ("no_skill_votes", "has_skill_votes"))
+            and audit["no_skill_votes"] + audit["has_skill_votes"] == valid
+            and consensus in ("accepted", "negative", "unsolved", "abstained")
+            and audit.get("final_status") == status and "final_source" in audit
+            and type(audit.get("baseline_eligible")) is bool and "no_prediction_reason" in audit,
+            f"Inconsistent sampling audit idx={idx}")
+    source = audit["final_source"]
+    if status == "technical_error":
+        require(source is None and valid == 0 and not audit["baseline_eligible"]
+                and consensus == "abstained" and audit.get("fallback_used") is False
+                and audit["no_prediction_reason"] == "no_valid_sample_or_baseline",
+                f"Invalid sampling technical_error idx={idx}")
+    else:
+        expected = ("baseline" if not valid else
+                    "consensus" if consensus in ("accepted", "negative") else "answer_vote")
+        require(status == "complete" and source == expected and audit["no_prediction_reason"] is None
+                and (valid or audit["baseline_eligible"])
+                and audit.get("fallback_used") is (source != "consensus"),
+                f"Invalid sampling source idx={idx}")
+    return source
+
+
 def summary(outputs, states, manifest, records):
     verify_round(manifest, states, finished=True)
     settings = manifest["settings"]
@@ -252,32 +282,22 @@ def summary(outputs, states, manifest, records):
     sources, original, failures, empty = Counter(), Counter(), Counter(), Counter()
     missing = []
     for idx, (record, status, audit) in outputs.items():
-        source, pred = audit["final_source"], record["prediction"]
+        source = validate_sampling_audit(idx, status, audit, n)
+        pred = record["prediction"]
         invalid = sum(r["status"] != "complete" for r in states[idx])
         baseline = checked_baseline(selected[idx])
         require(record["sentence"] == selected[idx]["sentence"]
                 and all(type(row["idx"]) is int and row["idx"] == idx for row in (record, status, audit))
                 and len(states[idx]) == n and audit["baseline_eligible"] is (baseline is not None)
-                and audit["consensus_status"] in ("accepted", "negative", "unsolved", "abstained")
-                and status["status"] == audit["final_status"]
-                and audit["invalid_votes"] == invalid and status["has_errors"] == bool(invalid)
-                and audit["valid_votes"] == n-invalid == audit["has_skill_votes"] + audit["no_skill_votes"],
+                and audit["invalid_votes"] == invalid,
                 "Sampling vote/status mismatch")
         original[audit["consensus_status"]] += 1
         failures.update(r["status"] for r in states[idx] if r["status"] != "complete")
         if pred is None:
-            require(source is None and status["status"] == "technical_error"
-                    and invalid == n and not audit["baseline_eligible"]
-                    and audit["no_prediction_reason"] == "no_valid_sample_or_baseline",
-                    "Invalid technical_error result")
-            require(not audit["fallback_used"], "Invalid technical fallback")
+            require(source is None, "Invalid technical_error result")
             missing.append(idx)
         else:
-            expected = ("baseline" if invalid == n else
-                        "consensus" if audit["consensus_status"] in ("accepted", "negative") else "answer_vote")
-            require(status["status"] == "complete" and source == expected
-                    and audit["no_prediction_reason"] is None and audit["fallback_used"] is (source != "consensus")
-                    and (source != "baseline" or pred == baseline),
+            require(source is not None and (source != "baseline" or pred == baseline),
                     "Invalid sampling source")
             sources[source] += 1
             if not canonical_prediction(record["sentence"], pred)["spans"]:

@@ -1,16 +1,16 @@
 """Run the same frozen annotation sequence through both reflection branches."""
 
-from copy import deepcopy
 import json
+from copy import deepcopy
 from unittest.mock import Mock
 
 import pytest
-
-from common import revision_memory, revision_prompts, revision_reflection
+from common import reflection_executor, revision_memory, revision_prompts, revision_reflection
+from common.reflection_runner import build_group_states, prepare_group_states
 from common.run_contract import revision_config
 from common.skill_spans import parse_stage3_with_annotation
 from helpfulness_interaction import reflection as helpfulness
-from trf_interaction import AskQwen_interaction, reflection as trf
+from trf_interaction import reflection as trf
 
 
 def tagged(text):
@@ -98,10 +98,10 @@ def test_no_reparse_or_reselection_on_unchanged_rounds(monkeypatch, branch):
     evidence = '{"trfs":[]}' if branch is trf else (
         '{"helpfulness":[{"example_id":1,"score":5,"reason":"Updated."}]}')
     read = Mock(wraps=getattr(branch, parser))
-    parse = Mock(wraps=AskQwen_interaction.parse_stage3_with_annotation)
+    parse = Mock(wraps=reflection_executor.parse_stage3_with_annotation)
     view = Mock(wraps=revision_reflection.render_round)
     monkeypatch.setattr(branch, parser, read)
-    monkeypatch.setattr(AskQwen_interaction, "parse_stage3_with_annotation", parse)
+    monkeypatch.setattr(reflection_executor, "parse_stage3_with_annotation", parse)
     monkeypatch.setattr(revision_reflection, "render_round", view)
     monkeypatch.setattr(revision_prompts, "select_changes", Mock(side_effect=AssertionError))
     monkeypatch.setattr(revision_memory, "detect_reversions", Mock(side_effect=AssertionError))
@@ -122,11 +122,17 @@ def test_validation_cache_is_local_to_snapshot_and_keeps_rating_constraints(monk
     manifest = {"settings": {"reflection_workspace": "revision_focus", "revision_memory": revision_config()}}
     groups = [helpfulness.GROUP, "self_reflection_disagree"]
     pack = config()["pack"]
-    trf.prepare_group_states(None, [record], groups, 3, manifest, revision_pack=pack)
+    prepare_group_states(
+        None, [record], groups, 3, manifest, state_cls=trf.ReflectionState,
+        revision_cls=trf.RevisionReflectionState, revision_pack=pack,
+    )
     assert validate.call_count == 3
     record["reflection_prompts"][1]["unexpected"] = "extra"
     with pytest.raises(ValueError, match="Invalid frozen reflection prompts"):
-        trf.prepare_group_states(None, [record], groups, 3, manifest, revision_pack=pack)
+        prepare_group_states(
+            None, [record], groups, 3, manifest, state_cls=trf.ReflectionState,
+            revision_cls=trf.RevisionReflectionState, revision_pack=pack,
+        )
 
     first, _ = inputs(helpfulness, "SQL", 1)
     task = first["reflection_prompts"][0]
@@ -134,7 +140,10 @@ def test_validation_cache_is_local_to_snapshot_and_keeps_rating_constraints(monk
     second, _ = inputs(helpfulness, "SQL", 1, count=2)
     second.update(idx=2, reflection_prompts=deepcopy(first["reflection_prompts"]))
     with pytest.raises(ValueError, match="idx=2 .*rating constraints"):
-        helpfulness.prepare_states([first, second], 1, manifest, revision_pack=pack)
+        build_group_states(
+            [first, second], [helpfulness.GROUP], 1, manifest, state_cls=helpfulness.ReflectionState,
+            revision_cls=helpfulness.RevisionReflectionState, revision_pack=pack,
+        )
 
 
 def test_empty_review_still_checks_budget_and_produces_offline_audit():

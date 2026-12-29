@@ -40,9 +40,9 @@
 | 自我反思 | `mode=self_reflection` | `self_reflection_all/` |
 | 双向交互 | `mode=bidirectional` | `trf/` 或 `helpfulness/` 下的预测，根目录下的共享状态 |
 
-基础推理来源必须通过[当前初判协议](../../README.md#基线共用目标句初判)及自标注来源校验。自我反思要求 `reflection_version=3`。双向交互须在 `sources` 中记录两侧的 `prompt_schema`。多次采样须为正式发布的 `completed` 或 `completed_with_errors` 运行。程序核对投票协议、输入和配置身份，以及 `multi_sample_all/` 下预测、状态、投票审计的索引和摘要。未发布的中断目录须先离线恢复。
+基础推理须通过[初判来源](../../README.md#基线共用目标句初判)和自标注证据校验。独立反思须核对 `groups`、显式的 `settings.reflection_workspace` 和输入快照。`latest` 不带修订记忆及提示包，`revision_focus` 必须两者齐全。双向交互的 `sources` 保存两路路径和运行 ID。多次采样须已发布且状态为 `completed` 或 `completed_with_errors`，并核对配置身份、输入摘要格式及 `multi_sample_all/` 下预测、状态、投票审计的索引和摘要。
 
-Fusion 把两路协议保存在 `sources.trf.prompt_schema` 和 `sources.helpfulness.prompt_schema`。恢复时先检查协议和冻结输入。缺少协议标记或带旧提示词摘要的断点需要使用新 Run ID 重建。历史输出只供查阅。
+`mode="fusion"` 的清单按来源模式检查精确字段。`sources.trf` 和 `sources.helpfulness` 各含 `mode`、`path`、`run_id`。只有多次采样来源另带 `settings`、`config_sha256`、`input_sha256`、`results_sha256`。Fusion 自身的 `settings` 只含 `model`、`generation`、`limit`。恢复时核对本次运行的 `config_sha256` 和整个 `input_snapshot.json` 的 `input_sha256`。快照顶层只有 `records`。
 
 合法空答 `[]` 和带 `has_errors=true` 的合法预测都提供证据。技术失败在 `source_statuses` 保留 `technical_error`，原因见 `sampling_evidence`。分支未选中该句时记为 `missing`。任一侧提供证据即计划一次裁决，双方均无证据则写 `skipped_source_invalid`。任一侧缺失均计入 `partial_inputs`。恢复校验冻结的来源、输入及请求计划，不依赖父目录。
 

@@ -59,6 +59,28 @@ def test_different_audit_rejected(tmp_path, rule):
         core.load_inputs(paths, ranking_rule=rule)
 
 
+def test_annotation_origin_has_exact_fields_and_rejects_retired_keys(tmp_path):
+    from common.provenance import annotation_origin, check_origin
+
+    paths = shared.SharedRetrievalTests().make_fixture(tmp_path)
+    manifest = load_json(paths["decisions"].parent.parent / "manifest.json")
+    origin = annotation_origin(manifest)
+    assert set(origin) == {
+        "dataset_id", "input_sha256", "selected_count", "selected_indexes_sha256",
+        "selected_sentences_sha256", "aggregation", "aggregation_sha256", "run_id",
+        "decisions_sha256", "audit_sha256",
+    }
+    check_origin(origin)
+    for key in origin:
+        with pytest.raises(ValueError, match="source identity"):
+            check_origin({k: v for k, v in origin.items() if k != key})
+    for key in ("consensus_schema", "unexpected"):
+        with pytest.raises(ValueError, match="source identity"):
+            check_origin({**origin, key: "skill-span-exact-first-v2"})
+    with pytest.raises(ValueError, match="aggregation_sha256"):
+        check_origin({**origin, "aggregation_sha256": "0" * 64})
+
+
 @pytest.mark.parametrize("name", ["records.json", "selected_vectors.json"])
 def test_snapshot_replacement(tmp_path, name):
     paths = shared.SharedRetrievalTests().make_fixture(tmp_path)
@@ -87,9 +109,12 @@ def test_trf_provenance_and_rank_reuse(tmp_path, bad):
         paths["trf_embeddings"].write_bytes(b"corrupt")
     else:
         meta = metadata_path(paths["trf_embeddings"])
-        atomic_write_json(meta, {**load_json(meta), bad: "different"})
+        assert load_json(meta)["preprocessing"] == "literal_word"
+        replacement = "literal-word-v1" if bad == "preprocessing" else "different"
+        atomic_write_json(meta, {**load_json(meta), bad: replacement})
     atomic_write_json(paths["trf_input"], value)
-    with pytest.raises(ValueError):
+    error = "source identity" if bad == "schema" else "TRF vector provenance"
+    with pytest.raises(ValueError, match=error):
         load_trf_inputs(paths, 2)
 
 
@@ -137,6 +162,9 @@ def test_t14_annotation_to_fusion_without_prebuilt_manifests(job, tmp_path, monk
     extracted = extract_trf.run(source, decisions, words)
     reads.assert_called_once()
     assert extracted["trfs"] and extracted["annotation"]["run_id"] == "trial"
+    assert set(extracted) == {"mode", "parameters", "corpus", "trfs", "annotation", "inputs"}
+    assert extracted["mode"] == "trf"
+    assert "consensus_schema" not in extracted["annotation"]
     embedder = Mock()
     vector = [1.] + [0.] * (embed_trfs.DIMENSIONS - 1)
     embedder.embeddings.create.return_value = {"data": [
@@ -144,6 +172,7 @@ def test_t14_annotation_to_fusion_without_prebuilt_manifests(job, tmp_path, monk
     ]}
     assert embed_trfs.run(words, vectors, client=embedder) == len(extracted["trfs"])
     assert embedder.embeddings.create.call_count == 1
+    assert load_json(metadata_path(vectors))["preprocessing"] == "literal_word"
 
     atomic_write_json(query, [{"idx": 11, "sentence": "Use SQL ."}])
     run(run_id="targets", source=query)

@@ -3,6 +3,7 @@
 from copy import deepcopy
 import json
 
+from common.inline_spans import render_inline_spans
 from common.prompt_templates import render_template
 
 BRANCHES = ("trf", "helpfulness")
@@ -11,11 +12,7 @@ BRANCH_NAMES = {"trf": "TRF", "helpfulness": "Helpfulness"}
 
 def prediction_payload(sentence, prediction):
     """Render spans already normalized at source loading or model response parsing."""
-    annotated = sentence
-    for span in reversed(prediction["spans"]):
-        start, end = span["start"], span["end"]
-        annotated = annotated[:start] + "<skill>" + annotated[start:end] + "</skill>" + annotated[end:]
-    return {"annotated_sentence": annotated}
+    return {"annotated_sentence": render_inline_spans(sentence, prediction["spans"])}
 
 
 def build_workspace(branch, round_number, total_rounds, answers):

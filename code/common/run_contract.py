@@ -1,13 +1,18 @@
 """One on-disk run format. Check identity before reading or repairing checkpoints."""
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 from common.consensus import check_consensus
-from common.io_utils import require, atomic_write_jsonl, load_json, required_jsonl, sha256_json, validate_run_id
-
-RUN_SCHEMA = 6
-SLOT_SCHEMA = "slot-attempts-v1"
+from common.io_utils import (
+    atomic_write_jsonl,
+    load_json,
+    require,
+    required_jsonl,
+    sha256_json,
+    validate_run_id,
+)
+from common.qwen_runtime import validate_settings
 
 
 def annotation_identity_settings(settings):
@@ -15,13 +20,25 @@ def annotation_identity_settings(settings):
         "input_path", "prompt_input_path", "source_raw_path", "source_manifest_path")}
 
 
-def check_annotation(manifest):
+def annotation_settings(manifest):
     settings = manifest["settings"]
-    check_consensus(settings)
+    fields = {"dataset_id", "input_sha256", "selected_count", "selected_indexes_sha256",
+              "selected_sentences_sha256", "limit", "model", "generation"}
+    if manifest.get("run_kind") == "offline_reaggregation":
+        fields.update({"source_run_id", "source_attempts_sha256", "source_raw_path", "source_raw_sha256",
+                       "source_manifest_path", "source_manifest_sha256", "network_called"})
+    else:
+        fields.update({"input_path", "prompt_input_path"})
+    check_fields(settings, fields | {"aggregation", "aggregation_sha256"}, "annotation settings")
+    check_consensus(settings, allowed_fields=fields)
+    return settings
+
+
+def check_annotation(manifest):
+    settings = annotation_settings(manifest)
     kind = manifest.get("run_kind")
     offline = kind == "offline_reaggregation"
     require(kind in ("online", "offline_reaggregation") and
-            settings.get("sampling_schema") == SLOT_SCHEMA and
             type(settings.get("selected_count")) is int and settings["selected_count"] >= 0 and
             isinstance(settings.get("generation"), dict) and
             type(settings["generation"].get("samples")) is int and
@@ -43,17 +60,14 @@ def check_annotation(manifest):
 
 STAGES = ("stage1", "stage2", "stage3")
 REFLECTION_STAGES = ("stage2", "stage3")
-VOTING_VERSION = "skill-span-exact-first-fallback-v1"
-REFLECTION_CHECKPOINT = 3
-REVISION_CHECKPOINT = 4
 REVISION_WINDOW = 2
 REVISION_MAX_CHANGES = 3
 REVISION_MAX_RETURNS = 2
 
 
 def revision_config():
-    """The v4 format fixes these limits, including the unit used to replay a round."""
-    return {"version": 1, "window_rounds": REVISION_WINDOW,
+    """Fixed limits and units for replaying a revision round."""
+    return {"window_rounds": REVISION_WINDOW,
             "max_changes": REVISION_MAX_CHANGES, "max_returns": REVISION_MAX_RETURNS,
             "budget": {"unit": "utf8_bytes", "limit": 640}}
 
@@ -65,15 +79,6 @@ def validate_revision_config(settings):
             and all(type(v) is int for k, v in config.items() if k != "budget")
             and type(config["budget"]["limit"]) is int,
             "Incompatible reflection workspace or revision memory configuration")
-
-
-# Existing TRF callers use these names. Both branches use the same v4 limits.
-TRF_REVISION_CHECKPOINT = REVISION_CHECKPOINT
-TRF_REVISION_WINDOW = REVISION_WINDOW
-TRF_MAX_CHANGES = REVISION_MAX_CHANGES
-TRF_MAX_RETURNS = REVISION_MAX_RETURNS
-trf_revision_config = revision_config
-validate_trf_revision = validate_revision_config
 
 
 def _validate_revision_run(manifest, mode, branch):
@@ -98,69 +103,213 @@ def valid_digest(value):
     return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
 
 
-def require_run_header(manifest, mode, branch=None):
-    """Validate the run format, branch and provider independently of stored digests."""
-    from common.provenance import PROMPT_SCHEMA, check_inference_source, validate_retrieval
-    from common.skill_spans import PARSER_VERSION
+BRANCHES = {"trf", "helpfulness"}
+_REQUEST = {"model", "generation", "limit"}
+_COMMON = {"mode", "run_id", "provider", "settings"}
+_INPUT = {"input_sha256", "config_sha256"}
+_LOG = {"checkpoint_progress", "created_at"}
+_PUBLICATION = {"results_sha256", "performance"}
+_TIMES = {"resumed_at", "completed_at"}
 
-    if (not isinstance(manifest, dict) or manifest.get("mode") != mode
-            or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != RUN_SCHEMA):
-        actual = manifest.get("schema_version") if isinstance(manifest, dict) else None
-        raise ValueError(f"Incompatible {mode} run: found schema {actual!r}, expected {RUN_SCHEMA}. "
-                         "Rebuild the source with a new run-id.")
-    if manifest.get("branch") != branch:
-        raise ValueError(f"Wrong branch for {branch or mode}. Use a new run-id.")
-    if manifest.get("status") == "preview":
-        raise ValueError("Preview runs cannot resume or supply results. Use a new run-id.")
-    if not isinstance(manifest.get("run_id"), str):
-        raise ValueError("Missing run ID. Use a new run-id.")
+# Required at first publication, followed by fields written later in the run.
+_RUN_FIELDS = {
+    "self_annotation": (
+        {"run_kind", "publication_status", "created_at", "config_sha256"},
+        {"summary", "completed_at", "failed_at", "error", "parsed_sha256", "consensus_sha256",
+         "aggregation_audit_sha256", "audit_sha256", "decisions_sha256", "annotations_sha256"},
+    ),
+    # Published baseline rows can supply evidence without a run-level status or summary.
+    "inference": (
+        _LOG | {"branch", "input_sha256", "vector_dimension", "eligible_examples"},
+        _PUBLICATION | _TIMES | {"status", "config_sha256", "query_updates", "summary"},
+    ),
+    "multi_sample": (
+        _INPUT | {"branch", "sources", "run_kind", "round", "round_sha256", "checkpoint_progress"},
+        _PUBLICATION | {"summary"},
+    ),
+    "self_reflection": (
+        _INPUT | {"branch", "sources", "groups", "usage_all_attempts", "usage_requests", "checkpoint_progress"},
+        _PUBLICATION,
+    ),
+    "trf_interaction": (
+        _INPUT | _LOG | {"branch", "sources", "groups", "retrieval"},
+        _TIMES | {"summary", "results_sha256"},
+    ),
+    "bidirectional": (
+        _INPUT | _LOG | {"sources"},
+        _PUBLICATION | {"completed_at", "usage_summary"},
+    ),
+    "fusion": (
+        _INPUT | _LOG | {"sources", "sources_config", "planned_logical_calls"},
+        _PUBLICATION | {"usage_summary", "statuses", "partial_inputs", "completed_at"},
+    ),
+}
+
+
+def check_fields(value, required, label, *, optional=frozenset()):
+    require(isinstance(value, dict), f"Incompatible {label}: expected an object")
+    missing = required - value.keys()
+    extra = value.keys() - required - optional
+    if missing or extra:
+        raise ValueError(f"Incompatible {label} fields: missing {sorted(missing)}, unexpected {sorted(extra)}. Use a new run-id.")
+
+
+def _check_header_fields(manifest, mode):
+    required, optional = _RUN_FIELDS[mode]
+    required = required | _COMMON
+    if mode != "inference":
+        required.add("status")
+    if mode in ("self_annotation", "multi_sample"):
+        kind = manifest.get("run_kind")
+        require(kind in ("online", "offline_reaggregation"), f"Incompatible {mode} run_kind")
+        if mode == "self_annotation":
+            if kind == "online":
+                optional = optional | {"resumed_at", "performance", "rounds", "checkpoint_progress",
+                                       "raw_sha256", "attempts_sha256", "cache_sha256", "postprocessing"}
+            else:
+                required.add("network_called")
+                optional = optional | {"source_unchanged"}
+        elif kind == "offline_reaggregation":
+            required.add("reaggregation_source")
+    if mode == "trf_interaction" and manifest["settings"].get("variant") == "all":
+        required.add("reflection_usage")
+    check_fields(manifest, required, f"{mode} run", optional=optional)
+
+
+def _check_paths(sources, branches, fields):
+    check_fields(sources, branches, "run sources")
+    for branch, source in sources.items():
+        check_fields(source, fields, f"{branch} source")
+        require(isinstance(source["path"], str) and source["path"].strip(), "Incompatible source path")
+        if "run_id" in fields:
+            require(isinstance(source["run_id"], str) and source["run_id"], "Missing source run ID")
+
+
+def _check_sampling(manifest, branch):
+    from common.sampling import check_settings
+
+    _check_paths(manifest["sources"], {branch}, {"path"})
+    check_settings(manifest["settings"], branch)
+    if manifest["run_kind"] == "offline_reaggregation":
+        source = manifest["reaggregation_source"]
+        check_fields(source, {"path", "run_id", "source_status", "recovered_interruption",
+                              "files", "config_sha256"}, "reaggregation source")
+        require(source["source_status"] in ("completed", "completed_with_errors", "running")
+                and source["recovered_interruption"] is (source["source_status"] == "running")
+                and valid_digest(source["config_sha256"]) and isinstance(source["files"], dict)
+                and all(valid_digest(value) for value in source["files"].values())
+                and all(isinstance(source[key], str) and source[key] for key in ("path", "run_id")),
+                "Invalid reaggregation source")
+
+
+def _check_interaction(manifest, mode, branch):
+    from trf_interaction.core import groups
+
+    settings = manifest["settings"]
+    variant, scope = settings.get("variant"), settings.get("scope")
+    standalone = mode == "self_reflection"
+    if standalone:
+        require(variant == "self_reflection" and (branch == "trf" or scope == "all"),
+                "Incompatible reflection workspace or scope")
+        _check_paths(manifest["sources"], {branch} if scope == "all" else BRANCHES, {"path"})
+    else:
+        require(branch == "trf" and variant in ("evidence", "evidence_answer", "all"),
+                "Incompatible interaction variant")
+        _check_paths(manifest["sources"], BRANCHES, {"path", "manifest"})
+        for name, source in manifest["sources"].items():
+            require_run(source["manifest"], "inference", name)
+        check_fields(manifest["retrieval"], {"ranking_rule", "neighbors", "examples", "tie_break"},
+                     "interaction retrieval")
+    require(manifest["groups"] == groups(variant, scope), "Incompatible reflection groups")
+    if settings.get("reflection_workspace") == "revision_focus":
+        _validate_revision_run(manifest, mode, branch)
+    check_interaction_settings(settings)
+
+
+def check_interaction_settings(settings):
+    """The same request is frozen in the mixed interaction snapshot and manifest."""
+    fields = _REQUEST | {"variant", "scope", "reflection_rounds"}
+    if settings.get("variant") in ("self_reflection", "all"):
+        fields.add("reflection_workspace")
+        strategy = settings.get("reflection_workspace")
+        require(strategy in ("latest", "revision_focus"), "Incompatible reflection workspace")
+        if strategy == "revision_focus":
+            fields.add("revision_memory")
+        rounds = settings.get("reflection_rounds")
+        require(type(rounds) is int and rounds >= 0, "Invalid reflection round configuration")
+    else:
+        require(settings.get("reflection_rounds") is None, "Unexpected reflection rounds")
+    check_fields(settings, fields, "interaction settings")
+    validate_settings(settings)
+
+
+def _check_bidirectional(manifest):
+    settings = manifest["settings"]
+    check_fields(settings, {"interaction_rounds", "limit", "branches"}, "bidirectional settings")
+    check_fields(settings["branches"], BRANCHES, "bidirectional branches")
+    for config in settings["branches"].values():
+        check_fields(config, {"model", "generation"}, "branch settings")
+        validate_settings(config)
+    _check_paths(manifest["sources"], BRANCHES, {"path", "run_id"})
+
+
+def _check_fusion(manifest):
+    from common.sampling import check_settings
+
+    check_fields(manifest["settings"], _REQUEST, "fusion settings")
+    validate_settings(manifest["settings"])
+    sources = manifest["sources"]
+    check_fields(sources, BRANCHES, "fusion sources")
+    for branch, source in sources.items():
+        require(isinstance(source, dict) and source.get("mode") in (
+            "inference", "multi_sample", "self_reflection", "bidirectional"), "Incompatible fusion source mode")
+        fields = {"mode", "path", "run_id"}
+        if source["mode"] == "multi_sample":
+            fields.update({"settings", "config_sha256", "input_sha256", "results_sha256"})
+        check_fields(source, fields, f"frozen {branch} source")
+        if source["mode"] == "multi_sample":
+            check_settings(source["settings"], branch)
+        require(all(isinstance(source[k], str) and source[k] for k in ("path", "run_id")),
+                "Invalid frozen source identity")
+
+
+def require_run_header(manifest, mode, branch=None):
+    """Check only the contract of the requested mode, before any checkpoint repair."""
+    from common.provenance import check_inference_source
+
+    require(isinstance(manifest, dict) and mode in _RUN_FIELDS and manifest.get("mode") == mode,
+            f"Incompatible {mode} run. Use a new run-id.")
+    require(manifest.get("branch") == branch and (branch is None or branch in BRANCHES),
+            f"Wrong branch for {branch or mode}. Use a new run-id.")
+    require(manifest.get("status") != "preview", "Preview runs cannot resume or supply results. Use a new run-id.")
+    require(isinstance(manifest.get("run_id"), str), "Missing run ID. Use a new run-id.")
     validate_run_id(manifest["run_id"])
     settings = manifest.get("settings")
-    if not isinstance(settings, dict) or "compatibility" in manifest:
-        raise ValueError(f"Incompatible {mode} settings. Use a new run-id.")
-
-    # Only structural identifiers used by this mode belong in a run header.
-    expected = {}
-    if mode != "self_annotation":
-        expected["parser_version"] = PARSER_VERSION
-    if mode == "multi_sample":
-        expected["voting_version"] = VOTING_VERSION
-    if mode == "self_reflection" or (
-        mode == "trf_interaction" and settings.get("variant") == "all"
-    ):
-        expected["reflection_version"] = REFLECTION_CHECKPOINT
-    if "reflection_workspace" in settings or "revision_memory" in settings:
-        _validate_revision_run(manifest, mode, branch)
-        expected["reflection_version"] = REVISION_CHECKPOINT
-    if any(type(manifest.get(k)) is not type(v) or manifest[k] != v for k, v in expected.items()):
-        actual = {key: manifest.get(key) for key in expected}
-        raise ValueError(f"Incompatible {mode} run: found {actual}, expected {expected}. "
-                         "Rebuild the source with a new run-id.")
-    retired = {"template_sha256", "prompts_sha256", "prompt_sha256", "published_prompt_hashes", "prompt_input_sha256"}
+    require(isinstance(settings, dict), f"Incompatible {mode} settings. Use a new run-id.")
+    _check_header_fields(manifest, mode)
     published = manifest.get("results_sha256")
-    require(retired.isdisjoint(manifest) and retired.isdisjoint(settings)
-            and not (isinstance(published, dict) and any(Path(k).name == "prompts.jsonl" for k in published)),
+    require(not isinstance(published, dict) or all(Path(k).name != "prompts.jsonl" for k in published),
             f"Incompatible {mode} prompt metadata. Rebuild the source with a new run-id.")
-    if mode != "self_annotation":
-        require(valid_digest(manifest.get("input_sha256")),
-                f"Incompatible {mode} input_sha256. Rebuild with a new run-id.")
+    provider = manifest["provider"]
+    check_fields(provider, {"resolved"}, "provider", optional={"name", "api_key", "base_url"})
+    require(provider["resolved"] in ("qwen", "openai"), "Missing or invalid resolved provider. Use a new run-id.")
+    if mode == "self_annotation":
+        annotation_settings(manifest)
+        return manifest
+    if "status" in manifest:
+        require(manifest["status"] in ("prepared", "running", "completed", "completed_with_errors"),
+                f"Incompatible {mode} status")
+    require(valid_digest(manifest["input_sha256"]), f"Incompatible {mode} input_sha256. Rebuild with a new run-id.")
     if mode == "inference":
         check_inference_source(settings, branch)
-        validate_retrieval(settings.get("retrieval"))
-    if mode in ("bidirectional", "fusion"):
-        sources = manifest.get("sources")
-        require(isinstance(sources, dict) and sources.keys() == PROMPT_SCHEMA.keys() and all(
-            isinstance(sources[b], dict) and sources[b].get("prompt_schema") == schema
-            for b, schema in PROMPT_SCHEMA.items()
-        ), f"Incompatible {mode} source prompt_schema. Rebuild with a new run-id.")
-    for block, allowed in ((manifest, {"schema_version", *expected}), (settings, set())):
-        if any(name.endswith("version") and name not in allowed for name in block):
-            raise ValueError("Incompatible run metadata. Use a new run-id.")
-    provider = manifest.get("provider")
-    if ("model" in manifest or not isinstance(provider, dict)
-            or provider.keys() - {"name", "resolved", "api_key", "base_url"}
-            or provider.get("resolved") not in ("qwen", "openai")):
-        raise ValueError("Missing or invalid resolved provider. Use a new run-id.")
+    elif mode == "multi_sample":
+        _check_sampling(manifest, branch)
+    elif mode in ("self_reflection", "trf_interaction"):
+        _check_interaction(manifest, mode, branch)
+    elif mode == "bidirectional":
+        _check_bidirectional(manifest)
+    else:
+        _check_fusion(manifest)
     return manifest
 
 
@@ -182,13 +331,10 @@ def require_run(manifest, mode, branch=None):
 
 def checkpoint_identity(manifest):
     """Only immutable, result-affecting fields belong to a run's checkpoint identity."""
-    keys = ("schema_version", "run_id", "mode", "branch", "settings", "sources", "sources_config",
-            "input_sha256", "groups", "retrieval",
-            "offline_reaggregation", "reaggregation_source",
-            "parser_version", "voting_version", "reflection_version")
+    keys = ("run_id", "mode", "run_kind", "branch", "settings", "sources", "sources_config",
+            "input_sha256", "groups", "retrieval", "reaggregation_source")
     payload = {k: manifest[k] for k in keys if k in manifest}
     if manifest.get("mode") == "self_annotation":
-        payload["run_kind"] = manifest.get("run_kind")
         payload["settings"] = annotation_identity_settings(manifest["settings"])
     payload["provider"] = manifest["provider"]["resolved"]
     return sha256_json(payload)
@@ -245,6 +391,9 @@ def publish_result(root, manifest, name, rows):
 def published_result(root, manifest, name):
     """Verify only a consumed file, using the same parsed records that go downstream."""
     rows = required_jsonl(root, name)
+    if manifest.get("mode") == "inference" and manifest.get("branch") == "helpfulness" and name == "process.jsonl":
+        fields = {"idx", "retrieval", "responses", "parsed", "created_at", "example_id_map", "retrieval_source"}
+        require(all(row.keys() <= fields for row in rows.values()), "Unexpected Helpfulness process fields")
     hashes = manifest.get("results_sha256")
     if not isinstance(hashes, dict) or hashes.get(name) != sha256_json(list(rows.values())):
         raise ValueError(f"Published result differs from {root}: {name}. Republish the source run.")
@@ -285,6 +434,10 @@ def baseline_prompts(root: Path, manifest):
     if not path.is_file():
         raise ValueError(f"Missing baseline prompt snapshot: {path}")
     records = load_json(path)
+    if manifest.get("branch") == "helpfulness":
+        fields = {"idx", "sentence", "prompts", "query_decision", "retrieval", "retrieval_source",
+                  "example_id_map", "max_reason_words"}
+        require(all(row.keys() <= fields for row in records), "Unexpected Helpfulness prompt fields")
     if manifest.get("input_sha256") != sha256_json(inference_inputs(records)):
         raise ValueError("Baseline queries or retrieval evidence changed. Use a new run-id.")
     # Later annotations are append-only. The original input identity still binds every

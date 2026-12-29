@@ -1,5 +1,6 @@
 """Guidance must reach real Stage 3 requests and remain frozen across resume."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ from tests.test_trf_sampling import sampling_fixture, args, resume_args, Samplin
 from tests.test_trf_reflection import reflection_args, ReflectionClient
 from tests.test_trf_consensus_voting import file_hashes
 from common.io_utils import read_jsonl
+from common.skill_spans import parse_response_with_reconstruction
 from common.skill_prompts import (
     TRF_EXAMPLE_GUIDANCE, TRF_REVIEW_GUIDANCE, TRF_ROLES, TRF_STAGE2_SELECTION,
     TRF_STAGE3_BOUNDARY_GUIDANCE,
@@ -18,6 +20,19 @@ from bidirectional_interaction.prompts import build_task
 from fusion_agent.prompts import render_messages
 from trf_inference import core as inference
 from trf_interaction import core, runner, reflection, sources
+
+
+@pytest.mark.parametrize("sentence,annotated,text,start,end", [
+    ("Use Python \x96 Python", "Use <skill>Python</skill> - Python", "Python", 4, 10),
+    ("Use Python \x96 Python", "Use Python - <skill>Python</skill>", "Python", 13, 19),
+    ("SQL \x95 SQL", "<skill>SQL</skill> • SQL", "SQL", 0, 3),
+])
+def test_mojibake_repair_keeps_the_tagged_occurrence(sentence, annotated, text, start, end):
+    prediction, reconstruction = parse_response_with_reconstruction(
+        json.dumps({"annotated_sentence": annotated}), sentence,
+    )
+    assert reconstruction["status"] == "projected"
+    assert prediction["spans"] == [{"text": text, "start": start, "end": end}]
 
 
 def test_normal_inference_guidance_and_literal_output_contract():

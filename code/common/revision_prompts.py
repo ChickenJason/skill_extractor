@@ -16,7 +16,7 @@ _SUFFIX_LINES = {stage: len(anchors) for stage, anchors in _TASK_SUFFIXES.items(
 
 
 def freeze_revision_pack():
-    pack = {"version": 1, "common": render_template(__file__, "revision_common"),
+    pack = {"common": render_template(__file__, "revision_common"),
             "region_note": render_template(__file__, "revision_region"),
             "suffix_lines": _SUFFIX_LINES.copy()}
     validate_revision_pack(pack)
@@ -25,8 +25,7 @@ def freeze_revision_pack():
 
 def validate_revision_pack(pack):
     require(isinstance(pack, dict)
-            and set(pack) == {"version", "common", "region_note", "suffix_lines"}
-            and type(pack["version"]) is int and pack["version"] == 1
+            and set(pack) == {"common", "region_note", "suffix_lines"}
             and pack["suffix_lines"] == _SUFFIX_LINES
             and all(type(n) is int for n in pack["suffix_lines"].values()),
             "Missing or incompatible revision prompt pack")

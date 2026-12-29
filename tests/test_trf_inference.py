@@ -20,7 +20,6 @@ if str(CODE_ROOT) not in sys.path:
 
 from tests.run_fixtures import publish_decisions, publish_targets, trf_metadata
 from common.run_contract import STAGES
-from common.run_contract import RUN_SCHEMA
 from common.io_utils import read_jsonl, sha256_file  # noqa: E402
 from common import inference_outputs, qwen_runtime, skill_spans
 from demo_retrieval import core as retrieval, ranking
@@ -244,9 +243,9 @@ class TrfCoreTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises((ValueError, TypeError)):
                 skill_spans.parse_stage3_with_annotation(raw, sentence)[0]
 
-    def test_stage3_recovers_only_known_mojibake_outside_unique_tags(self) -> None:
+    def test_stage3_recovers_only_known_mojibake_outside_tags(self) -> None:
         exact, audit = skill_spans.parse_response_with_reconstruction(
-            "stage3", '{"annotated_sentence":"<skill>SQL</skill> ready"}',
+            '{"annotated_sentence":"<skill>SQL</skill> ready"}',
             "SQL ready",
         )
         self.assertEqual(exact, {"has_skill": True, "spans": [
@@ -263,9 +262,7 @@ class TrfCoreTests(unittest.TestCase):
                 content = json.dumps({
                     "annotated_sentence": f"<skill>SQL</skill> {repaired} ready"
                 })
-                prediction, audit = skill_spans.parse_response_with_reconstruction(
-                    "stage3", content, sentence
-                )
+                prediction, audit = skill_spans.parse_response_with_reconstruction(content, sentence)
                 self.assertEqual(prediction, exact)
                 self.assertEqual(skill_spans.parse_stage3_with_annotation(content, sentence)[0], exact)
                 self.assertEqual(audit, {
@@ -273,12 +270,11 @@ class TrfCoreTests(unittest.TestCase):
                     "replacements": [{"offset": 4, "source": original, "model": repaired}],
                 })
 
-    def test_stage3_rejects_unbounded_or_ambiguous_reconstruction(self) -> None:
+    def test_stage3_rejects_unbounded_or_untagged_reconstruction(self) -> None:
         cases = [
             ("SQL \x95 ready", '"<skill>SQL</skill> • ready"'),
             ("SQL \x95 ready", "<skill>SQL</skill> • later"),
             ("Pyth\x92on \x95 ready", "<skill>Pyth'on</skill> • ready"),
-            ("SQL \x95 SQL", "<skill>SQL</skill> • SQL"),
             ("No skill \x95", "No skill •"),
             ("SQL \x95", "<skill>SQL •"),
             ("SQL �", "<skill>SQL</skill> •"),
@@ -346,11 +342,26 @@ class TrfCoreTests(unittest.TestCase):
 
 
 class RankingTests(unittest.TestCase):
-    def test_exact_ranking_only_requires_votes_used_for_this_decision(self) -> None:
+    def test_both_ranking_methods_require_all_reported_votes(self) -> None:
+        for status in ("accepted", "negative"):
+            for field in ("valid_votes", "has_skill_votes", "no_skill_votes"):
+                for value in (-1, True, 2.0, "3", None, "missing"):
+                    row = decision(1, "SQL", "hash", status=status)
+                    counts = row["existence_consensus"]
+                    if value == "missing":
+                        counts.pop(field)
+                    else:
+                        counts[field] = value
+                    message = f"idx=1 has invalid {field}"
+                    with self.subTest(status=status, field=field, value=value):
+                        with self.assertRaisesRegex(ValueError, message):
+                            ranking.score_decision(row)
+                        with self.assertRaisesRegex(ValueError, message):
+                            ranking.score_span_sets(row, {"idx": 1}, "span_f1")
+
+    def test_exact_ranking_requires_nonnegative_integer_votes(self) -> None:
         positive = decision(1, "SQL", "hash", exact_votes=3)
-        positive.pop("existence_consensus")
-        negative = decision(2, "none", "hash", status="negative")
-        negative["existence_consensus"] = {"no_skill_votes": 4}
+        negative = decision(2, "none", "hash", status="negative", existence_votes=4)
         self.assertEqual(ranking.score_decision(positive)["score"], 3)
         self.assertEqual(ranking.score_decision(negative)["score"], 4)
         for value in (-1, True, None):
@@ -453,7 +464,8 @@ class RankingTests(unittest.TestCase):
             final = labels[:-1]
             for valid in (3, 5):
                 row = {"idx": 1, "status": "accepted",
-                       "existence_consensus": {"valid_votes": valid, "invalid_votes": 5 - valid},
+                       "existence_consensus": {"valid_votes": valid, "invalid_votes": 5 - valid,
+                                               "has_skill_votes": valid, "no_skill_votes": 0},
                        "accepted_span_details": [{"label_id": key} for key in final]}
                 audit = {"idx": 1, "valid_sample_indexes": list(range(valid)),
                          "sample_label_ids": {str(i): labels for i in range(valid)}}
@@ -618,7 +630,7 @@ class TrfRunTests(unittest.TestCase):
         write_json(root / FIXTURE_PATHS["query_input"], [
             {"idx": 1, "sentence": "SQL", "label": "SECRET GOLD"}
         ])
-        write_json(root / FIXTURE_PATHS["trf_input"], {"schema_version": RUN_SCHEMA, "mode": "trf", "trfs": [
+        write_json(root / FIXTURE_PATHS["trf_input"], {"mode": "trf", "trfs": [
             {"rank": 1, "word": "sql"}, {"rank": 2, "word": "skill"}
         ]})
         write_pickle(root / FIXTURE_PATHS["demo_embeddings"], {
@@ -634,7 +646,6 @@ class TrfRunTests(unittest.TestCase):
         cfg["generation"].update(max_tokens=128, timeout_seconds=1, max_retries=1)
         cfg["provider"]["name"] = "qwen"
         cfg.pop("aggregation")
-        cfg.pop("consensus_schema")
         write_json(root / "config/self_annotator_qwen.json", cfg)
 
     def test_input_paths_required_and_embedding_match_can_be_overridden(self) -> None:
@@ -934,9 +945,7 @@ class TrfRunTests(unittest.TestCase):
             })
             manifest_path = run_root / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            self.assertEqual(
-                manifest["parser_version"], skill_spans.PARSER_VERSION
-            )
+            self.assertTrue({"schema_version", "parser_version"}.isdisjoint(manifest))
             manifest["parser_version"] = "older-parser"
             write_json(manifest_path, manifest)
             with patch.object(runner, "PROJECT_ROOT", root):

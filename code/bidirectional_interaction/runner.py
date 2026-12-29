@@ -16,7 +16,7 @@ if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
 from common.run_contract import (  # noqa: E402
-    RUN_SCHEMA, check_identity, checked_checkpoint, checkpoint_identity,
+    check_identity, checked_checkpoint, checkpoint_identity,
     publish_result, read_baseline, require_run, track_progress,
 )
 from common.io_utils import (  # noqa: E402
@@ -25,10 +25,9 @@ from common.io_utils import (  # noqa: E402
 )
 from common.qwen_runtime import (  # noqa: E402
     apply_resolved_provider, create_client, require_credentials, resolve_provider,
-    validate_settings,
 )
 from common.reflection_render import empty_usage, normalized_usage  # noqa: E402
-from common.skill_spans import PARSER_VERSION, parse_response_with_reconstruction  # noqa: E402
+from common.skill_spans import parse_response_with_reconstruction  # noqa: E402
 from bidirectional_interaction import checkpoints  # noqa: E402
 from bidirectional_interaction.executor import InteractionPerformance, execute_interactions  # noqa: E402
 from bidirectional_interaction.prompts import BRANCHES  # noqa: E402
@@ -64,11 +63,8 @@ def _validate_resume_manifest(manifest):
             "Invalid interaction round count")
     require(settings.get("limit") is None or
             (type(settings["limit"]) is int and settings["limit"] > 0), "Invalid limit")
-    require(set(settings["branches"]) == set(BRANCHES) and set(manifest["sources"]) == set(BRANCHES),
-            "Missing branch configuration")
     for branch in BRANCHES:
         config = settings["branches"][branch]
-        validate_settings(config)
         source = Path(manifest["sources"][branch]["path"]) / "manifest.json"
         provider = resolve_provider(config["model"], read_baseline(source.parent, branch) if source.is_file() else manifest)
         require(provider == manifest["provider"]["resolved"],
@@ -126,6 +122,7 @@ def _prepare(args, preview):
             require(arg is None or str(resolve_project_path(PROJECT_ROOT, arg).resolve()) ==
                     manifest["sources"][branch]["path"], "Resume source path conflicts")
         snapshot = load_json(root / "input_snapshot.json")
+        require(isinstance(snapshot, dict) and set(snapshot) == {"records"}, "Invalid bidirectional snapshot fields")
         records = indexed(snapshot["records"], "Frozen inputs")
         require(bool(records), "Empty frozen inputs")
         require(input_digest(snapshot["records"]) == manifest.get("input_sha256"), "Frozen inputs changed")
@@ -144,8 +141,7 @@ def _prepare(args, preview):
     helpfulness_root = resolve_project_path(PROJECT_ROOT, args.helpfulness_run)
     snapshot, branches, sources, provider = freeze_sources(trf_root, helpfulness_root, args.limit)
     manifest = {
-        "schema_version": RUN_SCHEMA, "mode": "bidirectional", "run_id": args.run_id,
-        "parser_version": PARSER_VERSION,
+        "mode": "bidirectional", "run_id": args.run_id,
         "settings": {"interaction_rounds": rounds, "limit": args.limit, "branches": branches},
         "sources": sources, "input_sha256": input_digest(snapshot["records"]),
         "created_at": utc_now(), "status": "preview" if preview else "prepared",
@@ -181,7 +177,7 @@ def _call(client, messages, sentence, generation, secrets):
         content = raw.get("content")
         require(isinstance(content, str), "Missing model response text")
         result["content"] = content
-        result["prediction"], _ = parse_response_with_reconstruction("stage3", content, sentence)
+        result["prediction"], _ = parse_response_with_reconstruction(content, sentence)
     except (ValueError, TypeError) as error:
         result.update(status="format_error", error={
             "type": type(error).__name__, "message": redact_secrets(str(error), secrets)})

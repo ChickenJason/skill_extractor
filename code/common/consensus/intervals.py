@@ -10,8 +10,8 @@ def positive_overlap(left: dict[str, Any], right: dict[str, Any]) -> bool:
     )
 
 
-def character_iou(left: dict[str, Any], right: dict[str, Any]) -> tuple[int, int, float]:
-    """Return intersection length, union length, and IoU of half-open character intervals."""
+def span_iou(left: dict[str, Any], right: dict[str, Any]) -> Fraction:
+    """Return the exact IoU of two positive-length half-open character intervals."""
     left_start, left_end = left["start"], left["end"]
     right_start, right_end = right["start"], right["end"]
     left_length, right_length = left_end - left_start, right_end - right_start
@@ -19,11 +19,6 @@ def character_iou(left: dict[str, Any], right: dict[str, Any]) -> tuple[int, int
         raise ValueError("IoU spans must have positive character length")
     intersection = max(0, min(left_end, right_end) - max(left_start, right_start))
     union = left_length + right_length - intersection
-    return intersection, union, intersection / union
-
-
-def span_iou(left, right):
-    intersection, union, _ = character_iou(left, right)
     return Fraction(intersection, union)
 
 

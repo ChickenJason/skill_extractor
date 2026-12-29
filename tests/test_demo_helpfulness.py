@@ -20,7 +20,6 @@ from tests.run_fixtures import publish_decisions, publish_targets, trf_metadata
 from trf_interaction.core import annotate
 from trf_interaction.sources import validate_parameters
 from common import skill_spans
-from common.run_contract import RUN_SCHEMA
 from common.io_utils import load_json, read_jsonl  # noqa: E402
 from demo_retrieval import core as retrieval_core, snapshot  # noqa: E402
 from demo_retrieval import runner as retrieval_runner  # noqa: E402
@@ -116,7 +115,6 @@ class SharedRetrievalTests(unittest.TestCase):
         cfg["generation"].update(max_tokens=128, timeout_seconds=1, max_retries=1)
         cfg["provider"]["name"] = "qwen"
         cfg.pop("aggregation")
-        cfg.pop("consensus_schema")
         write_json(root / "config/self_annotator_qwen.json", cfg)
         return {"demo_input": demo, "query_input": query, "decisions": decisions,
                 "demo_embeddings": demo_vectors, "query_embeddings": query_vectors}
@@ -169,15 +167,18 @@ class SharedRetrievalTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     retrieval_core.load_inputs(paths)
 
-    def test_span_rules_need_only_sample_sets_and_counts_in_both_branches(self):
+    def test_span_rules_require_exact_votes_and_counts_in_both_branches(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             paths = self.make_fixture(root)
             rows = read_jsonl(paths["decisions"])
             for row in rows[:2]:
-                row["existence_consensus"] = {"valid_votes": 3, "invalid_votes": 2}
+                positive = row["status"] == "accepted"
+                row["existence_consensus"] = {"valid_votes": 3, "invalid_votes": 2,
+                                              "has_skill_votes": 3 if positive else 0,
+                                              "no_skill_votes": 0 if positive else 3}
                 for detail in row["accepted_span_details"]:
-                    detail.pop("exact_votes")
+                    detail["exact_votes"] = 3 if detail["label_id"] == "a" else 2
                     detail.pop("sample_indexes")
             paths["decisions"].write_text("".join(json.dumps(row) + "\n" for row in rows))
             audit = root / "reordered.jsonl"
@@ -190,7 +191,7 @@ class SharedRetrievalTests(unittest.TestCase):
             ]
             audit.write_text("".join(json.dumps(r) + "\n" for r in samples))
             trfs = root / "trf.json"
-            write_json(trfs, {"schema_version": RUN_SCHEMA, "mode": "trf",
+            write_json(trfs, {"mode": "trf",
                               "trfs": [{"rank": 1, "word": "sql"}]})
             vectors = root / "trf.pkl"
             vectors.write_bytes(pickle.dumps({"sql": [1., 0.]}))
@@ -213,15 +214,19 @@ class SharedRetrievalTests(unittest.TestCase):
                 self.assertEqual(demos[0]["consistency"]["score"], 1.)
                 self.assertEqual(trf["ranking_metadata"], helpful["ranking_metadata"])
                 self.assertEqual(helpful["ranking_metadata"], {
-                    "ranking_version": "skill-trf-ranking-v3",
                     "tie_break": "score_desc, valid_votes_desc, similarity_desc, idx_asc",
                 })
                 params = {**helpful["parameters"], **helpful["ranking_metadata"]}
                 self.assertEqual(validate_parameters(params), params)
                 with self.assertRaisesRegex(ValueError, "unsupported retrieval"):
                     validate_parameters({**params, "tie_break": "score_desc, similarity_desc, idx_asc"})
-            with self.assertRaisesRegex(ValueError, "exact_votes"):
-                retrieval_core.load_inputs(paths)
+            rows[0]["accepted_span_details"][0].pop("exact_votes")
+            paths["decisions"].write_text("".join(json.dumps(row) + "\n" for row in rows))
+            publish_decisions(paths["decisions"], audit)
+            paths["uncertainty_audit"] = audit
+            for rule in ("exact_votes", "span_f1", "span_jaccard"):
+                with self.assertRaisesRegex(ValueError, "idx=1 has invalid exact_votes"):
+                    retrieval_core.load_inputs(paths, ranking_rule=rule)
 
     def test_low_support_is_excluded_before_neighbors_and_snapshot_preserves_ties(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -230,7 +235,8 @@ class SharedRetrievalTests(unittest.TestCase):
             paths["uncertainty_audit"] = root / "audit.jsonl"
             rows = read_jsonl(paths["decisions"])
             for valid in (0, 1, 2, 3):
-                rows[0]["existence_consensus"] = {"valid_votes": valid, "invalid_votes": 5 - valid}
+                rows[0]["existence_consensus"] = {"valid_votes": valid, "invalid_votes": 5 - valid,
+                                                    "has_skill_votes": valid, "no_skill_votes": 0}
                 for span in rows[0]["accepted_span_details"]:
                     span.update(exact_votes=valid, sample_indexes=list(range(valid)))
                 paths["decisions"].write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -253,7 +259,7 @@ class SharedRetrievalTests(unittest.TestCase):
                         manifest = snapshot.save_snapshot(root / rule, inputs, sources=paths, parameters={
                             "neighbors": 2, "examples": 16, "ranking_rule": rule,
                         })
-                        self.assertEqual(manifest["ranking_version"], "skill-trf-ranking-v3")
+                        self.assertNotIn("ranking_version", manifest)
                         self.assertIn("valid_votes_desc", manifest["parameters"]["tie_break"])
                         loaded = snapshot.load_snapshot(root / rule, paths["query_input"])
                         self.assertEqual(loaded["records"], [result])
@@ -389,14 +395,25 @@ class SharedRetrievalTests(unittest.TestCase):
                 "neighbors": 50, "examples": 16, "ranking_rule": "exact_votes"
             }, sources=paths)
             original = load_json(snapshot_root / "manifest.json")
-            manifest["ranking_version"] = "previous-ranking"
+            self.assertNotIn("schema_version", original)
+            self.assertNotIn("ranking_version", original)
+            self.assertNotIn("ranking_version", original["parameters"])
+            for target, message in ((manifest, "manifest fields"), (manifest["parameters"], "ranking parameters")):
+                target["ranking_version"] = "skill-trf-ranking-v2"
+                write_json(snapshot_root / "manifest.json", manifest)
+                refresh_snapshot_digest(snapshot_root, "records.json")
+                with self.assertRaisesRegex(ValueError, message):
+                    snapshot.load_snapshot(snapshot_root, paths["query_input"])
+                target.pop("ranking_version")
+            manifest["parameters"]["tie_break"] = "other"
             write_json(snapshot_root / "manifest.json", manifest)
-            with self.assertRaisesRegex(ValueError, "ranking version"):
+            refresh_snapshot_digest(snapshot_root, "records.json")
+            with self.assertRaisesRegex(ValueError, "ranking order"):
                 snapshot.load_snapshot(snapshot_root, paths["query_input"])
             write_json(snapshot_root / "manifest.json", original)
             trf_input = root / "trf.json"
             trf_vectors = root / "trf.pkl"
-            write_json(trf_input, {"schema_version": RUN_SCHEMA, "mode": "trf", "trfs": [{"rank": 1, "word": "sql"}]})
+            write_json(trf_input, {"mode": "trf", "trfs": [{"rank": 1, "word": "sql"}]})
             trf_vectors.write_bytes(pickle.dumps({"sql": [1.0, 0.0]}))
             trf_metadata(trf_input, trf_vectors, paths["decisions"])
             shared_args = ["--run-id", "preview", "--test-set", str(paths["query_input"]),
@@ -416,7 +433,9 @@ class SharedRetrievalTests(unittest.TestCase):
             ))
             h = helpful_runner._prompt_records(helpful_view, helpful_args)[0]
             t = trf_runner._prompt_records(trf_view, trf_args)[0]
-            self.assertEqual(h["ranking_version"], original["ranking_version"])
+            self.assertNotIn("ranking_version", h)
+            self.assertIn("example_id_map", h)
+            self.assertEqual(h["retrieval_source"], helpful_view["source"])
             for prompt in (h, t):
                 self.assertEqual([x["idx"] for x in prompt["retrieval"]["demonstrations"]], [1, 2])
             self.assertEqual(json.dumps(trf_view["by_idx"][1], sort_keys=True), public_before)
@@ -436,7 +455,8 @@ class SharedRetrievalTests(unittest.TestCase):
                     "--limit", "1"]), client_factory=lambda **_: client)
             self.assertEqual(result["statuses"], {"complete": 1})
             saved = load_json(root / "output/trf_inference/preview/manifest.json")["settings"]["retrieval"]
-            self.assertEqual((saved["ranking_version"], saved["tie_break"]), (original["ranking_version"], original["parameters"]["tie_break"]))
+            self.assertNotIn("ranking_version", saved)
+            self.assertEqual(saved["tie_break"], original["parameters"]["tie_break"])
             trf_process = read_jsonl(root / "output/trf_inference/preview/process.jsonl")[0]
             self.assertEqual([x["idx"] for x in trf_process["retrieval"]["demonstrations"]],
                              [x["idx"] for x in h["retrieval"]["demonstrations"]])
@@ -451,7 +471,7 @@ class SharedRetrievalTests(unittest.TestCase):
             manifest = snapshot.save_snapshot(target, retrieval_core.load_inputs(paths), parameters={
                 "neighbors": 2, "examples": 1, "ranking_rule": "exact_votes"
             }, sources=paths)
-            for key in ("ranking_version", "sources", "eligible_examples", "same_dataset"):
+            for key in ("sources", "eligible_examples", "same_dataset"):
                 manifest.pop(key)
             manifest["query_count"] = 99
             manifest["parameters"].pop("tie_break")
@@ -466,7 +486,7 @@ class SharedRetrievalTests(unittest.TestCase):
 
             args = helpful_runner.parse_args(["--run-id", "preview", "--test-set",
                                              str(paths["query_input"]), "--retrieval-input", str(target)])
-            with self.assertRaisesRegex(ValueError, "ranking version"):
+            with self.assertRaisesRegex(ValueError, "manifest fields"):
                 resolve_retrieval(root, args)
 
     def test_snapshot_validates_selected_examples_independently_of_neighbors(self) -> None:
@@ -506,9 +526,10 @@ class SharedRetrievalTests(unittest.TestCase):
             }, sources=paths)
             manifest_path = snapshot_root / "manifest.json"
             original = load_json(manifest_path)
-            for field, value in (("schema_version", 99), ("mode", "inference")):
+            for field, value in (("schema_version", 99), ("future", True), ("mode", "inference")):
                 write_json(manifest_path, {**original, field: value})
-                with self.assertRaisesRegex(ValueError, "version|mode"):
+                refresh_snapshot_digest(snapshot_root, "records.json")
+                with self.assertRaisesRegex(ValueError, "mode" if field == "mode" else "manifest fields"):
                     snapshot.load_snapshot(snapshot_root, paths["query_input"])
             write_json(manifest_path, original)
             vector_path = snapshot_root / "selected_vectors.json"
@@ -635,7 +656,6 @@ class HelpfulnessConversationTests(unittest.TestCase):
     def test_single_field_parser_validates_repeated_spans_and_extra_fields(self) -> None:
         sentence = "SQL / SQL skills ."
         prediction, reconstruction = skill_spans.parse_response_with_reconstruction(
-            "stage3",
             '{"annotated_sentence":"<skill>SQL</skill> / <skill>SQL</skill> skills ."}',
             sentence,
         )
@@ -837,6 +857,9 @@ class HelpfulnessConversationTests(unittest.TestCase):
         self.assertEqual(prompt["prompts"]["stage3"], result["stage3_prompt"])
 
     def test_runner_resume_and_split_outputs_without_trf_files(self) -> None:
+        from common.io_utils import atomic_write_jsonl, sha256_json
+        from common.run_contract import baseline_prompts, inference_inputs, published_result
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             paths = SharedRetrievalTests().make_fixture(root)
@@ -881,11 +904,28 @@ class HelpfulnessConversationTests(unittest.TestCase):
             ])
             self.assertEqual(process["parsed"]["stage2"]["helpfulness"][0]["score"], 5)
             self.assertEqual(process["retrieval_source"]["mode"], "snapshot")
+            self.assertNotIn("ranking_version", template)
+            self.assertNotIn("ranking_version", process)
+            manifest = load_json(run_root / "manifest.json")
+            self.assertNotIn("ranking_version", manifest["settings"]["retrieval"])
+            self.assertEqual(baseline_prompts(run_root, manifest), [template])
+            self.assertEqual(published_result(run_root, manifest, "process.jsonl")[template["idx"]], process)
             self.assertEqual(read_jsonl(run_root / "predictions.jsonl")[0]["prediction"],
                              {"has_skill": True,
                               "spans": [{"text": "SQL", "start": 4, "end": 7}]})
             self.assertEqual(load_json(run_root / "summary.json")["usage_all_attempts"]
                              ["total_tokens"], 15)
+
+            template["ranking_version"] = "skill-trf-ranking-v2"
+            write_json(run_root / "prompts/records.json", [template])
+            manifest["input_sha256"] = sha256_json(inference_inputs([template]))
+            with self.assertRaisesRegex(ValueError, "Helpfulness prompt fields"):
+                baseline_prompts(run_root, manifest)
+            process["ranking_version"] = "skill-trf-ranking-v2"
+            atomic_write_jsonl(run_root / "process.jsonl", [process])
+            manifest["results_sha256"]["process.jsonl"] = sha256_json([process])
+            with self.assertRaisesRegex(ValueError, "Helpfulness process fields"):
+                published_result(run_root, manifest, "process.jsonl")
 
     def test_unmatched_queries_require_their_own_decisions(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

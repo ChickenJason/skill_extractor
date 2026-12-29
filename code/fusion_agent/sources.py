@@ -1,19 +1,18 @@
 """Load each expert's current predictions and statuses without opening parent runs."""
 
 import json
+from functools import partial
 from pathlib import Path
 from common.consensus.config import consensus_scope
-from common.provenance import PROMPT_SCHEMA
-from common.io_utils import sha256_json
-from common.run_contract import (VOTING_VERSION, check_identity, published_result, valid_digest)
-from common.sampling import check_settings
-from common.sampling_lifecycle import OUTPUTS
+from common.revision_runner import check_workspace_snapshot
+from common.run_contract import check_fields, check_identity, published_result, require_run_header, valid_digest
+from common.sampling_lifecycle import OUTPUTS, validate_sampling_audit
 
-from common.qwen_runtime import validate_settings
 from bidirectional_interaction.prompts import BRANCHES
-from common.io_utils import load_json, require, required_jsonl, resolve_project_path
-from common.run_contract import RUN_SCHEMA, require_run_header
-from common.skill_spans import PARSER_VERSION, canonical_prediction
+from common.io_utils import (
+    load_json, require, required_jsonl, resolve_project_path, sha256_json, unique_fields,
+)
+from common.skill_spans import canonical_prediction
 from fusion_agent.aggregation import aligned_records
 
 GROUPS = {"inference": "", "multi_sample": "multi_sample_all",
@@ -22,17 +21,10 @@ STATUSES = {"complete", "pending", "format_error", "request_error",
             "skipped_abstained", "skipped_source_invalid", "technical_error"}
 
 
-def _unique_fields(pairs):
-    # json.loads would otherwise silently use the last directory for the same expert.
-    fields = {}
-    for key, value in pairs:
-        require(key not in fields, f"Duplicate source: {key}")
-        fields[key] = value
-    return fields
-
-
 def _directories(project_root, config_path):
-    config = json.loads(config_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    config = json.loads(
+        config_path.read_text(encoding="utf-8"), object_pairs_hook=partial(unique_fields, label="source"),
+    )
     require(isinstance(config, dict) and set(config) == set(BRANCHES),
             "Sources config requires exactly two directories: trf and helpfulness")
     roots = {}
@@ -54,19 +46,9 @@ def _check_manifest(branch, manifest):
     settings = manifest["settings"]
     if mode == "multi_sample":
         check_identity(manifest)
-        check_settings(settings, branch)
         require(manifest.get("status") in ("completed", "completed_with_errors"),
                 "Sampling source is not published")
-    if mode != "inference":
-        parents = manifest.get("sources")
-        required = BRANCHES if shared else (branch,)
-        require(isinstance(parents, dict) and all(isinstance(parents.get(b), dict) for b in required),
-                f"{branch}: missing baseline source")
-    if shared:
-        require(isinstance(settings.get("branches"), dict), "Missing bidirectional branch settings")
-        settings = settings["branches"].get(branch)
-    validate_settings(settings)
-    return settings
+    return settings["branches"][branch] if shared else settings
 
 
 def _predictions(root, rows, statuses):
@@ -104,35 +86,10 @@ def _sampling_source(root, manifest, group):
     missing, errors = [], 0
     for idx in indexes:
         state, audit = statuses[idx], audits[idx]
-        status = state["status"]
-        valid, invalid = audit.get("valid_votes"), audit.get("invalid_votes")
-        require(type(valid) is int and type(invalid) is int and min(valid, invalid) >= 0
-                and valid + invalid == settings["samples"]
-                and state.get("has_errors") is (invalid > 0)
-                and audit.get("final_status") == status and "final_source" in audit
-                and audit.get("consensus_status") in ("accepted", "negative", "unsolved", "abstained")
-                and type(audit.get("baseline_eligible")) is bool and "no_prediction_reason" in audit
-                and all(type(audit.get(key)) is int and audit[key] >= 0
-                        for key in ("no_skill_votes", "has_skill_votes"))
-                and audit["no_skill_votes"] + audit["has_skill_votes"] == valid,
-                f"Inconsistent sampling audit idx={idx}")
-        errors += int(invalid > 0)
-        source = audit["final_source"]
-        if status == "technical_error":
-            require(source is None and valid == 0 and audit.get("baseline_eligible") is False
-                    and audit.get("consensus_status") == "abstained"
-                    and audit.get("fallback_used") is False
-                    and audit.get("no_prediction_reason") == "no_valid_sample_or_baseline",
-                    f"Invalid sampling technical_error idx={idx}")
+        source = validate_sampling_audit(idx, state, audit, settings["samples"])
+        errors += int(state["has_errors"])
+        if source is None:
             missing.append(idx)
-        else:
-            expected = ("baseline" if not valid else
-                        "consensus" if audit.get("consensus_status") in ("accepted", "negative")
-                        else "answer_vote")
-            require(status == "complete" and source == expected and audit.get("no_prediction_reason") is None
-                    and (valid or audit.get("baseline_eligible") is True)
-                    and audit.get("fallback_used") is (source != "consensus"),
-                    f"Invalid sampling source idx={idx}")
     summary = manifest.get("summary", {})
     require(summary.get("uncovered_indexes") == missing and
             summary.get("complete_count") == len(rows)-len(missing) and
@@ -148,12 +105,10 @@ def check_frozen_sampling(manifest, records):
         source = manifest["sources"][branch]
         if source["mode"] != "multi_sample":
             continue
-        require(source.get("voting_version") == VOTING_VERSION and source.get("run_id") and
-                source.get("schema_version") == RUN_SCHEMA and source.get("parser_version") == PARSER_VERSION
+        require(source.get("run_id")
                 and valid_digest(source.get("input_sha256")) and valid_digest(source.get("config_sha256")) and
                 all(valid_digest(source.get("results_sha256", {}).get(f"multi_sample_all/{name}"))
                     for name in OUTPUTS), "Incompatible frozen sampling evidence")
-        check_settings(source["settings"], branch)
         for record in records:
             status = record["source_statuses"][branch]
             spans = record["predictions"][branch]
@@ -175,6 +130,16 @@ def freeze_sources(project_root: Path, config_path: Path, limit: int | None = No
     manifests = {root: load_json(root / "manifest.json") for root in set(roots.values())}
     settings = {b: _check_manifest(b, manifests[root]) for b, root in roots.items()}
 
+    for root, manifest in manifests.items():
+        if manifest["mode"] == "inference":
+            continue
+        snapshot = load_json(root / "input_snapshot.json")
+        if manifest["mode"] == "self_reflection":
+            check_workspace_snapshot(manifest["settings"], snapshot, fields={"records"})
+        else:
+            check_fields(snapshot, {"records"}, "source snapshot")
+        require(isinstance(snapshot["records"], list), "Invalid source snapshot records")
+
     results, sources, statuses, audits = {}, {}, {}, {}
     for branch, root in roots.items():
         manifest = manifests[root]
@@ -191,16 +156,11 @@ def freeze_sources(project_root: Path, config_path: Path, limit: int | None = No
 
         sources[branch] = {
             "mode": mode, "path": str(root), "run_id": manifest["run_id"],
-            "parser_version": PARSER_VERSION, "schema_version": RUN_SCHEMA,
-            "prompt_schema": PROMPT_SCHEMA[branch],
         }
         if mode == "multi_sample":
             sources[branch].update(settings=settings[branch], config_sha256=manifest["config_sha256"],
                                    input_sha256=manifest["input_sha256"],
                                    results_sha256=manifest["results_sha256"])
-        for key in ("voting_version", "reflection_version"):
-            if key in manifest:
-                sources[branch][key] = manifest[key]
 
     # Validate all shared sentences before applying the limit to the sorted union.
     records = aligned_records(results)
@@ -211,5 +171,5 @@ def freeze_sources(project_root: Path, config_path: Path, limit: int | None = No
                 b: {k: rows[record["idx"]][k] for k in ("final_source", "no_prediction_reason")}
                 for b, rows in audits.items() if record["idx"] in rows
             }
-    snapshot = {"schema_version": RUN_SCHEMA, "records": records[:limit]}
+    snapshot = {"records": records[:limit]}
     return snapshot, sources, settings["trf"], manifests[roots["trf"]]["provider"]["resolved"]

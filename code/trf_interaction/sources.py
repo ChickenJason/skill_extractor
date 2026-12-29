@@ -7,14 +7,14 @@ import math
 from pathlib import Path
 from typing import Any
 
-from common.qwen_runtime import validate_settings
+from common.revision_runner import INTERACTION_SNAPSHOT_FIELDS, check_workspace_snapshot
 from common.initial_assessment import initial_status
 from common.inference_conversation import baseline_history
 from common.run_contract import (
-    RUN_SCHEMA, STAGES, baseline_prompts, published_result, read_baseline, require_run,
+    STAGES, baseline_prompts, check_interaction_settings, published_result, read_baseline, require_run,
 )
-from common.io_utils import indexed, require, utc_now
-from common.skill_spans import PARSER_VERSION, canonical_prediction
+from common.io_utils import approximately_equal, indexed, require, utc_now
+from common.skill_spans import canonical_prediction
 from common.provenance import validate_retrieval as validate_parameters
 from helpfulness_inference.core import example_id_map, validate_ratings
 from trf_interaction.core import span_keys
@@ -25,14 +25,7 @@ DEMO_FIELDS = ("idx", "sentence", "decision_status", "similarity", "consistency"
 
 def equivalent(left: Any, right: Any) -> bool:
     """Metadata tolerance only; integer IDs, booleans, strings and structure stay exact."""
-    if isinstance(left, dict) and isinstance(right, dict):
-        return set(left) == set(right) and all(equivalent(left[k], right[k]) for k in left)
-    if isinstance(left, list) and isinstance(right, list):
-        return len(left) == len(right) and all(equivalent(a, b) for a, b in zip(left, right))
-    if type(left) in (int, float) and type(right) in (int, float):
-        return math.isfinite(left) and math.isfinite(right) and math.isclose(
-            left, right, rel_tol=0, abs_tol=1e-12)
-    return type(left) is type(right) and left == right
+    return approximately_equal(left, right, allow_int_float=True)
 
 
 def _finite_tree(value: Any) -> bool:
@@ -233,10 +226,7 @@ def freeze_sources(trf_root: Path, helpfulness_root: Path | None = None, *, limi
             require(sentence == peer["queries"][idx]["sentence"], f"Source query sentence differs idx={idx}")
         records.append(derive_record({"idx": idx, "sentence": sentence, "trf": trf["states"][idx],
                                       "helpfulness": peer["states"][idx] if peer else None}, trf["parameters"]))
-    settings = trf["manifest"]["settings"]
-    validate_settings(settings)
-    return {"schema_version": RUN_SCHEMA,
-            "parser_version": PARSER_VERSION, "created_at": utc_now(), "limit": limit,
+    return {"created_at": utc_now(), "limit": limit,
             "source_query_count": len(records), "parameters": trf["parameters"],
             "sources": {branch: {"path": str(source["root"].resolve()), "manifest": source["manifest"]}
                         for branch, source in (("trf", trf), ("helpfulness", peer)) if source is not None},
@@ -259,10 +249,20 @@ def validate_history(history, expected, *, stage4=False):
                 "Missing Stage 4 task")
 
 
-def validate_snapshot(snapshot: Any) -> None:
-    require(isinstance(snapshot, dict) and snapshot.get("schema_version") == RUN_SCHEMA
-            and snapshot.get("parser_version") == PARSER_VERSION, "Unsupported interaction snapshot version")
+def validate_snapshot(snapshot: Any) -> dict[str, Any] | None:
+    require(isinstance(snapshot, dict), "Invalid interaction snapshot")
+    pack = None
+    if "interaction_settings" in snapshot:
+        frozen = snapshot["interaction_settings"]
+        require(isinstance(frozen, dict) and frozen.get("variant") in ("evidence", "evidence_answer", "all"),
+                "Invalid frozen interaction settings")
+        check_interaction_settings(frozen)
+        pack = check_workspace_snapshot(frozen, snapshot, fields=INTERACTION_SNAPSHOT_FIELDS)
+    else:
+        require(set(snapshot) == INTERACTION_SNAPSHOT_FIELDS - {"interaction_settings"},
+                "Invalid interaction snapshot fields")
     params = validate_parameters(snapshot.get("parameters"))
+    require(snapshot["parameters"] == params, "Invalid frozen retrieval fields")
     rows = snapshot.get("records")
     by_id = indexed(rows, "frozen records")
     require(bool(rows) and list(by_id) == sorted(by_id), "Frozen queries must be nonempty and ordered")
@@ -274,13 +274,12 @@ def validate_snapshot(snapshot: Any) -> None:
             and set(snapshot["sources"]) in ({"trf"}, set(SOURCE_BRANCHES)), "Invalid frozen sources")
     for branch in snapshot["sources"]:
         source = snapshot["sources"][branch]
+        require(isinstance(source, dict) and set(source) == {"path", "manifest"}, "Invalid frozen source fields")
         require_run(source["manifest"], "inference", branch)
         settings = source["manifest"]["settings"]
         require(isinstance(source.get("path"), str)
                 and validate_parameters(settings.get("retrieval")) == params,
                 "Invalid frozen source metadata")
-    inherited = snapshot["sources"]["trf"]["manifest"]["settings"]
-    validate_settings(inherited)
     for row in rows:
         require((row.get("helpfulness") is not None) == ("helpfulness" in snapshot["sources"]),
                 "Frozen source availability differs")
@@ -288,3 +287,4 @@ def validate_snapshot(snapshot: Any) -> None:
         validate_history(row.get("trf_history"), derived["trf_history"])
         for key in ("eligible", "trf_eligible", "ineligibility_reasons", "disagrees"):
             require(row.get(key) == derived[key], f"Frozen eligibility differs idx={row['idx']}")
+    return pack

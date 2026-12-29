@@ -103,7 +103,7 @@ generation.max_retries=5
 python .\code\embedding\embed_sentences.py --input data/raw/skill_sentences.json
 ```
 
-- **自标注决策。** [自我标注器](self_annotator.md)为示例集的每个 `idx` 提供对应原句和完整决策。检查同协议发布清单、配置与输入身份、选中范围、决策文件及实际使用的审计文件摘要。正式标注集不能替代 `selected/decisions.jsonl`。直接检索和快照检索保留相同的自标注来源字段，基线将其写入 `settings.upstream`。新建、预览和续跑均检查来源，续跑复用冻结提示词。当前模板的文字变动仅影响新运行。
+- **自标注决策。** [自我标注器](self_annotator.md)为示例集的每个 `idx` 提供对应原句和完整决策。检查 `mode="self_annotation"` 的发布清单、配置与输入身份、选中范围、决策文件及实际使用的审计文件摘要。正式标注集不能替代 `selected/decisions.jsonl`。直接检索和快照检索保留相同的自标注来源字段，基线将其写入 `settings.upstream`。新建、预览和续跑均检查来源，续跑复用冻结提示词。当前模板的文字变动仅影响新运行。
 - **句子向量。** [向量化脚本](../code/embedding/context_embedding.py)使用 `qwen3.7-text-embedding`，每批最多 20 条，每条 1,536 维，需要 DashScope 凭据。默认按 JSON 文件名查找同名 PKL。使用独立测试集时，还需为它生成对应的句向量。
 - **内容变更。** PKL 只保存 `idx` 到向量的映射。即使句子内容改变，只要文件名和编号不变，键检查仍可能通过。此时应重新生成向量，需保留旧文件时用 `--output` 指定新路径。
 
@@ -175,7 +175,7 @@ f_{F1}(A,F)=\frac{2|A\cap F|}{|A|+|F|},\qquad
 f_J(A,F)=\frac{|A\cap F|}{|A\cup F|}
 $$
 
-例如，5 次自标注中有 3 次与最终集合完全一致、2 次请求失败，两项均分都是 1。若另一条示例有 4 次有效回答且均分也为 1，它会排在前面。复用校验通过的同协议快照会保留当时的示例顺序。要应用新规则，请直接检索或新建快照。
+例如，5 次自标注中有 3 次与最终集合完全一致、2 次请求失败，两项均分都是 1。若另一条示例有 4 次有效回答且均分也为 1，它会排在前面。复用通过字段与摘要校验的检索快照会保留当时的示例顺序。要应用新规则，请直接检索或新建快照。
 
 以归档查询 `idx=1` 的第 7 条近邻 `idx=100` 为例。它的 5 次自标注全部有效，3 次 F1 为 1，2 次为 2/3，所以 `span_f1 = (3 + 2 × 2/3) / 5 ≈ 0.8667`。第 8 条近邻的相似度略低，但每次自标注都与最终集合一致，重排后进入了前 16 条。
 
@@ -305,7 +305,11 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 
 </details>
 
-**恢复。** 基线清单要求 `settings.prompt_schema=helpfulness-adjudication-v1`。基线与多次采样共用结构校验，反思也使用同一个[评分解析器](../code/helpfulness_inference/core.py)。`max_reason_words` 必须是整数 16，缺失、置空或修改都会导致校验失败。还原基线会话时必须能识别[初判来源](../README.md#基线共用目标句初判)。旧评分占位符和不合规的任务会在请求前被拒绝。模板更新后仍使用符合当前协议的冻结任务。
+**恢复。** 基线清单以 `mode="inference"`、`branch="helpfulness"` 标识分支。`settings` 仅含 `config_path`、`model`、`generation`、`stage1_max_tokens`、`limit`、`upstream`、`inputs`、`retrieval`。`upstream` 必含 `annotation`、`query_annotation`。`retrieval` 在通用排序参数外还须提供 `source`。使用检索快照时，`upstream` 另存 `snapshot` 身份摘要，`inputs` 改用相应的快照路径集合。
+
+新建运行以 `config_sha256` 绑定检查点身份，以 `input_sha256` 绑定冻结输入。发布的 `results_sha256` 用于核验结果文件，不含 `prompts.jsonl`。
+
+基线与多次采样共用结构校验，反思也使用同一个[评分解析器](../code/helpfulness_inference/core.py)。程序按照 `retrieval.demonstrations` 重建并核对 `example_id_map`，`max_reason_words` 必须是整数 16。Stage 2 换行后的 `Output check: ` 须在有示例时要求理由为至多 16 词的一句话，无示例时要求返回 `{"helpfulness":[]}`。Stage 3 必须在换行后的 `Target sentence: ` 之前给出 `annotated_sentence`。还原会话时还要能识别[初判来源](../README.md#基线共用目标句初判)。模板更新后仍使用符合上述条件的冻结任务。
 
 #### Output
 
@@ -327,8 +331,8 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 1. 解析整段 JSON，要求对象只有 `annotated_sentence` 一个字符串字段。额外字段、Markdown 代码围栏或附带的解释都会导致失败。
 2. 扫描 `<skill>` 和 `</skill>`。拒绝空白跨度、标签嵌套、重叠、未配对或未闭合的标签。
 3. 去掉标签后与原句逐字符比较。完全一致时记为 `exact`。跨度采用从 0 开始、右端不包含的 `[start, end)`，满足 `sentence[start:end] == text`。
-4. 仅当差异属于代码允许的等长乱码替换、发生在标签外，且存在至少一个技能、所有技能能按顺序唯一映射回原文时，才允许记为 `projected`。保存每处替换的位置和前后字符。
-5. 普通改写、增删字符、改动标签内的文字、映射有歧义或改写无技能句都会触发 `format_error`。例如把 `Ph.D .` 写成 `Ph.D.` 就删掉了原句中的一个空格。
+4. 仅当差异属于代码允许的等长乱码替换、发生在标签外，且存在至少一个技能、每个技能都与原句同坐标的切片一致时，才允许记为 `projected`。保存每处替换的位置和前后字符。
+5. 普通改写、增删字符、改动标签内的文字、坐标不符或改写无技能句都会触发 `format_error`。例如把 `Ph.D .` 写成 `Ph.D.` 就删掉了原句中的一个空格。
 
 #### Output
 

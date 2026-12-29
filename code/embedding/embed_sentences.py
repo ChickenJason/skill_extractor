@@ -12,33 +12,13 @@ CODE_ROOT = PROJECT_ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from common.io_utils import load_json, resolve_project_path  # noqa: E402
+from common.io_utils import load_json, resolve_project_path, validate_sentence_records
 from embedding.context_embedding import MAX_BATCH_SIZE, create_client, embed_texts  # noqa: E402
 from embedding.pickle_io import atomic_write_pickle  # noqa: E402
 
 
 def validate_records(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        raise TypeError("Dataset root must be a JSON list")
-
-    records: list[dict[str, Any]] = []
-    seen: set[int] = set()
-    for position, item in enumerate(value):
-        if not isinstance(item, dict):
-            raise TypeError(f"record[{position}] must be a JSON object")
-        if "idx" not in item or "sentence" not in item:
-            raise ValueError(f"record[{position}] must contain idx and sentence")
-        idx = item["idx"]
-        sentence = item["sentence"]
-        if type(idx) is not int:
-            raise TypeError(f"record[{position}].idx must be an integer")
-        if idx in seen:
-            raise ValueError(f"Duplicate idx: {idx}")
-        if not isinstance(sentence, str) or not sentence.strip():
-            raise ValueError(f"record[{position}].sentence must be non-empty")
-        seen.add(idx)
-        records.append({"idx": idx, "sentence": sentence})
-    return sorted(records, key=lambda record: record["idx"])
+    return validate_sentence_records(value, sort_by_idx=True)
 
 
 def run(input_path: Path, output_path: Path, *, client: Any | None = None) -> int:

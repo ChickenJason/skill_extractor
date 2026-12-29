@@ -37,11 +37,8 @@ def validate(config_path: Path, run_id: str) -> dict[str, Any]:
     return _validate_files(paths, manifest)
 
 
-def _check_evidence(paths, manifest, expected):
-    check_artifact(paths.aggregated / "aggregation_audit.jsonl",
-                   manifest.get("aggregation_audit_sha256"))
-    # Standalone validation replays the parsed evidence. During incremental publication
-    # the runner already holds the merged projections and needn't vote unchanged rows.
+def _check_evidence(paths, manifest, expected=None):
+    """Replay local samples unless the publisher supplies its just-computed evidence."""
     if expected is None:
         expected = aggregate_records(read_jsonl(paths.parsed / "samples.jsonl"),
                                      manifest["settings"]["aggregation"])
@@ -49,6 +46,7 @@ def _check_evidence(paths, manifest, expected):
     for key, records in zip(keys, expected, strict=True):
         if jsonl_sha256(records) != manifest[key]:
             raise ValueError(f"Consensus evidence differs from parsed samples: {key}")
+    return expected
 
 
 @consensus_scope()
@@ -69,6 +67,14 @@ def _validate_files(paths, manifest, *, prompts=None):
 
 
 def _validate_artifacts(paths, manifest, *, expected_aggregation=None, publishing=False):
+    result = _validate_projections(paths, manifest)
+    if not publishing or expected_aggregation is not None:
+        _check_evidence(paths, manifest, expected_aggregation)
+    return result
+
+
+def _validate_projections(paths, manifest):
+    """Check file digests and selection consistency independently of the vote replay."""
     settings = manifest["settings"]
     decisions = checked_decisions(paths.selected / "decisions.jsonl", manifest,
                                   paths.aggregated / "uncertainty_audit.jsonl")
@@ -79,10 +85,7 @@ def _validate_artifacts(paths, manifest, *, expected_aggregation=None, publishin
     expected_decisions = decision_records(rows, settings["dataset_id"], settings["input_sha256"])
     if sha256_json(decisions) != sha256_json(expected_decisions):
         raise ValueError("Selected decisions differ from published consensus")
-    if publishing and expected_aggregation is None:
-        check_artifact(paths.aggregated / "aggregation_audit.jsonl", manifest["aggregation_audit_sha256"])
-    else:
-        _check_evidence(paths, manifest, expected_aggregation)
+    check_artifact(paths.aggregated / "aggregation_audit.jsonl", manifest.get("aggregation_audit_sha256"))
     path = paths.selected / "annotations.json"
     check_artifact(path, manifest.get("annotations_sha256"))
     annotations = load_json(path)
@@ -95,8 +98,7 @@ def _validate_artifacts(paths, manifest, *, expected_aggregation=None, publishin
         raise ValueError("Formal annotations differ from selected decisions")
     summary = load_json(paths.selected / "summary.json")
     summary.pop("updated_at", None)
-    if sha256_json(summary) != sha256_json(summary_fields(
-            annotations, decisions, settings["annotation_schema"], settings["consensus_schema"])):
+    if sha256_json(summary) != sha256_json(summary_fields(annotations, decisions)):
         raise ValueError("Formal annotation count differs from selected summary")
     dataset_id = settings.get("dataset_id")
     return {

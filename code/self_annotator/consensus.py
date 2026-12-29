@@ -10,7 +10,6 @@ from common.io_utils import atomic_write_jsonl, require
 
 EXPECTED_SAMPLE_INDEXES = list(range(5))
 VOTE_BASIS = "valid_votes"
-AGGREGATION_OUTPUT_VERSION = 4
 
 
 def _group_samples(records: list[dict[str, Any]]) -> list[tuple[int, str, list[dict[str, Any]]]]:
@@ -44,6 +43,10 @@ def _group_samples(records: list[dict[str, Any]]) -> list[tuple[int, str, list[d
 
 
 def annotation_sample(row, sentence):
+    require(row.keys() <= {
+        "idx", "sentence", "model", "sample_index", "request_status", "parse_status", "parse_error",
+        "recovery_methods", "reconstruction_status", "source_edit_summary", "source_format", "annotation",
+    }, "Unexpected parsed sample fields")
     index = row["sample_index"]
     request, parsed = row.get("request_status"), row.get("parse_status")
     require(request in ("ok", "failed") and parsed in ("ok", "recovered", "failed"),

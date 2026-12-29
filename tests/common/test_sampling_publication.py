@@ -77,6 +77,23 @@ def case_run(branch, monkeypatch, answers, *, workers=1, unavailable=()):
     return module.runner.run(opts, client_factory=lambda **_: client())
 
 
+def test_low_overlap_variants_resolve_by_consensus_in_both_branches(branch, monkeypatch):
+    module, _, _, _, root = branch
+    run = case_run(branch, monkeypatch, {i: CASES[i].answers for i in (202, 282)})
+    assert run["summary"]["final_sources"] == {"consensus": 2}
+    audits = read_jsonl(root / lifecycle.GROUP / "voting_audit.jsonl")
+    for row in audits:
+        assert row["consensus_status"] == "accepted" and not row["fallback_used"]
+        assert row["weighting_applied"]
+        assert CASES[row["idx"]].winner in {
+            (s["start"], s["end"]) for s in row["accepted_span_details"]
+            if s["accepted_by"] == "weighted_cluster"
+        }
+    derived = offline(module, root)
+    assert derived["summary"]["final_sources"] == run["summary"]["final_sources"]
+    assert read_jsonl(root.parent / "derived" / lifecycle.GROUP / "voting_audit.jsonl") == audits
+
+
 def test_s15_check_each_source_or_frozen_task_once(branch, monkeypatch):
     from helpfulness_inference import core
 
@@ -178,7 +195,7 @@ def test_s13_one_config_read_and_conversion_per_operation(branch, monkeypatch, t
     assert reads.call_count == prepare.call_count == settings.call_count == 2
     offline(module, root)
     assert reads.call_count == prepare.call_count == settings.call_count == 3
-    config["aggregation"]["direct_iou"] = 0.41
+    config["aggregation"]["cluster_iou"] = 0.11
     atomic_write_json(path, config)
     before = snapshot(root)
     with pytest.raises(ValueError, match="Consensus"):
@@ -208,12 +225,39 @@ def test_s01_s02_one_vote_per_sentence_and_read_only_resume(branch, monkeypatch,
     assert snapshot(root) == before
 
 
-@pytest.mark.parametrize("damage", ["summary", "audit", "digest", "source", "temperature", "samples"])
+def _inject_retired_sampling_field(module, root, field):
+
+    path = root / "manifest.json"
+    manifest = load_json(path)
+    name = manifest["branch"]
+    settings = manifest["settings"]
+    assert {"schema_version", "parser_version", "voting_version", "offline_reaggregation"}.isdisjoint(manifest)
+    assert manifest["run_kind"] == "online" and "reaggregation_source" not in manifest
+    assert "prompt_schema" not in settings
+    assert field not in settings
+    sampling.check_settings(settings, name)
+    settings[field] = "skill-span-exact-first-v2" if field == "consensus_schema" else "slot-attempts-v1"
+    manifest["config_sha256"] = run_contract.checkpoint_identity(manifest)
+    atomic_write_json(path, manifest)
+    before = snapshot(root)
+    with pytest.raises(ValueError, match=field):
+        sampling.check_settings(settings, name)
+    with pytest.raises(ValueError, match=field):
+        offline(module, root)
+    assert before == snapshot(root)
+
+
+@pytest.mark.parametrize("damage", ["summary", "audit", "digest", "source", "temperature", "samples",
+                                    "consensus_schema", "sampling_schema"])
 def test_s03_resume_still_rejects_invalid_publication_or_request(branch, monkeypatch, damage):
     module, _, opts, client, root = branch
     module.runner.run(opts, client_factory=lambda **_: client())
     args = module.resume_args()
-    if damage in ("summary", "digest"):
+    error = None
+    if damage in ("consensus_schema", "sampling_schema"):
+        _inject_retired_sampling_field(module, root, damage)
+        error = damage
+    elif damage in ("summary", "digest"):
         manifest = load_json(root / "manifest.json")
         if damage == "summary":
             manifest["summary"]["complete_count"] = 0
@@ -232,7 +276,7 @@ def test_s03_resume_still_rejects_invalid_publication_or_request(branch, monkeyp
         setattr(args, damage, 7)
     before = snapshot(root)
     monkeypatch.setattr(module.sampling_runner, "require_credentials", lambda *_: pytest.fail("online"))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=error):
         module.runner.run(args)
     assert snapshot(root) == before
 

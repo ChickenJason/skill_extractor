@@ -14,11 +14,11 @@ from tests.test_trf_sampling import (
 )
 from self_annotator.config import load_config
 from tests.test_trf_interaction import fixture, load_json, read_jsonl, mutate_json
+from common.io_utils import atomic_write_json
 from common.qwen_client import QwenRequestError
 from self_annotator.consensus import aggregate_sentence
 from trf_interaction import runner, sampling_runner
 from common.consensus import Sample, aggregate_consensus, load_consensus_config
-from common.run_contract import VOTING_VERSION
 from common.sampling_lifecycle import project
 from dataclasses import asdict
 
@@ -223,27 +223,25 @@ def file_hashes(root):
 
 
 @pytest.mark.parametrize("entry", ["resume", "reaggregate"])
-@pytest.mark.parametrize("old", ["schema1", "sampling-v1", "skill-trf-answer-plurality-v1", "skill-trf-span-consensus-fallback-v2",
-                                  "skill-trf-half-consensus-fallback-v3", "skill-trf-half-consensus-fallback-v4-iou",
-                                  "skill-trf-valid-half-consensus-fallback-v5-iou", "skill-span-consensus-fallback-v6-iou"])
-def test_old_runs_are_rejected_without_modifying_files(sampling_fixture, monkeypatch, entry, old):
+@pytest.mark.parametrize("layer,field,value", [
+    ((), "schema_version", 1), ((), "sampling_version", "old"), ((), "voting_version", "old"),
+    ((), "offline_reaggregation", False), (("settings",), "offline_reaggregation", True),
+    (("settings",), "voting", {"version": 1}), (("settings",), "iou_threshold", 0.5),
+    (("settings",), "future", True), (("sources", "trf"), "parser_version", "old"),
+])
+def test_unexpected_sampling_fields_are_rejected_without_writes(sampling_fixture, monkeypatch, entry, layer, field, value):
+    from tests.run_fixtures import with_extra_field
+
     workspace, roots = sampling_fixture
     result = runner.run(args(roots, "--samples", "1"), client_factory=lambda **_: SamplingClient())
     root = Path(result["run_root"])
-    if old == "schema1":
-        mutate_json(root / "manifest.json", lambda x: x.update(schema_version=1))
-    elif old == "sampling-v1":
-        mutate_json(root / "manifest.json", lambda x: x.update(sampling_version="skill-trf-multi-sample-v1"))
-    else:
-        def old_manifest(value):
-            value["voting_version"] = old
-            value["settings"]["voting"] = {"version": old}
-        mutate_json(root / "manifest.json", old_manifest)
+    path = root / "manifest.json"
+    atomic_write_json(path, with_extra_field(load_json(path), layer, field, value))
     before = file_hashes(root)
     monkeypatch.setattr(sampling_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Reject before calls"))
     command = resume_args() if entry == "resume" else runner.parse_args([
         "--run-id", "revoted", "--reaggregate-from", str(root)])
-    with pytest.raises(ValueError, match="Incompatible|Unsupported voting version"):
+    with pytest.raises(ValueError, match=field):
         runner.run(command)
     assert file_hashes(root) == before
     assert not (workspace / "output/trf_interaction/revoted").exists()
@@ -301,7 +299,9 @@ def test_offline_reaggregation_of_current_run_preserves_source(sampling_fixture,
     assert file_hashes(source) == before
     assert not (output(result) / "attempts.jsonl").exists()
     saved = load_json(target / "manifest.json")
-    assert saved["voting_version"] == VOTING_VERSION and saved["offline_reaggregation"]
+    assert saved["run_kind"] == "offline_reaggregation"
+    assert {"voting_version", "parser_version", "schema_version", "offline_reaggregation"}.isdisjoint(saved)
+    assert saved["reaggregation_source"]["path"] == str(source.resolve())
     with pytest.raises(ValueError, match="Offline reaggregation"):
         runner.run(runner.parse_args(["--run-id", "revoted", "--resume"]))
     with pytest.raises(FileExistsError):

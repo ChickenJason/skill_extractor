@@ -15,7 +15,6 @@ if str(CODE_ROOT) not in sys.path:
 
 from tests.run_fixtures import publish_decisions
 from common.io_utils import sha256_file  # noqa: E402
-from common.run_contract import RUN_SCHEMA
 from extract_trf import (  # noqa: E402
     binary_mutual_information,
     extract_trfs,
@@ -129,7 +128,8 @@ class ExtractTrfTests(unittest.TestCase):
         self.assertEqual(set(words), {"skill"})
         self.assertAlmostEqual(words["skill"]["lift"], 5 / 3)
         self.assertEqual(result["parameters"]["min_positive_documents"], 2)
-        self.assertEqual(result["schema_version"], RUN_SCHEMA)
+        self.assertEqual(set(result), {"mode", "parameters", "corpus", "trfs"})
+        self.assertEqual(result["mode"], "trf")
 
     def test_repeated_span_uses_exact_offsets_and_validates_alignment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -229,6 +229,17 @@ class ExtractTrfTests(unittest.TestCase):
         row = {"idx": 1, "sentence": "sentence", "status": "negative"}
         with self.assertRaisesRegex(ValueError, "duplicate idx"):
             validate_decisions([row, row], {1: "sentence"})
+
+    def test_decisions_keep_only_idx_and_status_after_span_validation(self) -> None:
+        span = {"start": 0, "end": 3, "text": "SQL"}
+        accepted = {"idx": 1, "sentence": "SQL", "status": "accepted",
+                    "accepted_span_details": [span]}
+        negative = {"idx": 2, "sentence": "other", "status": "negative"}
+        self.assertEqual(validate_decisions([negative, accepted], {1: "SQL", 2: "other"}), [
+            {"idx": 1, "status": "accepted"}, {"idx": 2, "status": "negative"},
+        ])
+        with self.assertRaisesRegex(ValueError, "span"):
+            validate_decisions([{**accepted, "status": "negative"}], {1: "SQL"})
 
     def test_invalid_accepted_spans_are_rejected(self) -> None:
         row = {"idx": 1, "sentence": "SQL", "status": "accepted"}

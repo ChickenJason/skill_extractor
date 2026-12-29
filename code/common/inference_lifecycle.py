@@ -16,16 +16,15 @@ from common.inference_outputs import (
 from common.io_utils import atomic_write_json, resolve_project_path, sha256_json, utc_now, validate_run_id
 from common.qwen_runtime import apply_resolved_provider, require_resume_provider, resolve_provider
 from common.run_contract import (
-    RUN_SCHEMA, apply_query_update, baseline_prompts, bind_checkpoint, checkpoint_identity,
+    apply_query_update, baseline_prompts, bind_checkpoint, checkpoint_identity,
     inference_inputs, read_baseline, track_attempts,
 )
-from common.skill_spans import PARSER_VERSION
 from demo_retrieval.cli import check_inputs
 from demo_retrieval.core import load_sentences, query_decisions, validate_query_decision
 from demo_retrieval.ranking import RANKING_RULES
 from self_annotator.config import load_config
 from self_annotator.records import annotation_source
-from common.provenance import PROMPT_SCHEMA, annotation_origin, check_inference_source, validate_prompt
+from common.provenance import annotation_origin, check_inference_source, validate_prompt
 
 
 def parse_inference_args(argv, description, branch):
@@ -241,9 +240,10 @@ def _check_resume_overrides(project_root, args, branch, manifest, prompts, confi
         retrieval["trf_top_k"] = effective.trf_top_k
     else:
         retrieval["source"] = str(paths.get("retrieval_input", "direct"))
-    current_settings.update(upstream=inputs["upstream"], prompt_schema=PROMPT_SCHEMA[branch])
-    current_settings.update(inputs={name: {"path": str(p)} for name, p in paths.items()},
+    current_settings.update(upstream=inputs["upstream"],
+                            inputs={name: {"path": str(p)} for name, p in paths.items()},
                             retrieval=retrieval)
+    check_inference_source(current_settings, branch)
     if not same_resume_settings(saved, current_settings):
         raise ValueError("Resume settings differ. Use a new run-id.")
     if inputs["queries"][:effective.limit] != [
@@ -275,6 +275,8 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, same_inp
         if not (root / "manifest.json").is_file() or not prompt_path.is_file():
             raise FileNotFoundError(f"Cannot resume without manifest and prompt snapshot: {root}")
         manifest = read_baseline(root, branch)
+        if "status" not in manifest:
+            raise ValueError("Missing inference status. Use a new run-id.")
         if manifest.get("run_id") != root.name:
             raise ValueError("Resume settings differ. Use a new run-id.")
         saved_settings = manifest["settings"]
@@ -317,9 +319,9 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, same_inp
         retrieval["trf_top_k"] = args.trf_top_k
     else:
         retrieval["source"] = str(paths.get("retrieval_input", "direct"))
-    settings.update(upstream=inputs["upstream"], prompt_schema=PROMPT_SCHEMA[branch])
+    settings.update(upstream=inputs["upstream"], retrieval=retrieval,
+                    inputs={name: {"path": str(p)} for name, p in paths.items()})
     check_inference_source(settings, branch)
-    settings.update(inputs={name: {"path": str(p)} for name, p in paths.items()}, retrieval=retrieval)
     if progress:
         if branch == "helpfulness" and "decisions" in inputs["paths"]:
             progress(f"Using self-annotation decisions: {inputs['paths']['decisions']}")
@@ -343,18 +345,35 @@ def run_inference(project_root, args, branch, *, load_inputs, generate, same_inp
     )
 
 
-def inference_main(argv, label, parse_args, run):
+def preview_inference(project_root, args, branch, *, load_inputs, generate):
+    """Build offline prompt records in a new preview directory, without online setup."""
+    validate_run_id(args.run_id)
+    if args.resume:
+        raise ValueError("--resume is only for online inference")
+    inputs = load_inputs(project_root, args)
+    records = generate(inputs, args)
+    root = project_root / "output" / f"{branch}_inference" / ".previews" / args.run_id
+    root.mkdir(parents=True, exist_ok=False)
+    atomic_write_json(root / "prompts" / "records.json", records)
+    result = {"preview_root": str(root), "queries": len(records)}
+    if branch == "helpfulness":
+        result["resolved_inputs"] = {key: str(path) for key, path in inputs["paths"].items()}
+    return result
+
+
+def inference_main(argv, label, parse_args, run, *, preview=False):
     try:
         args = parse_args(argv)
 
         def report(message):
             print(f"[{label}] {message}", file=sys.stderr, flush=True)
 
-        result = run(args, progress=None if args.no_progress else report)
+        result = run(args) if preview else run(args, progress=None if args.no_progress else report)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return int(not finished(result["statuses"], result["expected_queries"]))
+        return 0 if preview else int(not finished(result["statuses"], result["expected_queries"]))
     except Exception as error:
-        print(f"{label} inference failed: {error}", file=sys.stderr)
+        operation = "preview" if preview else "inference"
+        print(f"{label} {operation} failed: {error}", file=sys.stderr)
         return 1
 
 
@@ -363,8 +382,7 @@ def prepare_inference(root, branch, generated, settings, inputs, model, config,
     path = root / "prompts" / "records.json"
     status = "running" if generated else "prepared"
     manifest = {
-        "schema_version": RUN_SCHEMA, "mode": "inference", "branch": branch,
-        "parser_version": PARSER_VERSION,
+        "mode": "inference", "branch": branch,
         "run_id": root.name, "created_at": utc_now(), "status": status,
         "settings": settings, "input_sha256": sha256_json(inference_inputs(generated)),
         "vector_dimension": inputs["dimension"],

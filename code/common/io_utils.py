@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -11,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+from common.inline_spans import CLOSE_TAG, OPEN_TAG
 
 
 ENVIRONMENT_REFERENCE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
@@ -42,6 +45,81 @@ def load_json(path: Path) -> Any:
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+@dataclass(frozen=True)
+class SentenceRecordErrors:
+    """Keep the diagnostics of each dataset entry point while sharing its validation."""
+    root: str = "Dataset root must be a JSON list"
+    item: str = "record[{position}] must be a JSON object"
+    missing: str | None = "record[{position}] must contain idx and sentence"
+    invalid_idx: str = "record[{position}].idx must be an integer"
+    idx_error: type[TypeError | ValueError] = TypeError
+    duplicate: str = "Duplicate idx: {idx}"
+    sentence: str = "record[{position}].sentence must be non-empty"
+
+
+def validate_sentence_records(
+    value: Any, *, sort_by_idx: bool = False, forbid_extra_fields: bool = False,
+    forbid_inline_tags: bool = False, errors: SentenceRecordErrors = SentenceRecordErrors(),
+) -> list[dict[str, Any]]:
+    """Validate sentence identities and discard all fields other than idx and sentence."""
+    if not isinstance(value, list):
+        raise TypeError(errors.root)
+    records = []
+    seen = set()
+    for position, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise TypeError(errors.item.format(position=position))
+        if errors.missing and not {"idx", "sentence"} <= item.keys():
+            raise ValueError(errors.missing.format(position=position))
+        if forbid_extra_fields and item.keys() - {"idx", "sentence"}:
+            raise ValueError(f"record[{position}] must contain only idx and sentence")
+        idx, sentence = item.get("idx"), item.get("sentence")
+        if type(idx) is not int:
+            raise errors.idx_error(errors.invalid_idx.format(position=position, idx=idx))
+        if idx in seen:
+            raise ValueError(errors.duplicate.format(position=position, idx=idx))
+        if not isinstance(sentence, str) or not sentence.strip():
+            raise ValueError(errors.sentence.format(position=position))
+        if forbid_inline_tags and (OPEN_TAG in sentence or CLOSE_TAG in sentence):
+            raise ValueError(f"record[{position}].sentence contains a reserved inline tag")
+        seen.add(idx)
+        records.append({"idx": idx, "sentence": sentence})
+    if sort_by_idx:
+        records.sort(key=lambda row: row["idx"])
+    return records
+
+
+def approximately_equal(left: Any, right: Any, *, allow_int_float: bool = False) -> bool:
+    """Compare JSON metadata recursively, allowing only absolute floating-point drift."""
+    if type(left) is not type(right) and not (
+        allow_int_float and type(left) in (int, float) and type(right) in (int, float)
+    ):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            approximately_equal(left[key], right[key], allow_int_float=allow_int_float)
+            for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            approximately_equal(a, b, allow_int_float=allow_int_float) for a, b in zip(left, right)
+        )
+    if isinstance(left, float) or isinstance(right, float):
+        return math.isfinite(left) and math.isfinite(right) and math.isclose(
+            left, right, rel_tol=0.0, abs_tol=1e-12,
+        )
+    return left == right
+
+
+def unique_fields(pairs, *, label="configuration key"):
+    """Reject duplicate JSON keys before a later value can silently replace an earlier one."""
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"Duplicate {label}: {key}")
+        result[key] = value
+    return result
 
 
 def indexed(rows: Any, label: str) -> dict[int, dict[str, Any]]:

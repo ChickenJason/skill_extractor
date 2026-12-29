@@ -1,23 +1,31 @@
 """Offline TRF workspace protocol, per-stage recovery and read-only replay."""
 
-from copy import deepcopy
 import json
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-
 from common import checkpoint_log, revision_prompts, revision_reflection
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
-from common.run_contract import bind_checkpoint, checked_checkpoint, require_run_header, trf_revision_config
+from common.run_contract import (
+    bind_checkpoint,
+    checked_checkpoint,
+    checkpoint_identity,
+    require_run_header,
+    revision_config,
+)
 from common.skill_spans import parse_stage3_with_annotation
 from fusion_agent import sources as fusion
-from tests.run_fixtures import publish_results
-from tests.test_trf_interaction import Client, args as mixed_args, fixture, raw
-from tests.test_trf_reflection import reflection_args, resume_args
 from trf_interaction import reflection, runner, sources
 
+from tests import test_trf_interaction
+from tests.run_fixtures import publish_results, with_extra_field
+from tests.test_trf_interaction import Client, raw
+from tests.test_trf_interaction import args as mixed_args
+from tests.test_trf_reflection import reflection_args, resume_args
 
+fixture = test_trf_interaction.fixture
 FOCUS = ("--reflection-workspace", "revision_focus")
 ALL = "self_reflection_all"
 PLAIN = '{"annotated_sentence":"Use SQL ."}'
@@ -67,7 +75,7 @@ def test_replay_four_rounds_and_explain_only_committed_inputs(
               "initial_annotation": '{"has_skill":false,"skills":[]}'}
     reflection.freeze_prompts([record], 4, [ALL])
     pack = revision_prompts.freeze_revision_pack()
-    cfg = {"pack": pack, "budget": trf_revision_config()["budget"]}
+    cfg = {"pack": pack, "budget": revision_config()["budget"]}
     state = reflection.RevisionReflectionState(record, ALL, 4, **cfg)
     latest = reflection.ReflectionState(record, ALL, 4)
     previous = baseline
@@ -125,7 +133,7 @@ def test_resume_and_audit_decode_each_annotation_once(fixture, monkeypatch):
     record = snapshot["records"][0]
     row = read_jsonl(root / ALL / "checkpoints.jsonl")[0]
     checkpoint = checked_checkpoint(row, load_json(root / "manifest.json")["config_sha256"], ALL)
-    cfg = {"pack": snapshot["revision_prompt_pack"], "budget": trf_revision_config()["budget"]}
+    cfg = {"pack": snapshot["revision_prompt_pack"], "budget": revision_config()["budget"]}
     baseline = record["trf_history"][-1]["content"]
     decode = Mock(wraps=json.loads)
     monkeypatch.setattr(json, "loads", decode)
@@ -168,14 +176,14 @@ def test_later_record_with_different_task_text_is_still_checked(fixture, mixed):
 
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("rounds", [0, 1, 3])
-def test_preview_versions_and_implicit_resume(fixture, monkeypatch, mixed, rounds):
+def test_preview_workspace_and_implicit_resume(fixture, monkeypatch, mixed, rounds):
     project, roots = fixture
     opts = options(roots, mixed, rounds)
     with monkeypatch.context() as mp:
         mp.setattr(runner, "require_credentials", no_client)
         preview = runner.run(opts, preview=True)
     request = preview["first_reflection_request"]
-    assert preview["revision_memory"] == trf_revision_config()
+    assert preview["revision_memory"] == revision_config()
     assert preview["reflection_workspace"] == "revision_focus"
     assert bool(request) == bool(rounds)
     offset = 2 if mixed else 0
@@ -184,8 +192,10 @@ def test_preview_versions_and_implicit_resume(fixture, monkeypatch, mixed, round
     root = Path(result["run_root"])
     snapshot = load_json(root / "input_snapshot.json")
     manifest = load_json(root / "manifest.json")
-    assert manifest["reflection_version"] == 4
-    assert manifest["settings"]["revision_memory"] == trf_revision_config()
+    assert "reflection_version" not in manifest and manifest["settings"]["reflection_workspace"] == "revision_focus"
+    assert manifest["settings"]["revision_memory"] == revision_config()
+    assert set(manifest["settings"]["revision_memory"]) == {"window_rounds", "max_changes", "max_returns", "budget"}
+    assert set(snapshot["revision_prompt_pack"]) == {"common", "region_note", "suffix_lines"}
     assert snapshot["revision_prompt_pack"] == revision_prompts.freeze_revision_pack()
     assert "revision_prompt_pack" not in snapshot["records"][0]
     assert len(client.messages) == 2 * rounds + offset
@@ -198,7 +208,7 @@ def test_preview_versions_and_implicit_resume(fixture, monkeypatch, mixed, round
         pair = project / "pair.json"
         atomic_write_json(pair, {"trf": str(root), "helpfulness": str(roots["helpfulness"])})
         inputs, sources, settings, _ = fusion.freeze_sources(project, pair, limit=1)
-        assert sources["trf"]["reflection_version"] == 4 and settings == manifest["settings"]
+        assert set(sources["trf"]) == {"mode", "path", "run_id"} and settings == manifest["settings"]
         assert inputs["records"][0]["idx"] == 1
     monkeypatch.setattr(runner, "require_credentials", no_client)
     assert not runner.run(resume_args())["has_errors"]
@@ -209,7 +219,7 @@ def test_preview_versions_and_implicit_resume(fixture, monkeypatch, mixed, round
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-def test_latest_omitted_and_explicit_use_identical_v3_inputs(fixture, mixed, monkeypatch):
+def test_latest_omitted_and_explicit_use_identical_inputs(fixture, mixed, monkeypatch):
     _, roots = fixture
     # The mixed snapshot includes the wall-clock time of each independent freeze.
     monkeypatch.setattr(sources, "utc_now", lambda: "2026-01-01T00:00:00+00:00")
@@ -221,12 +231,12 @@ def test_latest_omitted_and_explicit_use_identical_v3_inputs(fixture, mixed, mon
         preview = runner.run(opts, preview=True)
         assert "reflection_workspace" not in preview and "first_reflection_request" not in preview
         client = Client({4 if mixed else 2: PLAIN})
-        root = Path(runner.run(opts, client_factory=lambda **_: client)["run_root"])
+        root = Path(runner.run(opts, client_factory=lambda client=client, **_: client)["run_root"])
         manifest = load_json(root / "manifest.json")
         snapshot = load_json(root / "input_snapshot.json")
         settings = manifest["settings"]
-        assert manifest["reflection_version"] == 3 and "revision_prompt_pack" not in snapshot
-        assert "reflection_workspace" not in settings and "revision_memory" not in settings
+        assert "reflection_version" not in manifest and "revision_prompt_pack" not in snapshot
+        assert settings["reflection_workspace"] == "latest" and "revision_memory" not in settings
         assert "reflection_memory" not in str(client.messages)
         runs.append((settings, snapshot, client.messages))
     assert runs[0] == runs[1]
@@ -244,7 +254,7 @@ def test_reject_incompatible_settings_and_frozen_pack_before_repair(fixture, mix
                                   ("trf_interaction", "trf", "evidence"),
                                   ("multi_sample", "trf", "multi_sample")]:
         invalid = dict(manifest, mode=mode, branch=branch, settings=dict(manifest["settings"], variant=variant))
-        with pytest.raises(ValueError, match="workspace"):
+        with pytest.raises(ValueError, match="Incompatible"):
             require_run_header(invalid, mode, branch)
     for path, value in [
         (("reflection_version",), 3),
@@ -258,6 +268,7 @@ def test_reject_incompatible_settings_and_frozen_pack_before_repair(fixture, mix
         for key in path[:-1]:
             node = node[key]
         node[path[-1]] = value
+        invalid["config_sha256"] = checkpoint_identity(invalid)
         with pytest.raises(ValueError, match="Incompatible"):
             require_run_header(invalid, manifest["mode"], "trf")
     path = root / "input_snapshot.json"
@@ -271,6 +282,57 @@ def test_reject_incompatible_settings_and_frozen_pack_before_repair(fixture, mix
         with pytest.raises(ValueError, match="revision prompt pack"):
             runner.run(resume_args(), client_factory=no_client)
         assert files(root) == before
+
+
+@pytest.mark.parametrize("variant", ["evidence", "evidence_answer", "all"])
+def test_mixed_and_evidence_runs_validate_workspace_and_frozen_sources(fixture, variant):
+    _, roots = fixture
+    opts = mixed_args(roots, "--variant", variant, "--scope", "all", "--limit", "1")
+    root = Path(runner.run(opts, client_factory=lambda **_: Client())["run_root"])
+    path, frozen_path = root / "manifest.json", root / "input_snapshot.json"
+    saved, snapshot = load_json(path), load_json(frozen_path)
+    assert "revision_memory" not in saved["settings"] and "revision_prompt_pack" not in snapshot
+    assert saved["settings"] == snapshot["interaction_settings"]
+    if variant == "all":
+        assert saved["settings"]["reflection_workspace"] == "latest"
+        damaged = deepcopy(saved)
+        del damaged["settings"]["reflection_workspace"]
+        damaged["config_sha256"] = checkpoint_identity(damaged)
+        atomic_write_json(path, damaged)
+        with pytest.raises(ValueError, match="reflection workspace"):
+            runner.run(resume_args(), client_factory=no_client)
+    else:
+        assert "reflection_workspace" not in saved["settings"]
+        damaged = with_extra_field(saved, ("settings",), "reflection_workspace", "latest")
+        atomic_write_json(path, damaged)
+        with pytest.raises(ValueError, match="reflection_workspace"):
+            runner.run(resume_args(), client_factory=no_client)
+    for layer, field, value in [
+        (("settings",), "revision_memory", revision_config()), (("settings",), "future", True),
+        (("sources", "trf"), "parser_version", "old"), (("sources", "helpfulness"), "future", True),
+    ]:
+        damaged = with_extra_field(saved, layer, field, value)
+        atomic_write_json(path, damaged)
+        with pytest.raises(ValueError, match=field):
+            runner.run(resume_args(), client_factory=no_client)
+    atomic_write_json(path, saved)
+    for key, value, error in [("revision_prompt_pack", revision_prompts.freeze_revision_pack(), "revision prompt pack"),
+                              ("parser_version", "old", "snapshot fields"), ("future", 1, "snapshot fields")]:
+        atomic_write_json(frozen_path, {**snapshot, key: value})
+        with pytest.raises(ValueError, match=error):
+            runner.run(resume_args(), client_factory=no_client)
+    damaged = deepcopy(snapshot)
+    damaged["interaction_settings"]["future"] = 1
+    atomic_write_json(frozen_path, damaged)
+    with pytest.raises(ValueError, match="future"):
+        runner.run(resume_args(), client_factory=no_client)
+    damaged = deepcopy(snapshot)
+    damaged["sources"]["trf"]["prompt_schema"] = "old"
+    atomic_write_json(frozen_path, damaged)
+    with pytest.raises(ValueError, match="frozen source fields"):
+        runner.run(resume_args(), client_factory=no_client)
+    atomic_write_json(frozen_path, snapshot)
+    assert not runner.run(resume_args(), client_factory=no_client)["has_errors"]
 
 
 @pytest.mark.parametrize("variant", ["evidence", "evidence_answer", "multi_sample"])

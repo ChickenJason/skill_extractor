@@ -17,7 +17,7 @@ RESULT_FILE_NAMES = (
     "predictions.jsonl", "prompts.jsonl", "statuses.jsonl", "process.jsonl"
 )
 RESUME_SETTINGS_FIELDS = (
-    "model", "generation", "stage1_max_tokens", "retrieval", "limit", "upstream", "prompt_schema",
+    "model", "generation", "stage1_max_tokens", "retrieval", "limit", "upstream",
 )
 
 
@@ -228,7 +228,7 @@ def write_result_artifacts(root, prompts, attempts, latest, *, manifest):
     }
     split = split_result_records(
         records, created_at_by_idx={idx: a["created_at"] for idx, a in latest.items()},
-        process_extra_fields=("example_id_map", "retrieval_source", "ranking_version") if helpfulness else (),
+        process_extra_fields=("example_id_map", "retrieval_source") if helpfulness else (),
     )
     # Prompts are exported for inspection and downstream use, not as a checksum.
     for name, rows in split.items():

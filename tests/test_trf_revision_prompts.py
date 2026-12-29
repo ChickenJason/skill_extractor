@@ -1,18 +1,20 @@
 """Exact incremental byte costs of both TRF requests, independent of archived files."""
 
-from copy import deepcopy
 import json
+from copy import deepcopy
 
 import pytest
-
-from common.run_contract import trf_revision_config
-from trf_interaction.core import build_reflection_prompts
-from trf_interaction.revision_prompts import (
-    freeze_revision_pack, render_round, select_changes, validate_revision_pack, validate_task_layout,
+from common.revision_prompts import (
+    freeze_revision_pack,
+    render_round,
+    select_changes,
+    validate_revision_pack,
+    validate_task_layout,
 )
+from common.run_contract import revision_config
+from trf_interaction.core import build_reflection_prompts
 
-
-BUDGET = trf_revision_config()["budget"]
+BUDGET = revision_config()["budget"]
 
 
 def change(before, after, **extra):

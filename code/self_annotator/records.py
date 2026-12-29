@@ -4,8 +4,8 @@ from common.run_contract import bind_checkpoint, checked_checkpoint, require_run
 from common.io_utils import (append_jsonl, atomic_write_jsonl, jsonl_sha256, require,
                              sha256_json, utc_now)
 from common.io_utils import indexed, load_json, read_jsonl, read_recoverable_jsonl, sha256_file
-from self_annotator.parse_answers import PARSER_VERSION
-from self_annotator.consensus import AGGREGATION_OUTPUT_VERSION, VOTE_BASIS
+from self_annotator.consensus import VOTE_BASIS
+from self_annotator.selection import checked_decision_fields
 
 
 def frozen_records(root, manifest):
@@ -198,6 +198,8 @@ def checked_decisions(path, manifest, audit=None):
     rows = read_jsonl(path)
     if len(indexed(rows, "Selected decisions")) != settings.get("selected_count"):
         raise ValueError("Decision count differs from the run manifest")
+    for row in rows:
+        checked_decision_fields(row)
     if (not settings.get("dataset_id") or not settings.get("input_sha256")
             or any(not isinstance(r.get("sentence"), str) or r.get("record_id") != str(r["idx"])
                    or r.get("dataset_id") != settings["dataset_id"]
@@ -210,9 +212,9 @@ def checked_decisions(path, manifest, audit=None):
 
 def _checked_cache(manifest):
     cache = manifest.get("postprocessing")
-    require(isinstance(cache, dict) and cache.get("vote_basis") == VOTE_BASIS and
-            cache.get("parser_version") == PARSER_VERSION and
-            cache.get("aggregation_output_version") == AGGREGATION_OUTPUT_VERSION and
+    require(isinstance(cache, dict) and
+            set(cache) == {"vote_basis", "aggregation_sha256", "responses", "files", "result"} and
+            cache.get("vote_basis") == VOTE_BASIS and
             cache.get("aggregation_sha256") == manifest["settings"]["aggregation_sha256"] and
             manifest.get("cache_sha256") == sha256_json(cache) and
             isinstance(cache.get("files"), dict) and isinstance(cache.get("responses"), dict) and
@@ -232,12 +234,9 @@ def check_resume_manifest(manifest):
 
 
 def verify_publication(manifest):
-    from self_annotator.config import ANNOTATION_SCHEMA
     require_run(manifest, "self_annotation")
     settings = manifest["settings"]
-    require(settings.get("annotation_schema") == ANNOTATION_SCHEMA and
-            settings.get("parser") == PARSER_VERSION and
-            manifest.get("publication_status") == "published" and
+    require(manifest.get("publication_status") == "published" and
             all(valid_digest(manifest.get(k)) for k in ARTIFACTS),
             "Missing published self-annotation evidence")
     if manifest["run_kind"] == "offline_reaggregation":

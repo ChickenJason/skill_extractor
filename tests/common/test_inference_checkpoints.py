@@ -12,7 +12,9 @@ from self_annotator.config import load_config
 from common.inference_outputs import RESULT_FILE_NAMES
 from common.io_utils import load_json, read_jsonl
 from common.run_contract import bind_checkpoint, checkpoint_identity
+from helpfulness_inference import preview as helpfulness_preview
 from helpfulness_inference import runner as helpfulness
+from trf_inference import preview as trf_preview
 from trf_inference import runner as trf
 
 
@@ -58,12 +60,42 @@ def make_baseline(runner, tmp_path, monkeypatch):
     return runner, root, run, calls
 
 
+@pytest.mark.parametrize("preview,label", [(trf_preview, "TRF"), (helpfulness_preview, "Helpfulness")])
+def test_offline_preview_writes_only_prompt_records(preview, label, tmp_path, monkeypatch, capsys):
+    fixture.TrfRunTests().make_fixture(tmp_path)
+    monkeypatch.setattr(preview, "PROJECT_ROOT", tmp_path)
+    flags = fixture.REQUIRED_CLI if preview is trf_preview else fixture.REQUIRED_CLI[:6]
+    args = ["--run-id", "offline", *flags]
+    base = tmp_path / "output" / preview.__package__
+    assert preview.main([*args, "--resume"]) == 1
+    assert f"{label} preview failed: --resume" in capsys.readouterr().err
+    assert preview.main(["--run-id", "../bad", *flags]) == 1
+    assert "run-id must start" in capsys.readouterr().err
+    assert not base.exists()
+
+    assert preview.main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    root = base / ".previews" / "offline"
+    assert result["preview_root"] == str(root) and result["queries"] == 1
+    if preview is helpfulness_preview:
+        assert result["resolved_inputs"]["query_input"] == str(tmp_path / fixture.FIXTURE_PATHS["query_input"])
+    else:
+        assert "resolved_inputs" not in result
+    path = root / "prompts" / "records.json"
+    assert [p for p in base.rglob("*") if p.is_file()] == [path]
+    records = load_json(path)
+    assert len(records) == 1 and records[0]["sentence"] == "SQL"
+    assert preview.main(args) == 1
+    assert f"{label} preview failed" in capsys.readouterr().err
+    assert load_json(path) == records
+
+
 def test_baseline_rejects_versioned_annotation_config_before_writing(baseline, tmp_path):
     _, root, run, calls = baseline
     path = tmp_path / "config/self_annotator_qwen.json"
     config = load_config(fixture.PROJECT_ROOT / "config/self_annotator_qwen.json")
     config["prompt"]["version"] = "retired"
-    fixture.write_json(path, {k:v for k,v in config.items() if k not in ("aggregation", "consensus_schema")})
+    fixture.write_json(path, {k:v for k,v in config.items() if k != "aggregation"})
     with pytest.raises(ValueError, match="template"):
         run()
     assert not root.exists() and not calls
@@ -292,15 +324,12 @@ def test_resume_reuses_all_three_saved_prompts(baseline, monkeypatch):
     assert published[1]["prompts"] == records[1]["prompts"]
 
 
-def test_pending_helpfulness_legacy_slots_are_not_sent_on_resume(tmp_path, monkeypatch):
+def test_pending_helpfulness_missing_target_is_not_sent_on_resume(tmp_path, monkeypatch):
     _, root, run, calls = make_baseline(helpfulness, tmp_path, monkeypatch)
     run(fail=(1, 3))
     path = root / "prompts/records.json"
     records = load_json(path)
-    records[0]["prompts"]["stage3"] = (
-        "Old task\nExample 1 (helpfulness=<score from Stage 2>):\n"
-        'Pseudo-label: ["SQL"]\nReason: "<reason from Stage 2>"'
-    )
+    records[0]["prompts"]["stage3"] = "Return annotated_sentence without the target"
     io_utils.atomic_write_json(path, records)
     before = path.read_bytes()
     with pytest.raises(ValueError, match="Stage 3 task"):
@@ -359,18 +388,50 @@ def test_legacy_prompt_hashes_cannot_replace_current_input_digest(baseline):
     assert load_json(root/"manifest.json") == manifest
 
 
-@pytest.mark.parametrize("field", ["prompts.jsonl", "prompt_version", "prompt_sha256", "prompt_input_sha256"])
-def test_rejects_retired_prompt_metadata_even_with_current_input_digest(baseline, field):
+def test_baseline_fields_are_checked_before_replay_even_with_valid_digests(baseline):
+    from common.provenance import check_inference_source
+    from common.run_contract import require_run_header
+
+    from tests.run_fixtures import with_extra_field
+
     _, root, run, calls = baseline
     run()
     path = root / "manifest.json"
-    manifest = load_json(path)
-    if field == "prompts.jsonl":
-        manifest["results_sha256"][field] = "a" * 64
-    else:
-        manifest["settings"][field] = "retired"
+    original = load_json(path)
+    branch = original["branch"]
+    require_run_header(original, "inference", branch)
+    layers = [(), ("settings",), ("settings", "upstream"), ("settings", "inputs"),
+              ("settings", "inputs", "query_input")]
+    if branch == "trf":
+        layers.append(("settings", "upstream", "trf"))
+    for layer in layers:
+        for field in ("schema_version", "prompt_schema", "parser_version", "future"):
+            damaged = with_extra_field(original, layer, field)
+            if layer:
+                with pytest.raises(ValueError, match=field):
+                    check_inference_source(damaged["settings"], branch)
+            with pytest.raises(ValueError, match=field):
+                require_run_header(damaged, "inference", branch)
+            io_utils.atomic_write_json(path, damaged)
+            with pytest.raises(ValueError, match=field):
+                run("--resume")
+            assert load_json(path) == damaged
+    assert len(calls) == 8
+
+
+@pytest.mark.parametrize("field", ["prompts.jsonl", "nested/prompts.jsonl", "prompt_version",
+                                   "prompt_sha256", "prompt_input_sha256", "published_prompt_hashes"])
+def test_rejects_retired_prompt_metadata_even_with_current_input_digest(baseline, field):
+    from tests.run_fixtures import with_extra_field
+
+    _, root, run, calls = baseline
+    run()
+    path = root / "manifest.json"
+    published = field.endswith(".jsonl")
+    layer = "results_sha256" if published else "settings"
+    manifest = with_extra_field(load_json(path), (layer,), field, "a" * 64)
     io_utils.atomic_write_json(path, manifest)
-    with pytest.raises(ValueError, match="Incompatible"):
+    with pytest.raises(ValueError, match="prompt metadata" if published else field):
         run("--resume")
     assert load_json(path) == manifest and len(calls) == 8
 

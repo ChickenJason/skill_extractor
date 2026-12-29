@@ -88,7 +88,7 @@ def run_stages(client, record, generation, *, parse_final, ratings=None,
                 if include_audit:
                     parsed[stage] = scores
             elif stage == "stage3":
-                prediction, audit = parse_final(stage, content, record["sentence"])
+                prediction, audit = parse_final(content, record["sentence"])
                 if include_audit:
                     parsed[stage] = {**prediction, "reconstruction": audit}
                 result["prediction"] = prediction

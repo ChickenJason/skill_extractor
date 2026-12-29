@@ -13,15 +13,14 @@ from common.consensus.config import consensus_scope
 from common.io_utils import (
     atomic_write_json, load_json, require, resolve_project_path, sha256_file, sha256_json, validate_run_id,
 )
-from common.provenance import check_inference_source
+from common.provenance import check_upstream
 from common.qwen_runtime import (
     apply_resolved_provider, check_resume_request, inherited_request, require_resume_provider, validate_settings,
 )
 from common.run_contract import (
-    RUN_SCHEMA, VOTING_VERSION, check_interaction_inputs, checkpoint_identity, interaction_input_digest,
+    check_fields, check_interaction_inputs, checkpoint_identity, interaction_input_digest,
     published_result, read_baseline, require_run, valid_digest,
 )
-from common.skill_spans import PARSER_VERSION
 
 
 @dataclass(frozen=True)
@@ -42,14 +41,19 @@ def _validate_settings(settings):
     require(settings["limit"] is None or type(settings["limit"]) is int
             and settings["limit"] > 0, "--limit must be positive")
     validate_settings(settings)
-    require(not {"voting", "iou_threshold"} & settings.keys(), "Obsolete voting configuration")
 
 
 @consensus_scope()
 def check_settings(settings, branch):
+    fields = {
+        "variant", "scope", "limit", "samples", "stage1_max_tokens", "model", "generation",
+        "upstream", "baseline_run_id", "baseline_sha256", "source_count", "selected_count",
+        "selected_indexes_sha256",
+    }
+    check_fields(settings, fields | {"aggregation", "aggregation_sha256"}, "sampling settings")
     _validate_settings(settings)
-    check_consensus(settings)
-    check_inference_source(settings, branch)
+    check_consensus(settings, allowed_fields=fields)
+    check_upstream(settings, branch)
     _check_selection(settings)
 
 
@@ -95,8 +99,9 @@ def _load_run(root, branch, *, resume=False):
     # Dispatch reads the mode before acquiring the lock. Recheck the current manifest under lock.
     manifest = load_json(root / "manifest.json")
     require_run(manifest, "multi_sample", branch.name)
-    check_settings(manifest["settings"], branch.name)
-    records = load_json(root / "input_snapshot.json")["records"]
+    snapshot = load_json(root / "input_snapshot.json")
+    check_fields(snapshot, {"records"}, "sampling snapshot")
+    records = snapshot["records"]
     check_interaction_inputs(manifest, records)
     records = branch.validate_records(records)
     require(sha256_json([r["idx"] for r in records]) == manifest["settings"]["selected_indexes_sha256"]
@@ -127,15 +132,14 @@ def _load_run(root, branch, *, resume=False):
 def _new_manifest(branch, run_id, settings, source, records, provider, preview=False,
                   *, reaggregation_source=None):
     manifest = {
-        "schema_version": RUN_SCHEMA, "branch": branch.name, "mode": "multi_sample",
-        "voting_version": VOTING_VERSION,
-        "parser_version": PARSER_VERSION, "run_id": run_id, "settings": settings,
+        "branch": branch.name, "mode": "multi_sample", "run_kind": "online",
+        "run_id": run_id, "settings": settings,
         "sources": {branch.name: {"path": str(source)}},
         "status": "preview" if preview else "prepared",
         "input_sha256": interaction_input_digest(records),
     }
     if reaggregation_source is not None:
-        manifest.update(offline_reaggregation=True, reaggregation_source=reaggregation_source)
+        manifest.update(run_kind="offline_reaggregation", reaggregation_source=reaggregation_source)
     apply_resolved_provider(manifest, provider)
     manifest["config_sha256"] = checkpoint_identity(manifest)
     manifest["round"] = {"id": 0, "targets": []}
@@ -154,7 +158,7 @@ def _prepare(branch, root, args, project_root, preview):
         require(not preview, "Offline preview does not accept --resume")
         manifest, records, states, verified = _load_run(root, branch, resume=True)
         require(manifest["run_id"] == args.run_id, "Run ID differs")
-        require(not manifest.get("offline_reaggregation"), "Offline reaggregation cannot resume sampling")
+        require(manifest["run_kind"] == "online", "Offline reaggregation cannot resume sampling")
         settings = manifest["settings"]
         check_resume_request(args, settings, "samples", "temperature")
         source = Path(manifest["sources"][branch.name]["path"])
@@ -176,7 +180,7 @@ def _prepare(branch, root, args, project_root, preview):
         "variant": "multi_sample", "scope": "all", "limit": args.limit, "samples": count,
         "stage1_max_tokens": inherited["stage1_max_tokens"],
         "model": model, "generation": generation, **frozen_consensus(),
-        "prompt_schema": inherited["prompt_schema"], "upstream": inherited["upstream"],
+        "upstream": inherited["upstream"],
         "baseline_run_id": source_manifest["run_id"], "baseline_sha256": _baseline_identity(source_manifest),
     }
     _validate_settings(settings)
@@ -216,7 +220,7 @@ def run(branch, args, *, project_root, client_factory=None, progress=None, previ
             require(old["run_id"] != args.run_id, "Reaggregation requires a new run-id")
             interrupted = old["status"] == "running"
             require(old["status"] in ("completed", "completed_with_errors") or
-                    (interrupted and not old.get("offline_reaggregation")),
+                    (interrupted and old["run_kind"] == "online"),
                     "Reaggregation requires all slots attempted in a published or interrupted sampling source")
             if interrupted:
                 lifecycle.verify_round(old, states, finished=True)

@@ -44,7 +44,11 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 
 **第 0 轮**指两位专家已经做完的基础推理。**第 1 轮**看第 0 轮的答案，**第 2 轮**看第 1 轮的答案。即使 TRF 先回答，Helpfulness 也要到下一轮才能看到这次的新答案。
 
-下文用归档 `output/bidirectional_interaction/Bidirectional-r3-1222/` 展示[第 5 句的三轮标注](#24-第-5-句的三轮标注)和[第 116 句的失败重试](#42-从断点恢复)。这批记录使用旧版交互提示词，仅供查阅。预览和新实验使用符合[当前初判协议](../README.md#基线共用目标句初判)的 `trf-demo` 和 `helpfulness-demo`。续跑必须核对 `input_sha256` 和两份 `sources.<branch>.prompt_schema`，缺少标记或含旧提示词摘要的断点无法恢复。
+下文用归档 `output/bidirectional_interaction/Bidirectional-r3-1222/` 展示[第 5 句的三轮标注](#24-第-5-句的三轮标注)和[第 116 句的失败重试](#42-从断点恢复)。这批记录使用当时的交互提示词，仅供查阅。预览和新实验使用符合[当前初判协议](../README.md#基线共用目标句初判)的 `trf-demo` 和 `helpfulness-demo`。
+
+新建时用两份 `mode="inference"` 清单的 `branch` 区分专家，并按 `results_sha256` 核对预测、状态和过程文件。双向运行的 `mode` 为 `bidirectional`。`sources.trf` 和 `sources.helpfulness` 各只含 `path`、`run_id`。`settings` 仅含 `interaction_rounds`、`limit`、`branches`，各分支分别冻结 `model` 和 `generation`。
+
+恢复时核对字段集合、`config_sha256` 和 `input_sha256`。`input_snapshot.json` 顶层只有 `records`。输入摘要绑定原句、来源状态、预测及基线模型回复，不包括用户提示词和交互任务文本。
 
 以下命令在项目根目录用 PowerShell 执行，文件路径也从这里算起。为了方便试跑，预览和新建运行的命令都只取前 10 句，并使用独立的运行名。
 
@@ -262,7 +266,7 @@ Target sentence: "As a promotor you therefore need to engage people in the stree
 <details>
 <summary>从正式运行文件还原第 5 句任意一轮的完整请求，不调用模型</summary>
 
-下面直接读取归档快照中的旧版 T，默认显示当时 TRF 在第 1 轮收到的八条消息。把 `round_number` 改为 2 或 3 就能查看后续轮次，把 `branch` 改成 `"helpfulness"` 就能看另一位专家收到的消息。
+下面直接读取归档快照中当时的 T，默认显示当时 TRF 在第 1 轮收到的八条消息。把 `round_number` 改为 2 或 3 就能查看后续轮次，把 `branch` 改成 `"helpfulness"` 就能看另一位专家收到的消息。
 
 ```python
 import json

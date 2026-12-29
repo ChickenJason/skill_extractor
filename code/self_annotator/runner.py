@@ -117,14 +117,12 @@ def _publish(paths, manifest, latest, cache, stamps):
             paths.selected,
             _merge(paths.selected / "annotations.json", formal, dirty, indexes),
             _merge(paths.selected / "decisions.jsonl", selected, dirty, indexes),
-            annotation_schema=settings["annotation_schema"], consensus_schema=settings["consensus_schema"],
             dataset_id=settings["dataset_id"], source_sha256=settings["input_sha256"],
         )
     elif not current("selected/summary.json"):
         selection.write_selection_summary(
             paths.selected, load_json(paths.selected / "annotations.json"),
             read_jsonl(paths.selected / "decisions.jsonl"),
-            settings["annotation_schema"], settings["consensus_schema"],
         )
 
     files = _file_stamps(paths)
@@ -139,10 +137,8 @@ def _publish(paths, manifest, latest, cache, stamps):
     require_run(manifest, "self_annotation")
     result = _validate_artifacts(paths, manifest, expected_aggregation=projections, publishing=True)
     manifest["postprocessing"] = {
-        "parser_version": parse_answers.PARSER_VERSION,
         "vote_basis": consensus.VOTE_BASIS,
         "aggregation_sha256": settings["aggregation_sha256"],
-        "aggregation_output_version": consensus.AGGREGATION_OUTPUT_VERSION,
         "responses": fingerprints,
         "files": files,
         "result": result,

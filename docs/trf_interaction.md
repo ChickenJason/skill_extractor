@@ -2,7 +2,7 @@
 
 两种模式都复用 [TRF 基线](trf_inference.md)的目标句、示例和匹配词。**自我反思**从基线回答出发，固定初判，逐轮复核目标 TRF 和技能边界。**多次独立采样**默认运行 5 次基线预测，聚合各次最终标注。
 
-**新运行请使用新 ID。** 旧三阶段反思和独立盲测采样的断点与当前流程不兼容。已有的当前版基线可继续作为来源。
+**新运行请使用新 ID。** 请使用通过来源校验的正式基线。续跑只接受与当前模式、分支和冻结输入相符的断点。
 
 | 要比较的内容 | [自我反思](#2-自我反思流程) | [多次独立采样](#3-多次独立采样流程) |
 | --- | --- | --- |
@@ -89,11 +89,11 @@ PowerShell 另可用 `-PythonExecutable` 指定解释器，默认为 `python`。
 
 ### 1.2 读取基线与保存输入快照
 
-**[reflection_runner.py](../code/trf_interaction/reflection_runner.py)**、**[sampling_runner.py](../code/trf_interaction/sampling_runner.py)**、**[sampling_lifecycle.py](../code/common/sampling_lifecycle.py)**、**[run_contract.py](../code/common/run_contract.py)**
+**[trf_interaction/reflection_runner.py](../code/trf_interaction/reflection_runner.py)**、**[common/reflection_runner.py](../code/common/reflection_runner.py)**、**[sampling_runner.py](../code/trf_interaction/sampling_runner.py)**、**[sampling_lifecycle.py](../code/common/sampling_lifecycle.py)**、**[run_contract.py](../code/common/run_contract.py)**
 
 #### Input
 
-使用满足[当前初判协议](../README.md#基线共用目标句初判)的正式基线目录。清单须有 `schema_version=6`、`mode=inference`，且 `branch` 与 `settings.prompt_schema` 一致。TRF 为 `trf-adjudication-v1`，分歧筛选的另一份来源为 `helpfulness-adjudication-v1`。两种模式都复用已有检索结果，无需重新计算向量或请求基线模型。所有模式读取基线时均检查[排序版本与同分顺序](demo_retrieval.md#直接检索的输入与校验)。续跑必须核对 `input_sha256`，缺失或不符时停止。
+使用满足[当前初判协议](../README.md#基线共用目标句初判)的正式基线目录。清单须为 `mode="inference"`、`branch="trf"`，用于分歧筛选或证据交互的另一份基线须为 `branch="helpfulness"`。各分支分别核对 `settings`、上游来源和检索输入的字段集合。两种模式都复用已有检索结果，无需重新计算向量或请求基线模型。所有模式读取基线时均检查[排序规则与同分顺序](demo_retrieval.md#直接检索的输入与校验)。续跑必须核对 `input_sha256`，缺失或不符时停止。
 
 | 来源文件 | 独立反思 | 独立采样 |
 | --- | --- | --- |
@@ -245,7 +245,7 @@ Return only JSON with exactly annotated_sentence (string). Copy the entire targe
 
 ### 2.3 逐阶段复核与发布最终预测
 
-**[AskQwen_interaction.py](../code/trf_interaction/AskQwen_interaction.py)**、**[reflection.py](../code/trf_interaction/reflection.py)**、**[reflection_checkpoints.py](../code/common/reflection_checkpoints.py)**
+**[common/reflection_executor.py](../code/common/reflection_executor.py)**、**[reflection.py](../code/trf_interaction/reflection.py)**、**[reflection_checkpoints.py](../code/common/reflection_checkpoints.py)**
 
 #### Input
 
@@ -425,9 +425,9 @@ Target sentence: "Work in a way that is patient-centred and inclusive ."
 
 [公共采样模块](../code/common/sampling.py)先验证基线的发布文件与上游共识身份。完整提示词、预测、状态三组索引必须唯一且一致，原句和已完成预测必须合法。检查通过后才按编号升序应用 `-Limit`，保存来源条数、入选条数、入选索引摘要和冻结输入。基线状态可为 `pending` 或明确的请求、格式失败，此时预测必须为 `null`。
 
-[投影函数](../code/common/sampling_lifecycle.py)保留原始 `sample_id=1..N`。与[自标注](self_annotator.md#16-存在性投票与跨度共识)共用 `skill-span-exact-first-v1` 和 [consensus.json](../config/consensus.json)。有效票数 V 含合法空答。V 少于 3 时弃权，负例需 `ceil(0.8V)` 票。正票、精确跨度锁定、簇支持和候选直接支持都需要 `ceil(0.6V)` 人。
+[投影函数](../code/common/sampling_lifecycle.py)保留原始 `sample_id=1..N`。与[自标注](self_annotator.md#16-存在性投票与跨度共识)共用 聚合函数和 [consensus.json](../config/consensus.json)。有效票数 V 含合法空答。V 少于 3 时弃权，负例需 `ceil(0.8V)` 票。正例、精确跨度锁定和簇支持均需 `ceil(0.6V)` 票。
 
-先锁定精确区间，移除与它们重叠的变体。剩余候选按 IoU 至少 0.10 成簇，按 IoU 至少 0.40 统计直接支持人数。噪声不阻断稳定跨度。仅当有可裁决的簇时，对全句完整正回答赋权一次。簇和直接支持权重均须达到 0.34，取精确权重唯一最高的合格候选。重要冲突或平票使原始共识未决。
+先锁定精确区间，移除与它们重叠的变体。剩余候选按字符 IoU ≥ 0.10 成簇。票数不足的簇只记噪声，达标簇中同一次采样给出多个成员时记拆分合并冲突。存在可裁决的簇时，对全句完整正回答赋权一次。簇支持权重须达到 0.34，簇内所有实际边界按精确权重竞争，取唯一最高者。达标簇出现冲突、权重不足或最高分并列时，原始共识未决。
 
 ### 3.3 完整答案投票与基线回退
 
@@ -635,7 +635,11 @@ output/trf_interaction/trf-reflect-both/
 2. **重放日志。** 校验完整断点与增量记录的 `checkpoint_sha256`、分组、位置和进度。反思把成功阶段的回复与用量写在同一条记录中，恢复时分别核对各组进度和用量序号，避免重复累计。增量日志只重放以换行结束的完整记录，忽略末尾未换行的残片。已换行的损坏记录会报错。混合实验须先通过所有反思组和证据组的校验。
 3. **恢复任务。** 反思仅为有待办阶段的句子重建工作区。按两步顺序读取最近一次已提交的线索和标注，尚未更新的阶段沿用基线结果。采样则保留成功位置，只补失败或未执行的位置。按 Ctrl+C 中断并发运行时，程序停止分派新任务，等待在途请求结束并保存可提交的结果。
 
-**策略随运行冻结。** `latest` 沿用 `reflection_version=3`，旧版清单缺少工作区字段时按此策略恢复。`revision_focus` 使用 `reflection_version=4`，从 `manifest.json` 的 `settings.revision_memory` 读取预算，从 `input_snapshot.json` 顶层的 `revision_prompt_pack` 读取冻结模板。程序在写入前重建各组待办句子的变化记录，逐字核对待执行的 Stage 3 任务。策略冲突、配置或模板包不兼容、已提交任务不一致都会停止恢复。切换策略请使用新 Run ID。
+**反思组随运行冻结。** `mode="self_reflection"` 必须在清单顶层保存按 `scope` 选出的 `groups`。`all` 只需 TRF 来源，`disagree` 和 `both` 还须有 Helpfulness 来源。每份来源只记录 `path`。独立反思的输入快照保存 `records`，仅修订策略另存模板包。
+
+`mode="trf_interaction"` 按 `variant` 和 `scope` 核验完整的 `groups`，两份来源都要有 `path` 和 `manifest`。快照核对 `created_at`、`limit`、`source_query_count`、`parameters`、`sources`、`records` 和 `interaction_settings`。`variant="all"` 包含反思组，按下述规则冻结工作区。纯 `evidence` 和 `evidence_answer` 不允许工作区、修订记忆或模板包。
+
+**工作区随运行冻结。** 两种策略都必须显式保存 `settings.reflection_workspace`，缺少该字段会停止恢复。默认的 `latest` 禁止 `settings.revision_memory` 和快照顶层的 `revision_prompt_pack`。`revision_focus` 要求 `revision_memory` 包含固定的 `window_rounds=2`、`max_changes=3`、`max_returns=2` 及 `budget`（640 个 UTF-8 字节）。模板包仅含 `common`、`region_note` 和 `suffix_lines`。程序在写入前重建待办句子的变化记录，逐字核对待执行的 Stage 3 任务。切换策略请使用新 Run ID。
 
 | 中断位置 | 恢复动作 |
 | --- | --- |
@@ -672,7 +676,9 @@ output/trf_interaction/trf-reflect-both/
 
 #### Input
 
-请选择同版本的本分支采样来源。反思和预览目录不可用。
+请选择通过校验的本分支采样来源。反思和预览目录不可用。
+
+`mode="multi_sample"` 固定使用 `scope="all"`。`sources.trf` 仅含 `path`，`input_snapshot.json` 顶层只有 `records`。`settings` 核对采样参数、基线和选中范围的身份、上游来源以及 `aggregation` 与 `aggregation_sha256`。清单的 `config_sha256`、`input_sha256` 分别绑定检查点身份与输入，发布后的 `results_sha256` 绑定投影文件。在线采样写 `run_kind="online"`，禁止出现 `reaggregation_source`。
 
 #### Process
 
@@ -681,19 +687,19 @@ output/trf_interaction/trf-reflect-both/
   -ReaggregateFrom output/trf_interaction/trf-sample-n5
 ```
 
-重聚合只读同分支 `skill-span-exact-first-fallback-v1` 运行。清单需为 `completed`、`completed_with_errors`，或满足下列要求的 `running` 在线运行。用新 Run ID，不传采样覆盖参数，不读取在线凭据。
+重聚合只读 `mode="multi_sample"` 且分支相同的运行。清单需为 `completed`、`completed_with_errors`，或满足下列要求的 `running` 在线运行。用新 Run ID，不传采样覆盖参数，不读取在线凭据。
 
 程序先取得与在线写入互斥的锁，再验证来源、配置、快照、断点和增量日志。逐位置核对轮次与进度。中断来源必须已停写，且本轮目标全部提交。上轮失败不能代替未完成的重试。未换行的增量尾片段不计入提交。新清单在发布前复核源文件摘要，并用 `reaggregation_source` 记录来源 ID、状态、恢复标识和文件摘要。
 
 #### Output
 
-新目录 `output/trf_interaction/trf-sample-revote/` 包含清单、输入快照和 `multi_sample_all/` 下的断点、预测、状态和投票审计。清单写入 `offline_reaggregation=true` 和 `reaggregation_source`。此目录不能用 `-Resume` 补采样。需要补跑时恢复原采样运行，再另建聚合目录。来源仍有失败位置时，重聚合也会保留相应的错误状态。
+新目录 `output/trf_interaction/trf-sample-revote/` 包含清单、输入快照和 `multi_sample_all/` 下的断点、预测、状态和投票审计。清单写入 `run_kind="offline_reaggregation"`，并且必须有 `reaggregation_source`。该对象只含 `path`、`run_id`、`source_status`、`recovered_interruption`、`files` 和 `config_sha256`。此目录不能用 `-Resume` 补采样。需要补跑时恢复原采样运行，再另建聚合目录。来源仍有失败位置时，重聚合也会保留相应的错误状态。
 
 ## 6. 历史运行示例
 
-> 以下数字仅描述归档时的协议。当前版本不读取这些历史运行作为重聚合来源。
+> 以下数字只描述当时的归档，不能直接用于恢复或重聚合。
 
-以下统计沿用项目记录的 `TRF-f1-1215` 基线，示例集与测试集均为 `skill_sentences.json`。反思归档为 `output/trf_interaction/TRF-reflection-r2-1215/`，采样归档为 `output/trf_interaction/TRF-sampling-n5-1215/`。**这些归档使用旧版文件格式，不能直接用于当前命令的恢复或重聚合。** 处理成功数和预测数量用于核对运行过程，不能直接衡量抽取准确率。
+以下统计沿用项目记录的 `TRF-f1-1215` 基线，示例集与测试集均为 `skill_sentences.json`。反思归档为 `output/trf_interaction/TRF-reflection-r2-1215/`，采样归档为 `output/trf_interaction/TRF-sampling-n5-1215/`。处理成功数和预测数量用于核对运行过程，不能直接衡量抽取准确率。
 
 | 核对项 | 两轮全量反思 | 五次独立采样 |
 | --- | --- | --- |
@@ -748,7 +754,7 @@ python -B -m pytest -q -p no:cacheprovider `
 
 ## 证据交互与混合实验
 
-**[runner.py](../code/trf_interaction/runner.py)**、**[sources.py](../code/trf_interaction/sources.py)**、**[core.py](../code/trf_interaction/core.py)**
+**[runner.py](../code/trf_interaction/runner.py)**、**[sources.py](../code/trf_interaction/sources.py)**、**[core.py](../code/trf_interaction/core.py)**、**[AskQwen_interaction.py](../code/trf_interaction/AskQwen_interaction.py)**
 
 两个证据模式都从 TRF 基线的 4 条或 6 条消息出发，追加一条 Stage 4 用户消息。模型根据 Helpfulness 提供的材料复核原句，只返回含 `annotated_sentence` 的 JSON 对象。每个入选句子在每个证据组新增一次调用，各组独立使用基线。
 

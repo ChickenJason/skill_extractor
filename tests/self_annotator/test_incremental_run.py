@@ -50,8 +50,7 @@ def job(tmp_path, monkeypatch):
         {"idx": 2, "sentence": "No skill."},
     ])
     path = tmp_path / "config.json"
-    for key in ("aggregation", "consensus_schema"):
-        config.pop(key)
+    config.pop("aggregation")
     io_utils.atomic_write_json(path, config)
     client = Client()
 
@@ -108,6 +107,226 @@ def test_s09_published_validation_replays_once_and_recomputes_evidence(job, tmp_
     ]
     assert len(client.calls) == 15
     assert before == {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in root.rglob("*") if p.is_file()}
+
+
+def test_versionless_publication_and_reaggregation_keep_run_identity(job, tmp_path):
+    from self_annotator.reaggregate import reaggregate_run
+
+    run, root, client = job
+    run()
+    defaults = io_utils.load_json(ROOT / "config/annotation_defaults.json")
+    assert set(defaults) == {"module", "model", "generation", "output"}
+    assert defaults["module"] == "self_annotator"
+    config = load_config(tmp_path / "config.json")
+    assert set(config) == {"module", "model", "generation", "output", "provider", "prompt", "aggregation"}
+    published = io_utils.load_json(root / "manifest.json")
+    derived = reaggregate_run(source_root=root, run_id="derived", config=config)
+    assert set(published["postprocessing"]) == {"vote_basis", "aggregation_sha256", "responses", "files", "result"}
+    for manifest in (published, derived):
+        current = root.parent / manifest["run_id"]
+        assert "schema_version" not in manifest and "offline_reaggregation" not in manifest
+        assert manifest["run_kind"] == ("online" if manifest is published else "offline_reaggregation")
+        assert manifest["config_sha256"] == run_contract.checkpoint_identity(manifest)
+        assert {"parser", "annotation_schema", "sampling_schema", "consensus_schema"}.isdisjoint(manifest["settings"])
+        assert all("parser_version" not in item for item in io_utils.read_jsonl(current / "parsed/samples.jsonl"))
+        formal = io_utils.load_json(current / "selected/annotations.json")
+        decisions = io_utils.read_jsonl(current / "selected/decisions.jsonl")
+        assert formal and decisions and all("schema_version" not in row for row in formal + decisions)
+        summary = io_utils.load_json(current / "selected/summary.json")
+        assert summary.pop("updated_at")
+        assert {"annotation_schema", "consensus_schema"}.isdisjoint(summary)
+        assert summary == selection.summary_fields(formal, decisions)
+        assert validate(tmp_path / "config.json", manifest["run_id"])["formal"] == 3
+    assert len(client.calls) == 15
+
+
+def test_annotation_run_kinds_reject_extra_fields_after_rehashing(job, tmp_path):
+    from self_annotator.reaggregate import reaggregate_run
+
+    from tests.run_fixtures import with_extra_field
+
+    run, root, _ = job
+    run()
+    config_path = tmp_path / "config.json"
+    derived = reaggregate_run(source_root=root, run_id="derived", config=load_config(config_path))
+    for original in (derived, io_utils.load_json(root / "manifest.json")):
+        path = root.parent / original["run_id"] / "manifest.json"
+        for layer in ((), ("settings",)):
+            for field in ("offline_reaggregation", "schema_version", "template_sha256", "future"):
+                invalid = with_extra_field(original, layer, field)
+                with pytest.raises(ValueError, match=field):
+                    records.verify_publication(invalid)
+                io_utils.atomic_write_json(path, invalid)
+                with pytest.raises(ValueError, match=field):
+                    validate(config_path, original["run_id"])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("consensus_schema", "skill-span-exact-first-v2"), ("annotation_schema", "skill-inline-span-v1"),
+    ("sampling_schema", "slot-attempts-v1"), ("parser", "inline-parser-v5.1"),
+])
+def test_retired_annotation_settings_fail_with_valid_identity(job, tmp_path, field, value):
+    from common.provenance import annotation_origin
+    from self_annotator.reaggregate import reaggregate_run
+
+    run, root, client = job
+    run()
+    path = root / "manifest.json"
+    manifest = io_utils.load_json(path)
+    records.verify_publication(manifest)
+    manifest["settings"][field] = value
+    manifest["config_sha256"] = run_contract.checkpoint_identity(manifest)
+    io_utils.atomic_write_json(path, manifest)
+    for check in (run_contract.check_annotation, records.verify_publication, annotation_origin):
+        with pytest.raises(ValueError, match=field):
+            check(manifest)
+    config_path = tmp_path / "config.json"
+    with pytest.raises(ValueError, match=field):
+        validate(config_path, "trial")
+    with pytest.raises(ValueError, match=field):
+        annotation_source(root / "selected/decisions.jsonl")
+    with pytest.raises(ValueError, match=field):
+        run("--resume")
+    with pytest.raises(ValueError, match=field):
+        reaggregate_run(source_root=root, run_id="derived", config=load_config(config_path))
+    assert not (root.parent / "derived").exists() and len(client.calls) == 15
+    assert io_utils.load_json(path) == manifest
+
+
+@pytest.mark.parametrize("name,field,value,message", [
+    ("parsed/samples.jsonl", "parser_version", "inline-parser-v5.1", "parsed sample fields"),
+    ("selected/decisions.jsonl", "schema_version", "demonstration-record-v1", "selected decision"),
+    ("selected/annotations.json", "schema_version", "skill-annotation-record-v1", "Formal annotations"),
+    ("selected/summary.json", "annotation_schema", "skill-inline-span-v1", "selected summary"),
+    ("selected/summary.json", "consensus_schema", "skill-span-exact-first-v2", "selected summary"),
+])
+def test_retired_artifact_fields_rejected_with_matching_digests(job, tmp_path, name, field, value, message):
+    from self_annotator.reaggregate import reaggregate_run
+
+    run, root, _ = job
+    run()
+    config_path = tmp_path / "config.json"
+    manifest = reaggregate_run(source_root=root, run_id="derived", config=load_config(config_path))
+    derived = root.parent / "derived"
+    path = derived / name
+    is_jsonl = path.suffix == ".jsonl"
+    data = io_utils.read_jsonl(path) if is_jsonl else io_utils.load_json(path)
+    item = data[0] if isinstance(data, list) else data
+    item[field] = value
+    write = io_utils.atomic_write_jsonl if is_jsonl else io_utils.atomic_write_json
+    write(path, data)
+    for key, relative in ARTIFACTS.items():
+        if relative == name:
+            manifest[key] = io_utils.sha256_file(path)
+    io_utils.atomic_write_json(derived / "manifest.json", manifest)
+    records.verify_publication(manifest)
+    with pytest.raises(ValueError, match=message):
+        validate(config_path, "derived")
+
+
+def test_derived_publication_and_each_disk_replay_vote_once_per_sentence(job, tmp_path, monkeypatch):
+    from self_annotator import reaggregate
+
+    run, root, client = job
+    config_path = tmp_path / "config.json"
+    config = load_config(config_path)
+    votes = spy(monkeypatch, consensus, "aggregate_consensus")
+    replay = spy(monkeypatch, validator, "aggregate_records")
+    counts = {}
+
+    def check_calls(stage, *, disk_replay):
+        counts[stage] = [call.kwargs["idx"] for call in votes.call_args_list]
+        assert counts[stage] == [1, 2, 3]
+        assert replay.call_count == int(disk_replay)
+        votes.reset_mock()
+        replay.reset_mock()
+
+    run()
+    check_calls("online", disk_replay=False)
+    source = io_utils.load_json(root / "manifest.json")
+    verify = spy(monkeypatch, reaggregate, "verify_publication")
+    reference = spy(monkeypatch, reaggregate, "check_reference")
+    derived = reaggregate.reaggregate_run(source_root=root, run_id="derived", config=config)
+    check_calls("publish", disk_replay=False)
+    paths = io_utils.build_self_annotation_run_paths(tmp_path, config["output"], "derived")
+    assert [call.args[0]["run_id"] for call in verify.call_args_list] == ["trial", "derived"]
+    reference.assert_called_once_with(paths, derived)
+    for key, name in ARTIFACTS.items():
+        assert source[key] == derived[key]
+        assert (root / name).read_bytes() == (paths.root / name).read_bytes()
+    expected = validate(config_path, "derived")
+    check_calls("validate", disk_replay=True)
+    assert validator.validate_outputs(paths, derived) == expected
+    check_calls("validate_outputs", disk_replay=True)
+    assert reaggregate.repair_derived(config_path=config_path, run_id="derived") == expected
+    check_calls("repair_intact", disk_replay=True)
+    (paths.aggregated / "consensus.jsonl").unlink()
+    assert reaggregate.repair_derived(config_path=config_path, run_id="derived") == expected
+    check_calls("repair_missing", disk_replay=True)
+    assert (paths.aggregated / "consensus.jsonl").read_bytes() == (root / "aggregated/consensus.jsonl").read_bytes()
+    assert len(client.calls) == 15
+
+
+@pytest.mark.parametrize("fault,message", [
+    ("parsed/samples.jsonl", "Written samples.jsonl"),
+    ("late_parsed", "Parsed samples.jsonl changed"),
+    ("aggregated/consensus.jsonl", "consensus_sha256"),
+    ("aggregated/aggregation_audit.jsonl", "aggregation_audit_sha256"),
+    ("aggregated/uncertainty_audit.jsonl", "audit_sha256"),
+    ("selected/annotations.json", "Formal annotations differ"),
+    ("raw/source_reference.json", "reference differs from manifest"),
+    ("reference_path", "reference differs from source"),
+    ("source_before", "Source files changed"),
+    ("source_after", "Source files changed"),
+])
+def test_derived_publication_rejects_corruption_before_consumption(job, tmp_path, monkeypatch, fault, message):
+    from self_annotator import reaggregate
+
+    run, root, client = job
+    run()
+    target = root.parent / "broken"
+    write = io_utils._atomic_write
+    injected = []
+
+    def corrupt(path, text):
+        write(path, text)
+        if fault in ("source_before", "late_parsed") and path == target / "selected/summary.json":
+            path = root / "raw/responses.jsonl" if fault == "source_before" else target / "parsed/samples.jsonl"
+        elif fault == "source_after" and path == target / "manifest.json" and json.loads(text)["publication_status"] == "published":
+            path = root / "manifest.json"
+        elif fault == "reference_path" and path == target / "raw/source_reference.json":
+            write(path, json.dumps({**json.loads(text), "source_run_root": "unrelated"}))
+            injected.append(path)
+            return
+        elif path != target / fault:
+            return
+        elif fault == "raw/source_reference.json":
+            write(path, json.dumps({**json.loads(text), "source_record_count": 999}))
+            injected.append(path)
+            return
+        elif fault == "selected/annotations.json":
+            rows = json.loads(text)
+            rows[0]["sentence"] = "unexpected"
+            write(path, json.dumps(rows))
+            injected.append(path)
+            return
+        # Keep the JSON valid and semantically identical. Only a trusted digest can detect this.
+        write(path, " " + path.read_text(encoding="utf-8"))
+        injected.append(path)
+
+    monkeypatch.setattr(io_utils, "_atomic_write", corrupt)
+    error = RuntimeError if fault.startswith("source_") else ValueError
+    with pytest.raises(error, match=message):
+        reaggregate.reaggregate_run(source_root=root, run_id="broken", config=load_config(tmp_path / "config.json"))
+    assert len(injected) == 1
+    saved = io_utils.load_json(target / "manifest.json")
+    assert saved["status"] == "failed" and saved["publication_status"] == "postprocessing"
+    assert saved["error"]["type"] == error.__name__
+    with pytest.raises(ValueError, match="Missing published self-annotation evidence"):
+        annotation_source(target / "selected/decisions.jsonl")
+    with pytest.raises(ValueError, match="Missing published self-annotation evidence"):
+        validate(tmp_path / "config.json", "broken")
+    assert len(client.calls) == 15
 
 
 def test_publication_is_reproducible_and_rejects_tampering(job, tmp_path):
@@ -330,7 +549,7 @@ def test_s13_one_rules_snapshot_per_annotation_operation(job, tmp_path, monkeypa
     assert reads.call_count == prepare.call_count == 2
     reaggregate_run(source_root=root, run_id="derived", config=config)
     assert reads.call_count == prepare.call_count == 3
-    current["aggregation"]["direct_iou"] = 0.41
+    current["aggregation"]["cluster_iou"] = 0.11
     io_utils.atomic_write_json(path, current)
     with pytest.raises(ValueError, match="Consensus"):
         run("--resume")
@@ -424,13 +643,18 @@ def test_s12_invalid_publication_fails_at_every_entry(job, tmp_path, fault):
 
 
 @pytest.mark.parametrize("key", ["aggregation_output_version", "vote_basis", "aggregation_sha256",
-                                 "parser_version", "responses"])
+                                 "parser_version", "responses", "files", "result", "unexpected"])
 def test_reject_old_or_missing_cache(job, key):
     run, root, client = job
     run()
     path = root / "manifest.json"
     manifest = io_utils.load_json(path)
-    manifest["postprocessing"].pop(key)
+    cache = manifest["postprocessing"]
+    if key in {"parser_version", "aggregation_output_version", "unexpected"}:
+        cache[key] = "inline-parser-v5.1" if key == "parser_version" else 4
+    else:
+        cache.pop(key)
+    manifest["cache_sha256"] = io_utils.sha256_json(cache)
     io_utils.atomic_write_json(path, manifest)
     with pytest.raises(ValueError, match="cache"):
         run("--resume")
@@ -1200,17 +1424,24 @@ def test_s14_reject_invalid_profile_or_defaults_before_run(job, tmp_path, layer,
 
 
 @pytest.mark.parametrize("layer", ["profile", "defaults"])
-@pytest.mark.parametrize("key", ["aggregation", "aggregation_sha256", "consensus_schema"])
+@pytest.mark.parametrize("key", ["aggregation", "aggregation_sha256", "consensus_schema",
+                                 "annotation_schema", "schema_version"])
 def test_t32_profiles_cannot_override_consensus(job, tmp_path, key, layer):
     run, root, client = job
     path = tmp_path/"config.json"
     model = io_utils.load_json(path)
+    if key not in {"aggregation", "aggregation_sha256"}:
+        from self_annotator.config import validate_structure
+
+        with pytest.raises(ValueError, match=f"Unexpected config fields.*{key}"):
+            validate_structure({**load_config(path), key: "legacy"})
     if layer == "defaults":
         io_utils.atomic_write_json(tmp_path/"defaults.json", {key: {}})
         model["defaults"] = "defaults.json"
     else:
         model[key] = {}
     io_utils.atomic_write_json(path, model)
-    with pytest.raises(ValueError, match="consensus.json"):
+    message = "consensus.json" if key in ("aggregation", "aggregation_sha256") else "Unexpected config fields"
+    with pytest.raises(ValueError, match=message):
         run("--validate-only")
     assert not root.exists() and not client.calls

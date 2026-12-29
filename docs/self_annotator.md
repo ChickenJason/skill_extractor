@@ -105,6 +105,8 @@ Qwen 读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。GPT 读取 `OPENAI_AP
 
 续跑时保留整个运行目录，包括冻结提示词、清单、尝试日志、快照和已生成的派生结果。
 
+清单按 `mode="self_annotation"` 和 `run_kind` 检查字段集合。`settings` 用 `input_sha256` 和选中索引、原文的摘要绑定数据，用 `aggregation_sha256` 绑定聚合参数。`config_sha256` 核对运行身份。`online` 记录输入和提示词来源路径，`offline_reaggregation` 改为记录来源运行、原始回答、尝试日志和清单的摘要等来源信息，不允许混用两套字段。
+
 #### Process
 
 - 读取配置文件，明确采样个数，温度，超时时间，重试次数，模型等
@@ -114,7 +116,7 @@ Qwen 读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。GPT 读取 `OPENAI_AP
 - `raw/sample_attempts.jsonl` 按每次请求结果追加，记录运行、轮次、原始位置 `sample_index=0..4` 和尝试序号。持久化后才更新内存。成功位置固定，请求成功但解析失败时也保留原记录。恢复只补请求失败和未提交的位置。
 - `collecting` 阶段按本轮目标回放。若全部提交后才中断，恢复时直接后处理，即使最后一条是失败记录。未换行的完整末条通过校验后保留，未写完的片段只能在验证可信前缀后处理。已换行坏记录、回退或重复提交会终止恢复。
 - `postprocessing` 阶段将每句五个位置按编号合并成 `raw/responses.jsonl`。增量处理只重算变化的句子。后处理若中断，通过原始证据重建，无需模型。最后提交 `published` 清单及文件摘要。
-- 已发布运行先核对身份、日志、快照、缓存和各文件摘要。派生文件缺失时按依赖重建并比对原摘要。已存在但内容损坏、缓存缺失或版本不符时拒绝恢复。完整且没有待补位置时直接返回。
+- 已发布运行先核对身份、日志、快照、缓存和各文件摘要。派生文件缺失时按依赖重建并比对原摘要。已存在但内容损坏、缓存缺失或字段集合不符时拒绝恢复。完整且没有待补位置时直接返回。后处理缓存仅含 `vote_basis`、`aggregation_sha256`、`responses`、`files` 和 `result`。
 - 对已有运行执行 `--validate-only`（可与 `--resume` 合用）时只读回放一次日志，不修复断尾、不补文件、不请求模型。对已发布运行还会从解析样本独立复算共识，核对两份审计、决策、正式标注与汇总。
 
 #### Output
@@ -244,25 +246,29 @@ model.strict_schema=false（Qwen 配置均为 false，GPT-6 Luna 和 Sol 均为 
 
 ### 1.6 存在性投票与跨度共识
 
-[自标注适配器](../code/self_annotator/consensus.py)和两条多次采样分支调用同一个[聚合函数](../code/common/consensus/aggregation.py)。协议 `skill-span-exact-first-v1` 与全部参数来自 [consensus.json](../config/consensus.json)。模型配置及命令行均不能覆盖门槛。
+[自标注适配器](../code/self_annotator/consensus.py)和两条多次采样分支调用同一个[聚合函数](../code/common/consensus/aggregation.py)。聚合参数来自 [consensus.json](../config/consensus.json)，该文件顶层只有 `aggregation`。模型配置及命令行均不能覆盖门槛。
 
-1. **按有效人数判定存在性。** 五个原始位置中，请求或解析失败的不计票，合法空回答计入 `V`。若 `V < 3` 则弃权。无技能票达到 `ceil(0.8V)` 时判负。正票达到 `q = ceil(0.6V)` 时继续筛选，其余未决。四份有效回答需要三票支持，六份需要四票。
+1. **按有效人数判定存在性。** 自标注使用五个原始位置，多次采样按实际设置的位置数计算。请求或解析失败的不计票，合法空回答计入 `V`。若 `V < 3` 则弃权。无技能票达到 `ceil(0.8V)` 时判负。正票达到 `q = ceil(0.6V)` 时继续筛选，其余未决。四份有效回答需要三票支持，六份需要四票。
 2. **锁定精确区间。** 按原文半开区间 `[start,end)` 统计精确票。达到 q 票的跨度以 `exact_vote` 锁定。同名异位独立计票。与锁定区间有正长度交集的变体只记入 `explained_variants`，不会连接两个技能。保留所有正回答原貌用于后续赋权。
-3. **筛选和裁决剩余簇。** [边界模块](../code/common/consensus/boundaries.py)用 `cluster_iou ≥ 0.10` 的边连接区间。簇总支持人数低于 q 时只记噪声。达标簇中同一份回答给出多个成员时记拆分合并冲突。逐候选在原簇中统计 IoU 至少 0.40 的不同支持者，包括自身。直接支持人数不足 q 的候选退出竞争，仍能支持其他候选。
+3. **筛选剩余簇。** [边界模块](../code/common/consensus/boundaries.py)连接字符 IoU ≥ 0.10 的区间，直接或间接相连的区间构成一个簇。每份回答在同一簇内只计一票。低于 q 票的簇只记噪声。达标簇中同一份回答给出多个成员时记拆分合并冲突。其余达标簇的所有实际边界都进入加权裁决。
 
-存在可裁决的簇时，[赋权模块](../code/common/consensus/sample_weighting.py)对全部完整正回答计算一次一致性权重。按 `pair_iou ≥ 0.10` 匹配区间，用两两 Soft Span F1 的均值归一化。全部一致性为零时等权。各簇共用权重，簇支持权重和直接支持权重均须达到 0.34。只在精确权重大于零的合格候选中选唯一最高者，标记 `weighted_cluster`。比较使用精确分数，展示保留六位小数。
+存在可裁决的簇时，[赋权模块](../code/common/consensus/sample_weighting.py)对全部完整正回答计算一次一致性权重。按字符 IoU ≥ 0.10 匹配区间，用两两 Soft Span F1 的均值归一化。全部一致性为零时等权。各簇共用权重，簇内所有支持者的权重之和须达到 0.34。每个候选只累加精确标出该区间的回答权重，得分为正且唯一最高者以 `weighted_cluster` 胜出。比较使用精确分数，展示保留六位小数。
 
 没有稳定跨度、重要簇未解决、精确权重平票或胜者重叠都会令整句 `unsolved`。此时不发布部分跨度。合法正负例分别为 `accepted` 和 `negative`。自标注不使用基线或完整答案投票。
 
 | 文件 | 核验内容 |
 | --- | --- |
 | `aggregated/consensus.jsonl` | 每句状态、投票数、原因、正式坐标、真实 `exact_votes` 和 `accepted_by` |
-| `aggregated/aggregation_audit.jsonl` | 对应 `aggregation_audit_sha256`，含精确锁定、变体、直接支持者、冲突、赋权或跳过原因 |
+| `aggregated/aggregation_audit.jsonl` | 对应 `aggregation_audit_sha256`，含精确锁定、变体、簇支持者、候选得分、冲突、赋权或跳过原因 |
 | `aggregated/uncertainty_audit.jsonl` | 对应 `audit_sha256`，含原始有效位置及每份回答的标签集合，供两种跨度集合评分使用 |
+
+完整审计的 `exact_labels` 每项仅含 `label_id`、`text`、`start`、`end`、`sample_indexes`、`exact_votes` 和 `is_accepted`。最后一项表示是否获得足够的精确票。未精确锁定的跨度仍可能经边界裁决入选。候选的 `direct_sample_indexes`、`direct_support` 和 `direct_weight` 只记录自身及直接相邻的采样、人数和权重，不决定参选资格或得分。
+
+调用 `aggregate_consensus(..., include_audit=False)` 时，只要发现一个重叠的锁定区间就停止查找。家族和候选不生成展示用的编号、成员列表、淘汰详情或舍入值。两种模式都用精确分数判断支持度、最高分和领先幅度，每句至多计算一次采样权重。关闭审计不改变裁决和失败原因。
 
 ### 1.7 边界裁决示例
 
-五份有效回答中，三份依次给出 `[0,4)`、`[1,5)`、`[2,6)`，其余两份为空。此时 q 为 3。两端区间的 IoU 为 1/3，各自只获两人直接支持。中间区间与两端的 IoU 均为 3/5，保留三个支持者。全句赋权一次，中间项以 `weighted_cluster` 胜出，精确票仍为 1。
+五份有效回答中，三份依次给出 `[0,4)`、`[1,5)`、`[2,6)`，其余两份为空。此时 q 为 3，三个区间同属一个簇，合计 3 票，簇权重为 1。两端区间的 IoU 为 1/3，中间区间与两端的 IoU 均为 3/5。全句赋权后，三个区间的精确权重依次为 0.304348、0.391304、0.304348。中间项以 `weighted_cluster` 胜出，精确票仍为 1。
 
 若三份不同正回答都包含 A，另有两份空回答，A 可以先锁定。其他达标簇若出现拆分合并冲突，自标注仍然未决。多次采样会另行选完整答案，空答可凭两票胜出。审计保留正转负和丢失的锁定项数量。
 
@@ -285,8 +291,8 @@ model.strict_schema=false（Qwen 配置均为 false，GPT-6 Luna 和 Sol 均为 
 
 | 文件                          | 内容                                                                                                                                                                         |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `selected/annotations.json` | `skill-annotation-record-v1` 格式的正式标注。`spans` 是按原句顺序排列的文本列表，不同位置的同名技能保留多次                                                              |
-| `selected/decisions.jsonl`  | 保留共识文件中的逐句决策，并补充版本、数据集标识、记录编号和来源摘要。候选区间与未解决家族可按 `idx` 查询聚合审计中的 `exact_labels` 和 `families` |
+| `selected/annotations.json` | 正式标注每条仅含 `dataset_id`、`record_id`、`source_sha256`、`idx`、`sentence`、`has_skill` 和 `spans`。`spans` 按原句顺序保留技能文本，不同位置的同名技能保留多次 |
+| `selected/decisions.jsonl`  | 保留共识文件中的逐句决策，并补充数据集标识、记录编号和来源摘要。候选区间与未解决家族可按 `idx` 查询聚合审计中的 `exact_labels` 和 `families` |
 | `selected/summary.json`     | 四类决策的句数、正式正负例数及正式正例的跨度总数                                                                                                                             |
 
 归档示例 `idx=1` 中，`patient-centred` 和 `inclusive` 各得 5 票，均以 `exact_vote` 接受。下面是正式标注中的主要字段。要查回字符位置和票数，可在完整决策中查找同一 `idx` 的 `accepted_span_details`。
@@ -304,15 +310,19 @@ model.strict_schema=false（Qwen 配置均为 false，GPT-6 Luna 和 Sol 均为 
 
 #### 运行结果验证
 
-主流程首次生成结果后，[validator.py](../code/self_annotator/validator.py) 自动执行以下检查。
+主流程发布结果前，[validator.py](../code/self_annotator/validator.py) 自动执行以下检查。
 
 1. 对照 `manifest.json` 中的文件摘要，核对采样解析结果、共识、不确定性审计、完整决策和正式标注的完整性。
 2. 核对决策数和正式标注数，检查每条决策的句子编号、数据集标识和数据来源。
 3. 根据共识重建完整决策，再从 `accepted` 和 `negative` 决策重建正式标注，逐条核对内容和顺序。
-4. 独立验证重新解析、复算共识并比对两份审计。在线运行核对位置日志和快照，派生运行核对只读来源与引用摘要。
+4. 独立运行 `validate()`、`validate_outputs()` 或 `repair_derived()` 时，从磁盘的 `parsed/samples.jsonl` 重新聚合一次，核对共识及两份审计。在线验证另查位置日志和快照，派生运行核对只读来源与引用摘要。
 
 验证通过时返回 `status=valid`，失败时报告具体原因。验证只检查文件完整性和数据一致性，不评价技能抽取的准确性。
 
 ## 离线重聚合和历史数据
 
-按[运行说明](../code/self_annotator/README.md#离线重聚合)选择同协议、已发布的在线运行，指定新的 Run ID。派生目录记录来源，不能用于在线续跑。[历史消融结果](self_annotator_weighted_ablation.md)只说明当时两批实验的差异。
+按[运行说明](../code/self_annotator/README.md#离线重聚合)选择通过校验且已发布的在线运行，指定新的 Run ID。派生目录以 `raw/source_reference.json` 引用来源，不能用于在线续跑。
+
+新建派生运行时，先用内存解析记录计算 JSONL 摘要，核对 `parsed/samples.jsonl` 的实际字节。每句只聚合一次。发布前用本次内存中的共识、聚合审计和不确定性审计核验落盘结果，并重建决策和正式标注进行比对。程序还校验发布清单、来源引用及源目录中的文件摘要。任何一项不符都不能发布。内存结果仅供本次发布核验使用。
+
+[历史消融结果](self_annotator_weighted_ablation.md)只说明当时两批实验的差异。

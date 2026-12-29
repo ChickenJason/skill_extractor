@@ -4,12 +4,12 @@
 
 ## 直接检索的输入与校验
 
-[排序协议](../code/common/provenance.py)为每条[评分规则](../code/demo_retrieval/ranking.py)指定唯一有效的版本与同分顺序。检索快照、基线读取和交互都按相同规则检查。使用 v2 集合评分的归档只能查阅，需重新检索才能参与新实验。
+[排序元数据](../code/common/provenance.py)为每条[评分规则](../code/demo_retrieval/ranking.py)指定唯一的同分顺序。检索快照、基线和交互都核对 `ranking_rule` 与 `tie_break` 是否对应。
 
-| 规则 | `ranking_version` | 分数相同时的排序 |
+| 规则 | `tie_break` | 分数相同时的排序 |
 | --- | --- | --- |
-| `exact_votes` | `skill-trf-ranking-v2` | 相似度降序，再按 `idx` 升序 |
-| `span_f1`、`span_jaccard` | `skill-trf-ranking-v3` | 有效票数降序、相似度降序，再按 `idx` 升序 |
+| `exact_votes` | `score_desc, similarity_desc, idx_asc` | 相似度降序，再按 `idx` 升序 |
+| `span_f1`、`span_jaccard` | `score_desc, valid_votes_desc, similarity_desc, idx_asc` | 有效票数降序、相似度降序，再按 `idx` 升序 |
 
 在项目根目录运行。创建快照和两个分支直接检索都需要显式指定以下三项。
 
@@ -21,7 +21,7 @@
 
 程序按两个 JSON 的文件名在 `output/context_embeddings/` 查找同名 PKL，也可用 `--demo-embeddings` 和 `--query-embeddings` 指定。向量键须覆盖各自数据集的全部编号且无多余项，向量维度须一致。PKL 不含原句，修改原文后应重新生成向量。参见[句子向量化](../README.md#句子向量化)。
 
-只让 `accepted` 和 `negative` 进入示例池。[输入校验](../code/demo_retrieval/core.py)要求同协议 `published` 清单，校验配置、输入、选中范围和原文、决策摘要及数据集身份。两种集合评分还校验实际读取的审计文件与 `audit_sha256` 一致，核对原始采样位置及跨度标签证据。指定其他路径也执行同样检查。
+只让 `accepted` 和 `negative` 进入示例池。[输入校验](../code/demo_retrieval/core.py)要求 `mode="self_annotation"` 且发布阶段为 `published`，核对 `config_sha256`、`aggregation_sha256`、输入、选中范围和原文、决策摘要及数据集身份。两种集合评分还校验实际读取的审计文件与 `audit_sha256` 一致，核对原始采样位置及跨度标签证据。`valid_votes`、`has_skill_votes`、`no_skill_votes` 及跨度的 `exact_votes` 都须为非负整数，票数必须与证据相符。指定其他路径也执行同样检查。
 
 ## 排序与伪标注
 
@@ -64,10 +64,12 @@ python .\code\trf_inference\preview.py --run-id trf-preview @shared `
 
 | 文件 | 复用时检查的内容 |
 | --- | --- |
-| `manifest.json` | 快照格式、运行类型、检索参数和向量维度 |
+| `manifest.json` | 运行类型、检索参数、来源、查询与示例数量、向量维度、文件摘要和快照身份 |
 | `records.json` | 完整查询集的数量、编号及原文，入选示例是否重复、包含自身或有非法伪标注 |
 | `selected_vectors.json` | 向量键与入选示例编号的并集一致，每个向量维度正确、数值有限且已归一化 |
 
 使用 `--retrieval-input` 时仍需提供 `--test-set`，不能混传示例集、决策、句向量或审计文件。省略的检索参数沿用快照值，显式传入冲突值会报错。程序先核对完整查询集，再应用 `--limit`。复用时直接沿用入选顺序，若要重新评分或更换示例，请新建快照。
 
-快照冻结查询、上游共识身份、排序版本、同分规则以及 `records.json`、`selected_vectors.json` 的内容摘要。替换任一文件或混入旧产物会被拒绝。直接检索和快照检索保留相同的自标注来源字段，基线将其写入 `settings.upstream`。新建、预览和续跑均检查来源，续跑复用冻结提示词。当前模板的文字变动仅影响新运行。
+快照清单顶层只允许 `mode`（值为 `retrieval`）、`annotation`、`queries_sha256`、`parameters`、`sources`、`query_count`、`eligible_examples`、`vector_dimension`、`same_dataset`、`contents`、`created_at` 和 `identity`。`parameters` 仅含 `neighbors`、`examples`、`ranking_rule`、`tie_break`。`contents` 绑定 `records.json` 与 `selected_vectors.json` 的文件摘要，`identity` 由除自身和 `created_at` 外的清单字段计算。
+
+替换任一文件或混入旧产物会被拒绝。直接检索和快照检索保留相同的自标注来源字段，基线将其写入 `settings.upstream`。新建、预览和续跑均检查来源，续跑复用冻结提示词。当前模板的文字变动仅影响新运行。

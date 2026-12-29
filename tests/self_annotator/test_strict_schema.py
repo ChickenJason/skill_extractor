@@ -48,15 +48,13 @@ from self_annotator.config import load_config
 
 
 def model_only(config):
-    return {k: v for k, v in config.items() if k not in ("aggregation", "consensus_schema")}
+    return {k: v for k, v in config.items() if k != "aggregation"}
 
 
 def config_fixture() -> dict:
     """A standalone fixture, independent of project configs, prompts, and datasets."""
     return {
-        "schema_version": 1,
         "module": "self_annotator",
-        "annotation_schema": "skill-inline-span-v1",
         **load_consensus_config(),
         "prompt": {"template": "template.txt"},
         "provider": {

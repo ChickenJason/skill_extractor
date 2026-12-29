@@ -1,11 +1,11 @@
 """Equal-weight existence and exact votes precede any boundary weighting."""
 
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import combinations, pairwise
 from math import ceil
 from typing import Sequence
 
-from .boundaries import resolve_boundary, screen_families
+from .boundaries import audit_neighbors, resolve_boundary, screen_families
 from .config import _Rules, prepare_aggregation
 from .intervals import positive_overlap
 from .sample_weighting import compute_sample_weights, displayed
@@ -76,18 +76,21 @@ def aggregate_consensus(*, idx: int, sentence: str, samples: Sequence[Sample],
     for label in labels:
         exact = label["exact_votes"] >= q
         if include_audit:
-            audit["exact_labels"].append({**label, "is_candidate": exact, "is_accepted": exact})
+            audit["exact_labels"].append({**label, "is_accepted": exact})
         if exact:
             continue
-        covered = [s["label_id"] for s in locked if positive_overlap(s, label)]
-        if not covered:
-            residual.append(label)
-        elif include_audit:
-            audit["explained_variants"].append(
-                {"label_id": label["label_id"], "explained_by_label_ids": covered})
+        if include_audit:
+            covered = [s["label_id"] for s in locked if positive_overlap(s, label)]
+            if covered:
+                audit["explained_variants"].append(
+                    {"label_id": label["label_id"], "explained_by_label_ids": covered})
+                continue
+        elif any(positive_overlap(s, label) for s in locked):
+            continue
+        residual.append(label)
 
     accepted = [_detail(s, "exact_vote") for s in locked]
-    families = screen_families(idx, residual, q, params)
+    families = screen_families(idx, residual, q, params, include_audit=include_audit)
     pending = [f for f in families if f["outcome"] == "pending"]
     if pending:
         skip = None
@@ -98,9 +101,12 @@ def aggregate_consensus(*, idx: int, sentence: str, samples: Sequence[Sample],
                 "positive_sample_indexes": sorted(positive),
                 "weights": {str(i): displayed(weights[i]) for i in sorted(weights)}, **evidence,
             }
-        by_id = {s["label_id"]: s for s in residual}
+        by_id = {s["label_id"]: s for s in residual} if include_audit else None
         for family in pending:
-            winner = resolve_boundary(family, by_id, weights, params["min_weighted_support"])
+            winner = resolve_boundary(family, by_id, weights, params["min_weighted_support"],
+                                      include_audit=include_audit)
+            if include_audit:
+                audit_neighbors(family, by_id, weights, params["cluster_iou"])
             if winner:
                 accepted.append(_detail(winner, "weighted_cluster"))
     elif not residual:
@@ -111,10 +117,13 @@ def aggregate_consensus(*, idx: int, sentence: str, samples: Sequence[Sample],
         skip = "no_resolvable_family"
 
     accepted.sort(key=lambda s: (s["start"], s["end"]))
-    conflicts = [[a["label_id"], b["label_id"]] for a, b in combinations(accepted, 2)
-                 if positive_overlap(a, b)]
     if include_audit:
+        conflicts = [[a["label_id"], b["label_id"]] for a, b in combinations(accepted, 2)
+                     if positive_overlap(a, b)]
         audit.update(families=families, accepted_span_conflicts=conflicts)
+    else:
+        # Sorted intervals overlap if and only if an adjacent pair overlaps.
+        conflicts = any(positive_overlap(a, b) for a, b in pairwise(accepted))
     reasons = sorted({f["reason"] for f in families if "reason" in f})
     if conflicts:
         reasons.append("accepted_span_conflict")

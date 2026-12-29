@@ -46,11 +46,7 @@ def validate_frozen_task(record):
     require(sep and (limit in task if expected else '{"helpfulness":[]}' in task),
             "Incompatible Stage 2 output check")
     task, sep, _ = record["prompts"]["stage3"].rpartition("\nTarget sentence: ")
-    # Examples can legitimately quote text that looks like a rating placeholder.
-    instructions = "\n".join(line for line in task.splitlines()
-                             if not line.startswith(("Positive format: ", "Negative format: ")))
-    require(sep and "annotated_sentence" in instructions
-            and all(slot not in instructions for slot in ("<score from Stage 2>", "<reason from Stage 2>")),
+    require(sep and "annotated_sentence" in task,
             "Incompatible Stage 3 task")
 
 

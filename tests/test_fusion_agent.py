@@ -15,10 +15,7 @@ CODE_ROOT = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from tests.run_fixtures import header, inference_source, publish_results
-from common.provenance import PROMPT_SCHEMA
-from common.skill_spans import PARSER_VERSION
-from common.run_contract import RUN_SCHEMA
+from tests.run_fixtures import header, inference_source, publish_results, with_extra_field
 from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
 from fusion_agent import runner
 
@@ -101,6 +98,10 @@ class FusionTests(unittest.TestCase):
             "sources": {branch: {"path": "unavailable/baseline"}},
             "provider": {"resolved": "qwen"},
         }
+        if mode == "self_reflection":
+            manifest["settings"].update(variant=mode, scope="all", limit=None, reflection_rounds=1,
+                                        reflection_workspace="latest")
+        atomic_write_json(root / "input_snapshot.json", {"records": []})
         atomic_write_json(root / "manifest.json", manifest)
         self.write_predictions(root / (mode + "_all"), values)
         if mode == "multi_sample":
@@ -114,9 +115,11 @@ class FusionTests(unittest.TestCase):
         branches = {"trf": trf, "helpfulness": helpfulness}
         atomic_write_json(root / "manifest.json", {
             **header("bidirectional"), "run_id": root.name, "provider": {"resolved": "openai"},
-            "sources": {b: {"path": f"unavailable/{b}", "prompt_schema": PROMPT_SCHEMA[b]} for b in branches},
-            "settings": {"branches": {b: self.settings(f"{b}_both") for b in branches}},
+            "sources": {b: {"path": f"unavailable/{b}", "run_id": b} for b in branches},
+            "settings": {"interaction_rounds": 1, "limit": None,
+                         "branches": {b: self.settings(f"{b}_both") for b in branches}},
         })
+        atomic_write_json(root / "input_snapshot.json", {"records": []})
         for branch, values in branches.items():
             self.write_predictions(root / branch, values)
             (root / branch / "statuses.jsonl").unlink()
@@ -143,9 +146,9 @@ class FusionTests(unittest.TestCase):
         record, = self.preview_records()
         root = self.root.parent / ".previews/one"
         manifest = load_json(root / "manifest.json")
-        self.assertEqual(manifest["schema_version"], RUN_SCHEMA)
+        self.assertTrue({"schema_version", "parser_version"}.isdisjoint(manifest))
         self.assertTrue({"template_sha256", "prompts_sha256"}.isdisjoint(manifest))
-        self.assertEqual(load_json(root / "input_snapshot.json")["schema_version"], RUN_SCHEMA)
+        self.assertEqual(set(load_json(root / "input_snapshot.json")), {"records"})
         self.assertEqual(set(manifest["sources"]), set(self.paths))
         self.assertEqual(record["source_statuses"], {"trf": "complete", "helpfulness": "complete"})
         self.assertEqual(set(record), {"idx", "sentence", "predictions", "source_statuses"})
@@ -175,7 +178,10 @@ class FusionTests(unittest.TestCase):
                 for branch, mode in (("trf", trf), ("helpfulness", helpfulness)):
                     source = manifest["sources"][branch]
                     self.assertEqual(source["mode"], mode)
-                    self.assertEqual(source["prompt_schema"], PROMPT_SCHEMA[branch])
+                    fields = {"mode", "path", "run_id"}
+                    if mode == "multi_sample":
+                        fields.update({"settings", "config_sha256", "input_sha256", "results_sha256"})
+                    self.assertEqual(set(source), fields)
                     self.assertEqual(source["path"], str(roots[branch][mode].resolve()))
                     self.assertEqual(source["run_id"], roots[branch][mode].name)
                     self.assertNotIn("sampling_version", source)
@@ -351,6 +357,34 @@ class FusionTests(unittest.TestCase):
         self.factory.assert_not_called()
         self.credentials.assert_not_called()
 
+    def test_sampling_source_and_frozen_copy_reject_retired_consensus_field(self):
+        from common.run_contract import checkpoint_identity
+
+        source = self.enhanced("trf", "multi_sample", [None])
+        self.configure("trf", source)
+        path = source / "manifest.json"
+        original = load_json(path)
+        invalid = load_json(path)
+        invalid["settings"]["consensus_schema"] = "skill-span-exact-first-v2"
+        invalid["config_sha256"] = checkpoint_identity(invalid)
+        atomic_write_json(path, invalid)
+        with self.assertRaisesRegex(ValueError, "consensus_schema"):
+            self.run_agent()
+        self.credentials.assert_not_called()
+        self.assertFalse(self.root.exists())
+        atomic_write_json(path, original)
+        self.run_agent()
+        path = self.root / "manifest.json"
+        frozen = load_json(path)
+        self.assertNotIn("consensus_schema", frozen["sources"]["trf"]["settings"])
+        frozen["sources"]["trf"]["settings"]["consensus_schema"] = "skill-span-exact-first-v2"
+        frozen["config_sha256"] = checkpoint_identity(frozen)
+        atomic_write_json(path, frozen)
+        self.credentials.reset_mock()
+        with self.assertRaisesRegex(ValueError, "consensus_schema"):
+            self.run_agent("--resume")
+        self.credentials.assert_not_called()
+
     def test_t30_resume_verifies_sampling_evidence_without_parents(self):
         from common.run_contract import checkpoint_identity
         source = self.enhanced("trf", "multi_sample", [None])
@@ -361,10 +395,10 @@ class FusionTests(unittest.TestCase):
         self.assertEqual(self.client.chat.call_count, 1)
         self.credentials.reset_mock()
         manifest = load_json(self.root/"manifest.json")
-        del manifest["sources"]["trf"]["voting_version"]
+        manifest["sources"]["trf"]["voting_version"] = "obsolete"
         manifest["config_sha256"] = checkpoint_identity(manifest)
         atomic_write_json(self.root/"manifest.json", manifest)
-        with self.assertRaisesRegex(ValueError, "frozen sampling"):
+        with self.assertRaisesRegex(ValueError, "voting_version"):
             self.run_agent("--resume")
         self.credentials.assert_not_called()
 
@@ -515,22 +549,35 @@ class FusionTests(unittest.TestCase):
         self.assertEqual(self.client.chat.call_args.args[0], prompts[0]["messages"])
         self.assertEqual(read_jsonl(path), prompts)
 
-    def test_resume_rejects_retired_metadata_and_unmarked_sources(self):
+    def test_resume_rejects_extra_manifest_and_snapshot_fields_after_rehashing(self):
+        from common.io_utils import sha256_json
+        from common.run_contract import checkpoint_identity
+
         self.client.chat.side_effect = [RuntimeError("retry"), response()]
         self.run_agent()
         path = self.root / "manifest.json"
         original = load_json(path)
         self.credentials.reset_mock()
-        for field in ("prompts_sha256", "template_sha256", "prompt_schema"):
-            manifest = deepcopy(original)
-            if field == "prompt_schema":
-                manifest["sources"]["trf"].pop(field)
-            else:
-                manifest[field] = "b" * 64
+        for layer, field in [
+            ((), "prompts_sha256"), ((), "template_sha256"), ((), "future"), (("settings",), "parser_version"),
+            (("settings",), "future"), (("sources", "trf"), "prompt_schema"), (("sources", "helpfulness"), "future"),
+        ]:
+            manifest = with_extra_field(original, layer, field, "b" * 64)
             atomic_write_json(path, manifest)
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "Incompatible fusion"):
+            with self.subTest(field=field, layer=layer), self.assertRaisesRegex(ValueError, field):
                 self.run_agent("--resume")
             self.assertEqual(load_json(path), manifest)
+        snapshot_path = self.root / "input_snapshot.json"
+        snapshot = load_json(snapshot_path)
+        self.assertEqual(set(snapshot), {"records"})
+        for field in ("schema_version", "future"):
+            damaged = {**snapshot, field: 1}
+            manifest = {**original, "input_sha256": sha256_json(damaged)}
+            manifest["config_sha256"] = checkpoint_identity(manifest)
+            atomic_write_json(path, manifest)
+            atomic_write_json(snapshot_path, damaged)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "fusion snapshot fields"):
+                self.run_agent("--resume")
         self.credentials.assert_not_called()
         self.client.chat.assert_called_once()
 
@@ -761,7 +808,7 @@ class FusionTests(unittest.TestCase):
     def test_obsolete_resume_rejected_before_any_request(self):
         self.run_agent()
         manifest = self.root / "manifest.json"
-        for version in range(1, RUN_SCHEMA):
+        for version in range(1, 7):
             atomic_write_json(manifest, {**load_json(manifest), "schema_version": version})
             with self.subTest(version=version), self.assertRaisesRegex(ValueError, "Incompatible fusion run"):
                 self.run_agent("--resume")

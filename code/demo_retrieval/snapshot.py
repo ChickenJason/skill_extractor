@@ -6,7 +6,6 @@ import math
 from pathlib import Path
 from typing import Any
 
-from common.run_contract import RUN_SCHEMA
 from common.provenance import check_origin
 from common.io_utils import sha256_file, sha256_json, require
 from common.io_utils import atomic_write_json, load_json, utc_now
@@ -56,8 +55,7 @@ def save_snapshot(
     stable_manifest = {
         "annotation": inputs["annotation"], "queries_sha256": sha256_json(inputs["queries"]),
 
-        "schema_version": RUN_SCHEMA, "mode": "retrieval",
-        "ranking_version": metadata["ranking_version"],
+        "mode": "retrieval",
         "parameters": {**params, "tie_break": metadata["tie_break"]},
         "sources": {key: str(path.resolve()) for key, path in sorted(sources.items())},
         "query_count": len(inputs["queries"]),
@@ -100,18 +98,21 @@ def load_snapshot(
     if not all((root / name).is_file() for name in FILES):
         raise FileNotFoundError(f"Retrieval snapshot is missing required files: {root}")
     manifest = load_json(root / "manifest.json")
-    if (not isinstance(manifest, dict) or manifest.get("schema_version") != RUN_SCHEMA
-            or manifest.get("mode") != "retrieval"):
-        raise ValueError("Unsupported retrieval snapshot schema version or mode")
+    require(isinstance(manifest, dict) and manifest.get("mode") == "retrieval",
+            "Unsupported retrieval snapshot mode")
+    require(set(manifest) == {
+        "mode", "annotation", "queries_sha256", "parameters", "sources",
+        "query_count", "eligible_examples", "vector_dimension", "same_dataset",
+        "contents", "created_at", "identity",
+    }, "Invalid retrieval snapshot manifest fields")
     saved = manifest.get("parameters")
-    if not isinstance(saved, dict):
+    if not isinstance(saved, dict) or set(saved) != {"neighbors", "examples", "ranking_rule", "tie_break"}:
         raise ValueError("Retrieval snapshot has invalid ranking parameters")
     params = effective_parameters(neighbors=neighbors, examples=examples,
                                   ranking_rule=ranking_rule, saved=saved)
     metadata = ranking_metadata(params["ranking_rule"])
     check_origin(manifest.get("annotation"))
-    require(manifest.get("ranking_version") == metadata["ranking_version"]
-            and saved.get("tie_break") == metadata["tie_break"], "Invalid retrieval ranking version or order")
+    require(saved.get("tie_break") == metadata["tie_break"], "Invalid retrieval ranking order")
     require(manifest.get("contents") == {name: sha256_file(root / name) for name in FILES[1:]},
             "Retrieval snapshot contents differ")
     queries = load_sentences(test_set)

@@ -11,7 +11,9 @@ from self_annotator.records import annotation_source, check_artifact
 from self_annotator.consensus import annotation_sample
 from common.consensus import aggregate_consensus, canonical_prediction
 from common.consensus.config import consensus_scope
-from common.io_utils import load_json, read_jsonl, require
+from common.io_utils import (
+    SentenceRecordErrors, load_json, read_jsonl, require, validate_sentence_records,
+)
 from demo_retrieval.ranking import RANKING_RULES, load_span_scores, rank_examples, score_decision
 
 
@@ -22,22 +24,16 @@ CLOSE_TAG = "</skill>"
 
 def load_sentences(path: Path) -> list[dict[str, Any]]:
     """Discard source fields other than idx and sentence, including gold labels."""
-    value = load_json(path)
-    if not isinstance(value, list):
-        raise TypeError(f"Sentence dataset must be a JSON array: {path}")
-    records: list[dict[str, Any]] = []
-    seen: set[int] = set()
-    for position, item in enumerate(value):
-        if not isinstance(item, dict):
-            raise TypeError(f"Sentence record {position} must be an object")
-        idx, sentence = item.get("idx"), item.get("sentence")
-        if type(idx) is not int or idx in seen:
-            raise ValueError(f"Sentence record {position} has invalid or duplicate idx: {idx!r}")
-        if not isinstance(sentence, str) or not sentence.strip():
-            raise ValueError(f"Sentence record {position} needs non-empty sentence")
-        seen.add(idx)
-        records.append({"idx": idx, "sentence": sentence})
-    return sorted(records, key=lambda item: item["idx"])
+    invalid_idx = "Sentence record {position} has invalid or duplicate idx: {idx!r}"
+    return validate_sentence_records(
+        load_json(path), sort_by_idx=True,
+        errors=SentenceRecordErrors(
+            root=f"Sentence dataset must be a JSON array: {path}",
+            item="Sentence record {position} must be an object", missing=None,
+            invalid_idx=invalid_idx, idx_error=ValueError, duplicate=invalid_idx,
+            sentence="Sentence record {position} needs non-empty sentence",
+        ),
+    )
 
 
 def normalize_vector(value: Any, *, name: str, dimension: int | None) -> Vector:

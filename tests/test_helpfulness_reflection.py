@@ -1,27 +1,36 @@
 """Offline Helpfulness reflection, frozen dialogue and exact-stage recovery."""
 
-from copy import deepcopy
 import json
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from copy import deepcopy
+from pathlib import Path
 
 import pytest
-
-from tests.run_fixtures import publish_results
-from common.initial_assessment import consensus_answer
-
-from tests.test_helpfulness_sampling import (
-    setup as sampling_setup, save_source, change_json, POSITIVE, EMPTY, PROJECT_ROOT,
-)
-from tests.test_trf_interaction import (
-    rendered_reflection_stage, workspace_stage3_reply, remember_workspace_stage3, track_reflection_calls,
-)
 from common import checkpoint_log
-from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
-from helpfulness_inference.core import build_stage3_prompt
-from helpfulness_interaction import runner, reflection, reflection_runner
+from common.initial_assessment import consensus_answer
+from common.io_utils import (
+    atomic_write_json,
+    atomic_write_jsonl,
+    load_json,
+    read_jsonl,
+    sha256_json,
+)
+from common.run_contract import bind_checkpoint, inference_inputs
+from helpfulness_interaction import reflection, reflection_runner, runner
+
+from tests import test_helpfulness_sampling
+from tests.run_fixtures import publish_results
+from tests.test_helpfulness_sampling import EMPTY, POSITIVE, PROJECT_ROOT, change_json, save_source
+from tests.test_trf_interaction import (
+    remember_workspace_stage3,
+    rendered_reflection_stage,
+    track_reflection_calls,
+    workspace_stage3_reply,
+)
+
+sampling_setup = test_helpfulness_sampling.setup
 
 
 def add_conversations(source):
@@ -32,9 +41,7 @@ def add_conversations(source):
             {"example_id": item["example_id"], "score": 1, "reason": "Baseline reason."}
             for item in record["example_id_map"]
         ]}
-        actual = {**record["prompts"], "stage1": record["prompts"]["stage1"] + f"\nSource idx={record['idx']}",
-                  "stage3": build_stage3_prompt(record)}
-        prompts.append({"idx": record["idx"], "prompts": actual})
+        prompts.append({"idx": record["idx"], "prompts": record["prompts"]})
         processes.append({
             "idx": record["idx"], "retrieval": deepcopy(record["retrieval"]),
             "responses": {"stage1": consensus_answer(record), "stage2": {"content": json.dumps(ratings)},
@@ -335,9 +342,9 @@ def test_resume_rejects_obsolete_or_partial_reflection_files(setup, monkeypatch,
 @pytest.mark.parametrize("schema", [None, 1])
 def test_new_reflection_rejects_obsolete_source_layout(setup, schema):
     project, source = setup
-    change_json(source / "manifest.json", lambda m: m.pop("schema_version") if schema is None
+    change_json(source / "manifest.json", lambda m: m.pop("vector_dimension") if schema is None
                 else m.update(schema_version=schema))
-    with pytest.raises(ValueError, match="new run-id"):
+    with pytest.raises(ValueError, match="vector_dimension" if schema is None else "schema_version"):
         runner.run(args(source), preview=True)
     assert not (project / "output/helpfulness_interaction/.previews/reflection").exists()
 
@@ -347,7 +354,7 @@ def test_only_required_parsing_and_no_replay_parsing(setup, monkeypatch):
     monkeypatch.setattr("common.inference_conversation.parse_adjudication", lambda *a: pytest.fail("Stage 1 parse"))
     counts = track_reflection_calls(monkeypatch, reflection, "parse_stage2")
     runner.run(args(source, "--reflection-rounds", "3"), client_factory=lambda **_: ReflectionClient())
-    expected = dict(stage2=4, saved_stage3=1, stage3=3, messages=6)
+    expected = {"stage2": 4, "saved_stage3": 1, "stage3": 3, "messages": 6}
     assert counts == expected
     monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Offline"))
     assert not runner.run(resume_args())["has_errors"]
@@ -413,6 +420,7 @@ def test_incomplete_sources_are_skipped_without_loading_their_conversations(setu
             atomic_write_jsonl(source / name, [r for r in read_jsonl(source / name) if r["idx"] not in invalid])
     publish_results(source)
     if all_invalid:
+        (source / "prompts/records.json").unlink()
         monkeypatch.setattr(reflection_runner, "require_credentials", lambda *_args, **_kwargs: pytest.fail("Nothing to reflect"))
     result = runner.run(args(source, "--limit", "2", *workspace), client_factory=lambda **_: ReflectionClient())
     assert not result["has_errors"]
@@ -423,7 +431,6 @@ def test_incomplete_sources_are_skipped_without_loading_their_conversations(setu
 
 def test_source_pseudo_spans_are_not_reaudited(setup):
     _, source = setup
-    (source / "prompts/records.json").unlink()  # Reflection uses actual prompts, not preview templates.
     rows = read_jsonl(source / "process.jsonl")
     for row in rows:
         for demo in row["retrieval"]["demonstrations"]:
@@ -437,14 +444,14 @@ def test_source_pseudo_spans_are_not_reaudited(setup):
     assert not result["has_errors"]
 
 
-@pytest.mark.parametrize("key", ["mode", "branch", "provider", "parser_version"])
+@pytest.mark.parametrize("key", ["mode", "branch", "provider", "input_sha256"])
 def test_incomplete_source_is_rejected_by_both_modes(setup, key):
     _, source = setup
     change_json(source / "manifest.json", lambda m: m.pop(key))
     for options in [args(source), runner.parse_args([
         "--run-id", "sampling", "--helpfulness-run", str(source), "--limit", "1",
     ])]:
-        with pytest.raises(ValueError, match="new run-id"):
+        with pytest.raises(ValueError, match="new run-id" if key in ("mode", "branch") else key):
             runner.run(options, preview=True)
 
 
@@ -580,7 +587,7 @@ def test_powershell_forwards_reflection_zero_and_resume(setup, tmp_path):
     for flags in (["-Variant", "self_reflection", "-HelpfulnessRun", str(source),
                    "-ReflectionRounds", "0", "-Workers", "4", "-ReflectionWorkspace", "revision_focus"],
                   ["-Resume", "-Workers", "2"]):
-        result = subprocess.run(base + flags, capture_output=True, text=True)
+        result = subprocess.run(base + flags, capture_output=True, text=True, check=False)
         assert result.returncode == 0, result.stderr
         parsed = runner.parse_args(json.loads(output.read_text(encoding="utf-8-sig"))[1:])
         if "-Resume" in flags:
@@ -589,19 +596,78 @@ def test_powershell_forwards_reflection_zero_and_resume(setup, tmp_path):
             assert parsed.variant == "self_reflection" and parsed.reflection_rounds == 0
             assert parsed.workers == 4 and parsed.reflection_workspace == "revision_focus"
     for conflict in (["-Variant", "multi_sample", "-Resume"], ["-ReaggregateFrom", "samples"]):
-        result = subprocess.run(base + conflict + ["-ReflectionWorkspace", "latest"], capture_output=True)
+        result = subprocess.run(base + conflict + ["-ReflectionWorkspace", "latest"],
+                                capture_output=True, check=False)
         assert result.returncode != 0 and b"ReflectionWorkspace" in result.stderr
 
 
 def test_preview_reads_changed_published_prompt(setup):
     _, source = setup
-    path = source / "prompts.jsonl"
-    rows = read_jsonl(path)
+    path = source / "prompts/records.json"
+    rows = load_json(path)
     next(r for r in rows if r["idx"] == 1)["prompts"]["stage3"] += "modified"
-    atomic_write_jsonl(path, rows)
+    atomic_write_json(path, rows)
     result = runner.run(args(source), preview=True)
     record = load_json(group(result).parent / "input_snapshot.json")["records"][0]
     assert record["history"][-2]["content"].endswith("modified")
+
+
+def test_preview_applies_verified_query_update(setup):
+    _, source = setup
+    path = source / "prompts/records.json"
+    rows = load_json(path)
+    row = next(r for r in rows if r["idx"] == 1)
+    decision = row["query_decision"]
+    row["query_decision"] = {"status": "abstained", "spans": []}
+    row["prompts"]["stage1"] = "Awaiting annotation"
+    atomic_write_json(path, rows)
+    change_json(source / "manifest.json", lambda m: m.update(input_sha256=sha256_json(inference_inputs(rows))))
+    publish_results(source)
+    manifest = load_json(source / "manifest.json")
+    update = {"idx": 1, "sentence": row["sentence"], "decision": decision, "valid_votes": 5,
+              "origin": "repair", "stage1": "Updated consensus"}
+    manifest["query_updates"] = {"1": bind_checkpoint(update, manifest["config_sha256"], "query_update")}
+    atomic_write_json(source / "manifest.json", manifest)
+    (source / "prompts.jsonl").unlink()
+    result = runner.run(args(source), preview=True)
+    record = load_json(group(result).parent / "input_snapshot.json")["records"][0]
+    assert record["history"][0]["content"] == "Updated consensus\n\n" + row["prompts"]["stage2"]
+
+
+@pytest.mark.parametrize("field", ["sentence", "retrieval"])
+def test_preview_rejects_changed_baseline_inputs(setup, field):
+    project, source = setup
+    path = source / "prompts/records.json"
+    rows = load_json(path)
+    row = next(r for r in rows if r["idx"] == 1)
+    if field == "sentence":
+        row["sentence"] += "modified"
+    else:
+        row["retrieval"]["demonstrations"].clear()
+    atomic_write_json(path, rows)
+    with pytest.raises(ValueError, match="Baseline queries or retrieval evidence changed"):
+        runner.run(args(source), preview=True)
+    assert not (project / "output/helpfulness_interaction/.previews/reflection").exists()
+
+
+def test_prompt_sentence_must_match_published_prediction(setup):
+    _, source = setup
+    path = source / "predictions.jsonl"
+    rows = read_jsonl(path)
+    next(r for r in rows if r["idx"] == 1)["sentence"] = "Use Python ."
+    atomic_write_jsonl(path, rows)
+    publish_results(source)
+    with pytest.raises(ValueError, match="Helpfulness prompt sentence differs idx=1"):
+        runner.run(args(source), preview=True)
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_prepare_rejects_nonpositive_limit(setup, limit):
+    project, source = setup
+    options = args(source)
+    options.limit = limit
+    with pytest.raises(ValueError, match="--limit must be positive"):
+        reflection_runner.prepare(options, project, preview=True)
 
 
 def test_reflection_workspace_rejects_extra_stage3_fields():
@@ -625,3 +691,43 @@ def test_changed_rating_key_order_allows_pending_reflection(setup, monkeypatch):
     assert len(retry.messages) == 1
     assert retry.messages[0][-1] == api.messages[-1][-1]
     assert (root / "input_snapshot.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("workspace", ["latest", "revision_focus"])
+def test_resume_and_fusion_check_the_same_frozen_workspace(setup, workspace):
+    from common import revision_prompts
+    from common.run_contract import checkpoint_identity, revision_config
+    from fusion_agent import sources as fusion
+
+    from tests.test_trf_interaction import source_fixture
+
+    project, source = setup
+    opts = args(source, "--reflection-workspace", workspace, "--reflection-rounds", "1")
+    root = group(runner.run(opts, client_factory=lambda **_: ReflectionClient())).parent
+    path, frozen_path = root / "manifest.json", root / "input_snapshot.json"
+    original, snapshot = load_json(path), load_json(frozen_path)
+    pair = project / "pair.json"
+    atomic_write_json(pair, {"trf": str(source_fixture(project / "parents")["trf"]), "helpfulness": str(root)})
+    assert fusion.freeze_sources(project, pair, limit=1)[0]["records"]
+
+    def rejected(message):
+        with pytest.raises(ValueError, match=message):
+            runner.run(resume_args(), client_factory=lambda **_: pytest.fail("unexpected client"))
+        with pytest.raises(ValueError, match=message):
+            fusion.freeze_sources(project, pair)
+
+    for field in ("reflection_workspace", "revision_memory"):
+        damaged = deepcopy(original)
+        if field in damaged["settings"]:
+            del damaged["settings"][field]
+        else:
+            damaged["settings"][field] = revision_config()
+        damaged["config_sha256"] = checkpoint_identity(damaged)
+        atomic_write_json(path, damaged)
+        rejected("revision_memory" if workspace == "latest" and field == "revision_memory" else "reflection workspace")
+    atomic_write_json(path, original)
+    pack = revision_prompts.freeze_revision_pack()
+    if workspace == "revision_focus":
+        pack["version"] = 1
+    atomic_write_json(frozen_path, {**snapshot, "revision_prompt_pack": pack})
+    rejected("revision prompt pack")

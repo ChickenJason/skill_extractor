@@ -18,7 +18,7 @@ if str(CODE_ROOT) not in sys.path:
 from common.checkpoint_log import CheckpointLog  # noqa: E402
 from common.concurrent_executor import Performance  # noqa: E402
 from common.run_contract import (  # noqa: E402
-    RUN_SCHEMA, check_identity, checkpoint_identity, publish_result, require_run, track_progress,
+    check_identity, checkpoint_identity, publish_result, require_run, track_progress,
 )
 from common.io_utils import (  # noqa: E402
     atomic_write_json, atomic_write_jsonl, indexed, load_json, redact_secrets, require,
@@ -28,8 +28,10 @@ from common.qwen_runtime import (  # noqa: E402
     apply_resolved_provider, check_resume_request, inherited_request, create_client, require_credentials,
     validate_settings,
 )
-from common.reflection_render import USAGE_FIELDS, empty_usage, normalized_usage  # noqa: E402
-from common.skill_spans import PARSER_VERSION, parse_stage3_with_annotation  # noqa: E402
+from common.reflection_render import (
+    accumulate_usage, empty_usage, empty_usage_summary, normalized_usage,
+)
+from common.skill_spans import parse_stage3_with_annotation  # noqa: E402
 from fusion_agent import checkpoints  # noqa: E402
 from fusion_agent.aggregation import has_prediction  # noqa: E402
 from fusion_agent.executor import execute_fusion  # noqa: E402
@@ -80,8 +82,7 @@ def _new_run(root, args, preview):
     records = snapshot["records"]
     prompts = _render_prompts(records)
     manifest = {
-        "schema_version": RUN_SCHEMA, "mode": "fusion", "run_id": args.run_id,
-        "parser_version": PARSER_VERSION,
+        "mode": "fusion", "run_id": args.run_id,
         "sources_config": str(config), "sources": sources, "settings": settings,
         "input_sha256": sha256_json(snapshot),
         "created_at": utc_now(), "status": "preview" if preview else "prepared",
@@ -106,15 +107,13 @@ def _resume(root, args):
             "Incompatible fusion run. Use a new run-id.")
     check_identity(manifest)
     settings = manifest["settings"]
-    validate_settings(settings)
     if args.sources_config:
         config = resolve_project_path(PROJECT_ROOT, args.sources_config).resolve()
         require(config == Path(manifest["sources_config"]), "Resume source path conflicts")
     check_resume_request(args, settings, "temperature")
     snapshot = load_json(root / "input_snapshot.json")
+    require(isinstance(snapshot, dict) and set(snapshot) == {"records"}, "Invalid fusion snapshot fields")
     require(sha256_json(snapshot) == manifest["input_sha256"], "Frozen inputs changed")
-    require(snapshot.get("schema_version") == RUN_SCHEMA,
-            "Incompatible fusion snapshot. Use a new run-id.")
     records = snapshot["records"]
     by_idx = indexed(records, "Frozen inputs")
     from fusion_agent.sources import check_frozen_sampling
@@ -133,19 +132,10 @@ def _resume(root, args):
     return manifest, records, prompts, states
 
 
-def _add_usage(summary, usage):
-    summary["calls"] += 1
-    for key in USAGE_FIELDS:
-        summary[key] += usage[key]
-    prompt, cached = summary["prompt_tokens"], summary["cached_tokens"]
-    summary["uncached_tokens"] = prompt - cached
-    summary["cache_hit_rate"] = cached / prompt if prompt else None
-
-
 def _write_outputs(root, manifest, records, states, *, finished=False):
     """Repair all derived files from saved attempts, including after an interrupted write."""
     predictions, statuses, usage = [], [], []
-    total = {"calls": 0, **empty_usage(), "uncached_tokens": 0, "cache_hit_rate": None}
+    total = empty_usage_summary()
     for record in records:
         idx = record["idx"]
         state = states[idx]
@@ -158,7 +148,7 @@ def _write_outputs(root, manifest, records, states, *, finished=False):
         for number, attempt in enumerate(attempts, 1):
             usage.append({"idx": idx, "attempt": number, "status": attempt["status"],
                           "usage": attempt["usage"]})
-            _add_usage(total, attempt["usage"])
+            accumulate_usage(total, attempt["usage"])
     positions = (2 * len(s["attempts"]) + int(s["status"] == "complete") for s in states.values())
     track_progress(manifest, "fusion", positions, restoring=True)
     manifest["usage_summary"] = total
@@ -230,7 +220,7 @@ def _execute(root, manifest, records, prompts, states, pending, *, workers, clie
         if not counts[previous]:
             del counts[previous]
         counts[state["status"]] = counts.get(state["status"], 0) + 1
-        _add_usage(manifest["usage_summary"], attempt["usage"])
+        accumulate_usage(manifest["usage_summary"], attempt["usage"])
         if perf_counter() >= next_refresh:
             refresh()
             next_refresh = perf_counter() + REFRESH_SECONDS

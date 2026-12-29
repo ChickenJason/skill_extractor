@@ -2,15 +2,17 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT / "code") not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT / "code"))
+if str(CODE_ROOT := Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(CODE_ROOT))
 
-from helpfulness_interaction import sampling_runner  # noqa: E402
-from common.io_utils import load_json, require, validate_run_id  # noqa: E402
+from common.io_utils import load_json, require, validate_run_id
+
+from helpfulness_interaction import sampling_runner
+
+PROJECT_ROOT = CODE_ROOT.parent
 
 
 def mode_option_error(args, variant):
@@ -101,11 +103,13 @@ def run(args, *, client_factory=None, progress=None, preview=False):
 def main(argv=None, *, preview=False):
     try:
         args = parse_args(argv)
-        progress = None if args.no_progress else lambda message: print(message, file=sys.stderr)
+        progress = None if args.no_progress else lambda text: print(
+            f"[Helpfulness interaction] {text}", file=sys.stderr, flush=True,
+        )
         result = run(args, progress=progress, preview=preview)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return int(not preview and result["has_errors"])
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - Report CLI failures with a nonzero exit code.
         print(f"Helpfulness interaction failed: {error}", file=sys.stderr)
         return 1
 
