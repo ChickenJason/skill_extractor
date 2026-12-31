@@ -48,12 +48,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def _file_stamps(paths: SelfAnnotationRunPaths) -> dict:
     """Identify cached projections and verify the source log even after a same-size replacement."""
     stamps = {}
-    for name in ("raw/responses.jsonl", "raw/sample_attempts.jsonl", "selected/summary.json",
-                 *ARTIFACTS.values()):
+    for name in ("raw/responses.jsonl", "raw/sample_attempts.jsonl", "selected/summary.json", *ARTIFACTS):
         path = paths.root / name
         if path.is_file():
             stamps[name] = sha256_file(path)
     return stamps
+
+
+def _expected_stamps(manifest):
+    return {
+        **manifest["results_sha256"],
+        "raw/responses.jsonl": manifest["raw_sha256"],
+        "raw/sample_attempts.jsonl": manifest["attempts_sha256"],
+        "selected/summary.json": manifest["postprocessing"]["summary_sha256"],
+    }
 
 
 def _merge(path, fresh, changed, indexes):
@@ -67,8 +75,11 @@ def _merge(path, fresh, changed, indexes):
 
 
 def _publish(paths, manifest, latest, cache, stamps):
-    # Publish the cache last. A crash during any earlier write leaves that file stale.
-    saved = cache.get("files", {})
+    saved = {}
+    if cache.get("vote_basis") == consensus.VOTE_BASIS:
+        saved.update(manifest.get("results_sha256", {}))
+        if "summary_sha256" in cache:
+            saved["selected/summary.json"] = cache["summary_sha256"]
 
     def current(*names):
         return all(name in stamps and stamps[name] == saved.get(name) for name in names)
@@ -126,24 +137,19 @@ def _publish(paths, manifest, latest, cache, stamps):
         )
 
     files = _file_stamps(paths)
-    hashes = {key: files[name] for key, name in ARTIFACTS.items()}
-    if manifest["publication_status"] == "published" and any(
-            manifest.get(key) != digest for key, digest in hashes.items()):
+    hashes = {name: files[name] for name in ARTIFACTS}
+    if manifest["publication_status"] == "published" and manifest.get("results_sha256") != hashes:
         raise ValueError("Reconstruction differs from published hashes")
     failed = any(row["status"] != "complete" for row in latest.values())
-    manifest.update(hashes, publication_status="published", completed_at=utc_now(),
+    manifest.update(results_sha256=hashes, publication_status="published", completed_at=utc_now(),
                     status="completed_with_errors" if failed else "completed")
-    # The cache includes this result, so verify the complete publication after attaching it.
-    require_run(manifest, "self_annotation")
-    result = _validate_artifacts(paths, manifest, expected_aggregation=projections, publishing=True)
     manifest["postprocessing"] = {
         "vote_basis": consensus.VOTE_BASIS,
-        "aggregation_sha256": settings["aggregation_sha256"],
         "responses": fingerprints,
-        "files": files,
-        "result": result,
+        "summary_sha256": files["selected/summary.json"],
     }
-    manifest["cache_sha256"] = sha256_json(manifest["postprocessing"])
+    require_run(manifest, "self_annotation")
+    result = _validate_artifacts(paths, manifest, expected_aggregation=projections, publishing=True)
     verify_publication(manifest)
     atomic_write_json(paths.manifest, manifest)
     return result
@@ -200,12 +206,19 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             return {"status": "validated", "records": len(prompts)}
         stamps = _file_stamps(paths)
         if phase == "published":
-            expected = cache["files"]
+            expected = _expected_stamps(previous)
             if any(expected.get(name) != digest for name, digest in stamps.items()):
                 raise ValueError("File differs from the published run")
             if not any(journal.pending()):
                 if expected == stamps:
-                    return cache["result"]
+                    summary = load_json(paths.selected / "summary.json")
+                    return {
+                        "run_id": previous["run_id"],
+                        "status": "valid",
+                        "records": previous["settings"]["selected_count"],
+                        "formal": summary["formal_annotations"],
+                        "dataset_id": previous["settings"]["dataset_id"],
+                    }
                 return _publish(paths, previous, journal.records(), cache, stamps)
     else:
         if paths.root.exists():

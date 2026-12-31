@@ -19,6 +19,7 @@ from self_annotator.config import load_config
 from common.io_utils import (  # noqa: E402
     atomic_write_json,
     atomic_write_jsonl,
+    build_self_annotation_run_paths,
     load_json,
     read_jsonl,
     sha256_file,
@@ -35,6 +36,7 @@ from self_annotator.parse_answers import (  # noqa: E402
     inline_annotation_text,
 )
 from self_annotator.reaggregate import reaggregate_run  # noqa: E402
+from self_annotator.records import ARTIFACTS, published_hashes
 from self_annotator.selection import select_annotations  # noqa: E402
 from self_annotator.consensus import (  # noqa: E402
     aggregate_records,
@@ -619,6 +621,28 @@ def _raw_record(idx: int, sentence: str, positive: bool) -> dict:
 
 
 class OfflineReplayTests(unittest.TestCase):
+    def test_published_hashes_cover_only_reproducible_artifacts(self) -> None:
+        names = (
+            "parsed/samples.jsonl",
+            "aggregated/consensus.jsonl",
+            "aggregated/aggregation_audit.jsonl",
+            "aggregated/uncertainty_audit.jsonl",
+            "selected/decisions.jsonl",
+            "selected/annotations.json",
+        )
+        self.assertEqual(ARTIFACTS, names)
+        with tempfile.TemporaryDirectory() as directory:
+            paths = build_self_annotation_run_paths(Path(directory), {"runs_root": "."}, "derived")
+            for name in names:
+                write = atomic_write_jsonl if name.endswith(".jsonl") else atomic_write_json
+                write(paths.root / name, [{"name": name}])
+            summary = paths.selected / "summary.json"
+            atomic_write_json(summary, {"updated_at": "first"})
+            hashes = published_hashes(paths)
+            self.assertEqual(hashes, {name: sha256_file(paths.root / name) for name in names})
+            atomic_write_json(summary, {"updated_at": "later"})
+            self.assertEqual(published_hashes(paths), hashes)
+
     def test_legacy_source_rejected_without_writes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

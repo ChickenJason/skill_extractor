@@ -8,7 +8,7 @@ import pytest
 from tests.self_annotator.test_incremental_run import job
 
 from common.consensus import config as rules
-from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl
+from common.io_utils import atomic_write_json, atomic_write_jsonl, load_json, read_jsonl, sha256_file
 from common.run_contract import checkpoint_identity
 from demo_retrieval import core, snapshot
 from embedding.embed_trfs import metadata_path
@@ -17,7 +17,7 @@ from tests import test_demo_helpfulness as shared
 from tests import test_trf_inference as trf
 
 
-@pytest.mark.parametrize("fault", ["postprocessing", "audit_sha256", "unpublished", "samples"])
+@pytest.mark.parametrize("fault", ["postprocessing", "missing_audit", "unpublished", "samples"])
 def test_s12_retrieval_and_extraction_require_published_annotations(job, tmp_path, fault):
     import extract_trf
 
@@ -30,6 +30,8 @@ def test_s12_retrieval_and_extraction_require_published_annotations(job, tmp_pat
         manifest["config_sha256"] = checkpoint_identity(manifest)
     elif fault == "unpublished":
         manifest.update(status="running", publication_status="postprocessing")
+    elif fault == "missing_audit":
+        manifest["results_sha256"].pop("aggregated/uncertainty_audit.jsonl")
     else:
         manifest.pop(fault)
     atomic_write_json(path, manifest)
@@ -40,6 +42,36 @@ def test_s12_retrieval_and_extraction_require_published_annotations(job, tmp_pat
     with pytest.raises(ValueError, match="cache|published|protocol"):
         core.load_inputs(dict(demo_input=source, query_input=source, decisions=decisions))
     assert not output.exists() and load_json(path) == manifest
+
+
+@pytest.mark.parametrize("change", ["bytes", "order", "sentence"])
+def test_retrieval_and_extraction_bind_the_dataset_to_the_annotation_settings(tmp_path, change):
+    import extract_trf
+
+    paths = shared.SharedRetrievalTests().make_fixture(tmp_path)
+    source, decisions = paths["demo_input"], paths["decisions"]
+    if change == "bytes":
+        source.write_bytes(source.read_bytes() + b" ")
+    else:
+        dataset = load_json(source)
+        if change == "order":
+            dataset.reverse()
+        else:
+            dataset[0]["sentence"] = "Changed sentence"
+        atomic_write_json(source, dataset)
+        # Match the new file digest while retaining the published order and sentences.
+        rows = read_jsonl(decisions)
+        digest = sha256_file(source)
+        for row in rows:
+            row["source_sha256"] = digest
+        atomic_write_jsonl(decisions, rows)
+        shared.publish_decisions(decisions)
+    output = tmp_path / "trf.json"
+    with pytest.raises(ValueError, match="Example dataset or selected rows differ"):
+        extract_trf.run(source, decisions, output)
+    with pytest.raises(ValueError, match="Example dataset or selected rows differ"):
+        core.load_inputs(paths)
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("rule", ["span_f1", "span_jaccard"])
@@ -65,20 +97,20 @@ def test_annotation_origin_has_exact_fields_and_rejects_retired_keys(tmp_path):
     paths = shared.SharedRetrievalTests().make_fixture(tmp_path)
     manifest = load_json(paths["decisions"].parent.parent / "manifest.json")
     origin = annotation_origin(manifest)
-    assert set(origin) == {
-        "dataset_id", "input_sha256", "selected_count", "selected_indexes_sha256",
-        "selected_sentences_sha256", "aggregation", "aggregation_sha256", "run_id",
-        "decisions_sha256", "audit_sha256",
-    }
+    assert set(origin) == {"run_id", "dataset_id"}
+    assert origin == {"run_id": manifest["run_id"], "dataset_id": manifest["settings"]["dataset_id"]}
     check_origin(origin)
     for key in origin:
         with pytest.raises(ValueError, match="source identity"):
             check_origin({k: v for k, v in origin.items() if k != key})
-    for key in ("consensus_schema", "unexpected"):
+        for invalid in ("", "   ", None, 1):
+            with pytest.raises(ValueError, match="source identity"):
+                check_origin({**origin, key: invalid})
+    for key in ("consensus_schema", "decisions_sha256", "audit_sha256", "input_sha256",
+                "selected_count", "selected_indexes_sha256", "selected_sentences_sha256",
+                "aggregation", "aggregation_sha256", "unexpected"):
         with pytest.raises(ValueError, match="source identity"):
-            check_origin({**origin, key: "skill-span-exact-first-v2"})
-    with pytest.raises(ValueError, match="aggregation_sha256"):
-        check_origin({**origin, "aggregation_sha256": "0" * 64})
+            check_origin({**origin, key: manifest["settings"].get(key, "0" * 64)})
 
 
 @pytest.mark.parametrize("name", ["records.json", "selected_vectors.json"])
@@ -164,18 +196,25 @@ def test_t14_annotation_to_fusion_without_prebuilt_manifests(job, tmp_path, monk
     assert extracted["trfs"] and extracted["annotation"]["run_id"] == "trial"
     assert set(extracted) == {"mode", "parameters", "corpus", "trfs", "annotation", "inputs"}
     assert extracted["mode"] == "trf"
-    assert "consensus_schema" not in extracted["annotation"]
+    assert set(extracted["annotation"]) == {"run_id", "dataset_id"}
+    assert extracted["inputs"] == {
+        "sentences": str(source.resolve()), "sentences_sha256": sha256_file(source),
+        "decisions": str(decisions.resolve()), "decisions_sha256": sha256_file(decisions),
+    }
     embedder = Mock()
     vector = [1.] + [0.] * (embed_trfs.DIMENSIONS - 1)
     embedder.embeddings.create.return_value = {"data": [
         {"index": i, "embedding": vector} for i, _ in enumerate(extracted["trfs"])
     ]}
+    reads.reset_mock()
     assert embed_trfs.run(words, vectors, client=embedder) == len(extracted["trfs"])
+    reads.assert_not_called()
     assert embedder.embeddings.create.call_count == 1
     assert load_json(metadata_path(vectors))["preprocessing"] == "literal_word"
 
     atomic_write_json(query, [{"idx": 11, "sentence": "Use SQL ."}])
     run(run_id="targets", source=query)
+    reads.assert_called_once()
     target_decisions = tmp_path/"runs/targets/selected/decisions.jsonl"
     assert len(annotation_client.calls) == 20
     demos, queries = tmp_path/"demos.pkl", tmp_path/"query.pkl"
@@ -191,10 +230,12 @@ def test_t14_annotation_to_fusion_without_prebuilt_manifests(job, tmp_path, monk
         reads.assert_called_once()
         assert data["annotation"] == extracted["annotation"] and len(data["demos"]) == 3
         snap = tmp_path/rule
+        reads.reset_mock()
         snapshot.save_snapshot(snap, data, sources=paths, parameters={
             "neighbors": 3, "examples": 3, "ranking_rule": rule,
         })
         saved = snapshot.load_snapshot(snap, query)
+        reads.assert_not_called()
         assert saved["manifest"]["annotation"] == data["annotation"]
         assert saved["by_idx"][11] == core.retrieve(data["queries"][0], data, neighbors=3, examples=3)
 
@@ -235,6 +276,7 @@ def test_t14_annotation_to_fusion_without_prebuilt_manifests(job, tmp_path, monk
         manifest = load_json(Path(sources[name])/"manifest.json")
         assert manifest["settings"]["upstream"]["annotation"] == extracted["annotation"]
         assert manifest["settings"]["upstream"]["query_annotation"]["run_id"] == "targets"
+        assert set(manifest["settings"]["upstream"]["query_annotation"]) == {"run_id", "dataset_id"}
 
     monkeypatch.setattr(fusion, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(fusion, "require_credentials", credentials)

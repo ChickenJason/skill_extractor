@@ -9,6 +9,7 @@ from common.run_contract import check_fields, check_identity, published_result, 
 from common.sampling_lifecycle import OUTPUTS, validate_sampling_audit
 
 from bidirectional_interaction.prompts import BRANCHES
+from bidirectional_interaction.revision import check_bidirectional_snapshot
 from common.io_utils import (
     load_json, require, required_jsonl, resolve_project_path, sha256_json, unique_fields,
 )
@@ -136,6 +137,8 @@ def freeze_sources(project_root: Path, config_path: Path, limit: int | None = No
         snapshot = load_json(root / "input_snapshot.json")
         if manifest["mode"] == "self_reflection":
             check_workspace_snapshot(manifest["settings"], snapshot, fields={"records"})
+        elif manifest["mode"] == "bidirectional":
+            check_bidirectional_snapshot(manifest["settings"], snapshot)
         else:
             check_fields(snapshot, {"records"}, "source snapshot")
         require(isinstance(snapshot["records"], list), "Invalid source snapshot records")

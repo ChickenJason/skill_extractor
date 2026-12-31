@@ -36,6 +36,12 @@ def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def publish_dated_decisions(path: Path, completed_at: str) -> None:
+    publish_decisions(path)
+    manifest = path.parent.parent / "manifest.json"
+    write_json(manifest, {**load_json(manifest), "completed_at": completed_at})
+
+
 class FakeClient:
     def __init__(self, responses: list[str], fail_at: int | None = None) -> None:
         self.responses = responses
@@ -285,7 +291,7 @@ class SharedRetrievalTests(unittest.TestCase):
             other = root / "output/self_annotator/other/selected/decisions.jsonl"
             other.parent.mkdir(parents=True)
             other.write_bytes(paths["decisions"].read_bytes())
-            publish_decisions(other, completed_at="2099-01-01T00:00:00Z")
+            publish_dated_decisions(other, completed_at="2099-01-01T00:00:00Z")
             embeddings_root = root / "output/context_embeddings"
             embeddings_root.mkdir(parents=True)
             for kind in ("demo", "query"):
@@ -1018,7 +1024,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
             initial_decisions = root / "output/self_annotator/aaa-initial/selected/decisions.jsonl"
             initial_decisions.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(paths["decisions"], initial_decisions)
-            publish_decisions(initial_decisions, completed_at="2025-01-01T00:00:00Z")
+            publish_dated_decisions(initial_decisions, completed_at="2025-01-01T00:00:00Z")
             client = FakeClient([
                 '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
                 '{"example_id":2,"score":2,"reason":"Other"}]}',
@@ -1044,7 +1050,7 @@ class HelpfulnessConversationTests(unittest.TestCase):
                 newer_decisions = root / "output/self_annotator/zzz-newer/selected/decisions.jsonl"
                 newer_decisions.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(paths["decisions"], newer_decisions)
-                publish_decisions(newer_decisions, completed_at="2099-01-01T00:00:00Z")
+                publish_dated_decisions(newer_decisions, completed_at="2099-01-01T00:00:00Z")
                 retry = FakeClient([
                     '{"helpfulness":[{"example_id":1,"score":5,"reason":"SQL"},'
                     '{"example_id":2,"score":2,"reason":"Other"}]}',

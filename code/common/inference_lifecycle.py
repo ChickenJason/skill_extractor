@@ -139,7 +139,6 @@ def _refresh_abstentions(project_root, args, manifest, prompts):
         update = bind_checkpoint({
             "idx": idx, "sentence": prompt["sentence"], "decision": decision, "stage1": stage1,
             "valid_votes": 5, "origin": origin, "source": str(path),
-            "parsed_sha256": publication["parsed_sha256"],
         }, manifest["config_sha256"], "query_update")
         manifest.setdefault("query_updates", {})[str(idx)] = update
         apply_query_update(prompt, update, manifest)

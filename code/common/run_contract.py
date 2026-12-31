@@ -115,8 +115,7 @@ _TIMES = {"resumed_at", "completed_at"}
 _RUN_FIELDS = {
     "self_annotation": (
         {"run_kind", "publication_status", "created_at", "config_sha256"},
-        {"summary", "completed_at", "failed_at", "error", "parsed_sha256", "consensus_sha256",
-         "aggregation_audit_sha256", "audit_sha256", "decisions_sha256", "annotations_sha256"},
+        {"summary", "completed_at", "failed_at", "error", "results_sha256"},
     ),
     # Published baseline rows can supply evidence without a run-level status or summary.
     "inference": (
@@ -165,7 +164,7 @@ def _check_header_fields(manifest, mode):
         if mode == "self_annotation":
             if kind == "online":
                 optional = optional | {"resumed_at", "performance", "rounds", "checkpoint_progress",
-                                       "raw_sha256", "attempts_sha256", "cache_sha256", "postprocessing"}
+                                       "raw_sha256", "attempts_sha256", "postprocessing"}
             else:
                 required.add("network_called")
                 optional = optional | {"source_unchanged"}
@@ -244,8 +243,19 @@ def check_interaction_settings(settings):
 
 
 def _check_bidirectional(manifest):
+    from bidirectional_interaction.revision import (
+        WORKSPACES,
+        validate_bidirectional_revision_config,
+    )
+
     settings = manifest["settings"]
-    check_fields(settings, {"interaction_rounds", "limit", "branches"}, "bidirectional settings")
+    workspace = settings.get("interaction_workspace")
+    require(workspace in WORKSPACES, "Missing or invalid interaction workspace")
+    fields = {"interaction_rounds", "limit", "branches", "interaction_workspace"}
+    if workspace == "revision_focus":
+        fields.add("revision_memory")
+        validate_bidirectional_revision_config(settings)
+    check_fields(settings, fields, "bidirectional settings")
     check_fields(settings["branches"], BRANCHES, "bidirectional branches")
     for config in settings["branches"].values():
         check_fields(config, {"model", "generation"}, "branch settings")
@@ -288,7 +298,8 @@ def require_run_header(manifest, mode, branch=None):
     require(isinstance(settings, dict), f"Incompatible {mode} settings. Use a new run-id.")
     _check_header_fields(manifest, mode)
     published = manifest.get("results_sha256")
-    require(not isinstance(published, dict) or all(Path(k).name != "prompts.jsonl" for k in published),
+    require(not isinstance(published, dict) or
+            all(isinstance(k, str) and Path(k).name != "prompts.jsonl" for k in published),
             f"Incompatible {mode} prompt metadata. Rebuild the source with a new run-id.")
     provider = manifest["provider"]
     check_fields(provider, {"resolved"}, "provider", optional={"name", "api_key", "base_url"})
@@ -318,14 +329,17 @@ def require_run(manifest, mode, branch=None):
     # A run may not have published anything yet. Reject damaged catalogues
     # before even repairing a torn log, compacting a snapshot or calling a model.
     hashes = manifest.get("results_sha256", {})
-    if not isinstance(hashes, dict) or any(
-        not name.endswith(".jsonl") or not valid_digest(value) for name, value in hashes.items()
-    ):
-        raise ValueError("Invalid results_sha256 in run manifest")
+    error = "Invalid results_sha256 in run manifest"
+    require(isinstance(hashes, dict) and all(valid_digest(value) for value in hashes.values()), error)
     if mode == "self_annotation":
+        from self_annotator.records import ARTIFACTS
+
+        require(hashes.keys() <= set(ARTIFACTS), error)
         check_annotation(manifest)
-    if mode == "inference":
-        check_identity(manifest)
+    else:
+        require(all(name.endswith(".jsonl") for name in hashes), error)
+        if mode == "inference":
+            check_identity(manifest)
     return manifest
 
 

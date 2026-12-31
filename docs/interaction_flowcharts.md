@@ -54,17 +54,22 @@ TRF 独立反思使用 `--variant self_reflection`，结果位于 `output/trf_in
 
 ## 2. 双向交互
 
-[双向交互运行说明](../code/bidirectional_interaction/README.md)和[运行入口](../code/bidirectional_interaction/runner.py)使用 `--interaction-rounds K` 指定交互轮数。第 0 轮为已有 inference 的 Stage 3 结果。K 默认为 1，必须为正整数。
+[双向交互运行说明](../code/bidirectional_interaction/README.md)和[运行入口](../code/bidirectional_interaction/runner.py)使用 `--interaction-rounds K` 指定交互轮数。第 0 轮为已有 inference 的 Stage 3 结果。K 默认为 1，必须为正整数。新建时用 `-InteractionWorkspace` / `--interaction-workspace` 选策略，默认 `latest`。续跑省略该参数会继承原策略，切换策略须用新运行名。
 
 ```mermaid
 flowchart TD
     A["对齐全量 idx，按升序应用 Limit<br/>仅核对入选样本的原句、状态和内容"] --> B{"双方来源均完成？"}
     B -- 否 --> X["跳过该句，最终预测为 null"]
-    B -- 是 --> P["保留各自的基线对话 P<br/>用同一模板生成交互任务 T"]
-    P --> W["开始第 r 轮，初始 r = 1<br/>用第 r−1 轮双方最终标注同时冻结两份 W"]
-    W --> S["首轮写入完整快照<br/>后续轮次追加双方冻结工作区"]
-    S --> T["TRF 判断自己的标注是否需要修改<br/>本方 P + 本方在前的 W + T"]
-    S --> H["Helpfulness 判断自己的标注是否需要修改<br/>本方 P + 本方在前的 W + T"]
+    B -- 是 --> P["固定本方基线对话 P 和基础任务"]
+    P --> W["开始第 r 轮，初始 r = 1<br/>用第 r−1 轮双方标注生成两份基础工作区"]
+    W --> V{"revision_focus 且有变化入选？"}
+    V -- 是 --> M["按本方和对方的视角分别选择变化<br/>将入选记录附在对应 W 末尾"]
+    V -- 否 --> L["直接使用基础 W 和 T"]
+    M --> S["同时冻结两份 W<br/>首轮写完整快照，后续轮次追加日志"]
+    L --> S
+    S --> Q["由各自冻结的 W 还原本轮 T<br/>有变化记录才加复核提示"]
+    Q --> T["TRF 判断自己的标注是否需要修改<br/>本方 P + 本方在前的 W + T"]
+    Q --> H["Helpfulness 判断自己的标注是否需要修改<br/>本方 P + 本方在前的 W + T"]
     T --> CT["解析 TRF 回复，追加本次结果并累计用量"]
     H --> CH["解析 Helpfulness 回复，追加本次结果并累计用量"]
     CT --> J["等本句本轮所有待执行分支提交断点"]
@@ -72,7 +77,7 @@ flowchart TD
     J --> C{"本轮双方均成功？"}
     C -- 否 --> F["暂停该句，保留已完成分支"]
     C -- 是 --> K{"已完成 K 轮？"}
-    K -- 否 --> N["r 加 1，使用刚完成的两份预测替换工作区"]
+    K -- 否 --> N["r 加 1，准备下一轮"]
     N --> W
     K -- 是 --> O["分别取 TRF 和 Helpfulness 第 K 轮预测"]
     F --> R["本句结束，更新清单中的统计"]
@@ -91,16 +96,20 @@ flowchart TD
 | 位置 | 内容 | 更新规则 |
 | --- | --- | --- |
 | 1–4 或 1–6，P | 本方实际基线对话，含两对或三对 user / assistant 消息 | 原样固定。保留 Helpfulness 的评分、理由和实际使用的 Stage 3 提示词 |
-| 5 或 7，W | user 消息，注明当前轮次、总轮数、答案来源轮次，按本方、对方的顺序展示两份 `annotated_sentence` | 仅使用上一轮已校验跨度重新标注的原句 |
-| 6 或 8，T | user 消息，包含专家身份、如何参考对方修正自己的标注、输出格式和目标句 | 同一分支、同一句子固定 |
+| 5 或 7，W | user 消息，注明当前轮次、总轮数、来源轮次，按本方、对方的顺序展示两份 `annotated_sentence` | 每轮替换。`latest` 展示上轮标注，`revision_focus` 还可在末尾附一行 `interaction_memory` |
+| 6 或 8，T | user 消息，包含专家身份、如何参考对方修正自己的标注、输出格式和目标句 | `latest` 固定。`revision_focus` 仅在 W 带变化记录时，在输出要求前插入 `[Revision review]` 和复核说明 |
 
-双向交互只跨分支传递最终答案。示例、初判、TRF 线索、帮助度评分和理由保留在各自的 P 中。双方共用[交互任务 T](../code/bidirectional_interaction/prompt_template/task.txt)，对同一句话仅首行的专家名称不同。每位专家沿用自身的分析方法，参考对方的回答判断自己是否漏标、误标或划错边界。有依据才修改，无需达成一致。
+两侧只交换技能跨度及其变化。示例、初判、TRF 线索、帮助度评分和理由留在各自的 P 中。两份[基础任务](../code/bidirectional_interaction/prompt_template/task.txt)只在首行区分专家。每位专家依据原句独立判断，不要求达成一致。K 轮仍为每句 2K 次逻辑调用。
+
+**[复核近期变化](../code/bidirectional_interaction/revision.py)**　`revision_focus` 分别比较本方和对方最近两次轮间标注变化（`window_rounds=2`），把同一位置的 `X → Y → X` 折叠为一条往返。先选往返，再按轮次从新到旧、同轮本方优先、原文位置从前到后选择。每次请求最多 6 条（`max_changes=6`），往返最多 4 条（`max_returns=4`）。W、T 连同分隔换行合计最多增加 **1280 个 UTF-8 字节**。过长项整条跳过，继续尝试后续项。持续分歧本身不产生记录。首轮及没有变化入选的轮次，W 和 T 都与 `latest` 逐字节相同。
+
+**清单和快照**　`mode="bidirectional"` 必须显式保存 `settings.interaction_workspace`。`latest` 的 `settings` 只含 `interaction_workspace`、`interaction_rounds`、`limit`、`branches`，`input_snapshot.json` 顶层只有 `records`。`revision_focus` 还必须在 `settings` 中冻结 `revision_memory`，在快照顶层保存 `revision_prompt_pack`（`common`、`region_note`、`suffix_lines=9`）。`latest` 禁止这两项。`config_sha256` 绑定策略及配置，`input_sha256` 只核对 `records` 中的业务数据和助手回复，不含用户提示词、任务文本及提示包。
 
 结果位于 `output/bidirectional_interaction/<run-id>/`。
 
 | 文件 | 用途 |
 | --- | --- |
-| `input_snapshot.json` 和 `checkpoints.jsonl` | 通过本方快照中的 P 和 T、对应轮次断点中的 W 重建任意一次请求 |
+| `input_snapshot.json` 和 `checkpoints.jsonl` | 用快照中的 P、基础任务和该轮冻结的 W 还原请求。`revision_focus` 按 W 中的记录和冻结提示包还原 T |
 | `checkpoint_updates.jsonl` | 最近完整快照之后的工作区和分支尝试，未合并前需与快照一起保留 |
 | `rounds.jsonl` 和 `statuses.jsonl` | 查看每对已完成的标注、是否一致、各样本进度和错误 |
 | `trf/predictions.jsonl` 和 `helpfulness/predictions.jsonl` | 两侧各自第 K 轮的结果。未完成全部轮次时两侧均为 `null` |
@@ -110,7 +119,7 @@ flowchart TD
 
 ### 2.2 TRF 分支前两轮完整请求示例
 
-以 `accepted` 的目标句 `Experience in project planning is required.` 为例，设定交互 3 轮。下面的用户消息由[当前 TRF 模板](../code/trf_inference/core.py)与[交互模板](../code/bidirectional_interaction/prompts.py)生成，示例及模型回复为演示数据。初判直接写入第 1 条消息。前两轮分别发送 P、W₀、T 和 P、W₁、T。
+以 `accepted` 的目标句 `Experience in project planning is required.` 为例，使用默认的 `latest` 策略，设定交互 3 轮。下面的用户消息由[当前 TRF 模板](../code/trf_inference/core.py)与[交互模板](../code/bidirectional_interaction/prompts.py)生成，示例及模型回复为演示数据。初判直接写入第 1 条消息。前两轮分别发送 P、W₀、T 和 P、W₁、T。
 
 **两轮相同的第 1–4 条消息 P**
 

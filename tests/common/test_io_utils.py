@@ -1,8 +1,9 @@
-"""Shared validators must preserve each caller's input contract."""
+"""Shared validation and atomic output contracts."""
 
 import json
 
 import pytest
+from common import io_utils
 from common.io_utils import unique_fields, validate_sentence_records
 from demo_retrieval.core import load_sentences
 from embedding.embed_sentences import validate_records as embedding_records
@@ -10,6 +11,57 @@ from extract_trf import validate_sources
 from helpfulness_inference.runner import _same_inputs
 from self_annotator.generate_prompts import validate_records as prompt_records
 from trf_interaction.sources import equivalent
+
+
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_atomic_write_retries_windows_contention_without_rewriting(tmp_path, monkeypatch, winerror):
+    path = tmp_path / "manifest.json"
+    io_utils.atomic_write_json(path, {"step": 1})
+    replace = io_utils.os.replace
+    attempts, delays = [], []
+
+    def busy_twice(source, target):
+        attempts.append(source)
+        assert io_utils.load_json(path) == {"step": 1}
+        assert io_utils.load_json(source) == {"step": 2}
+        if len(attempts) <= 2:
+            error = PermissionError("busy")
+            error.winerror = winerror
+            raise error
+        replace(source, target)
+
+    monkeypatch.setattr(io_utils.os, "replace", busy_twice)
+    monkeypatch.setattr(io_utils, "sleep", delays.append)
+    io_utils.atomic_write_json(path, {"step": 2})
+    assert len(attempts) == 3 and len(set(attempts)) == 1
+    assert len(delays) == 2 and 0 < delays[0] < delays[1]
+    assert io_utils.load_json(path) == {"step": 2}
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("winerror", [5, 112, None])
+def test_atomic_write_preserves_destination_on_failure(tmp_path, monkeypatch, winerror):
+    path = tmp_path / "checkpoints.jsonl"
+    io_utils.atomic_write_jsonl(path, [{"idx": 1}])
+    delays = []
+    error = OSError("cannot replace")
+    if winerror is not None:
+        error.winerror = winerror
+
+    def unavailable(source, target):
+        raise error
+
+    monkeypatch.setattr(io_utils.os, "replace", unavailable)
+    monkeypatch.setattr(io_utils, "sleep", delays.append)
+    with pytest.raises(OSError) as caught:
+        io_utils.atomic_write_jsonl(path, [{"idx": 2}])
+    assert caught.value is error
+    if winerror == 5:
+        assert 0 < sum(delays) < 2
+    else:
+        assert not delays
+    assert io_utils.read_jsonl(path) == [{"idx": 1}]
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_duplicate_keys_are_rejected_inside_nested_objects():

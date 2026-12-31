@@ -9,7 +9,8 @@ param(
     [switch]$NoProgress,
     [string]$PythonExecutable = "python",
     # Validate before integer conversion so PowerShell cannot round fractional limits.
-    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Workers
+    [ValidateScript({ $_ -match '^[0-9]+$' -and [int]$_ -gt 0 })][string]$Workers,
+    [ValidateSet("latest", "revision_focus")][string]$InteractionWorkspace
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,6 +23,7 @@ $Cli = @("--run-id", $RunId)
 if ($TrfRun) { $Cli += @("--trf-run", $TrfRun) }
 if ($HelpfulnessRun) { $Cli += @("--helpfulness-run", $HelpfulnessRun) }
 if ($PSBoundParameters.ContainsKey("InteractionRounds")) { $Cli += @("--interaction-rounds", $InteractionRounds) }
+if ($InteractionWorkspace) { $Cli += @("--interaction-workspace", $InteractionWorkspace) }
 if ($PSBoundParameters.ContainsKey("Limit")) { $Cli += @("--limit", $Limit) }
 if ($PSBoundParameters.ContainsKey("Workers")) { $Cli += @("--workers", $Workers) }
 if ($Resume) { $Cli += "--resume" }

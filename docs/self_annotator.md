@@ -28,7 +28,7 @@ selection.py ───── selected/annotations.json   正式标注
         ├───────── selected/decisions.jsonl    全部决策
         │
         ▼
-validator.py → manifest.json                   核对结果，由主流程保存摘要和验证结果
+validator.py → runner.py → manifest.json       校验通过后，主流程写入发布状态和文件摘要
 ```
 
 ## 1. 自我标注主流程
@@ -63,7 +63,7 @@ Qwen 读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。GPT 读取 `OPENAI_AP
 #### Process
 
 - PowerShell 根据脚本位置确定项目根目录，默认调用 `code/self_annotator/runner.py`。
-- `-RepairDerived` 只用已发布派生运行内的解析样本重建缺失文件，校验原始摘要，保留原清单。不能与在线续跑或新建重聚合混用。
+- `-RepairDerived` 只用已发布派生运行内的解析样本重建缺失的聚合或筛选文件。程序按原摘要核对确定性产物，重建筛选汇总时也保留原清单。不能与在线续跑或新建重聚合混用。
 - 指定 `-ReaggregateFrom` 时改为调用 `code/self_annotator/reaggregate.py`，仅传入配置、来源目录和新 Run ID。`-InputPath`、`-Limit`、`-Workers`、`-Resume`、`-FailFast` 不参与此分支。
 
   ```powershell
@@ -116,7 +116,9 @@ Qwen 读取 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。GPT 读取 `OPENAI_AP
 - `raw/sample_attempts.jsonl` 按每次请求结果追加，记录运行、轮次、原始位置 `sample_index=0..4` 和尝试序号。持久化后才更新内存。成功位置固定，请求成功但解析失败时也保留原记录。恢复只补请求失败和未提交的位置。
 - `collecting` 阶段按本轮目标回放。若全部提交后才中断，恢复时直接后处理，即使最后一条是失败记录。未换行的完整末条通过校验后保留，未写完的片段只能在验证可信前缀后处理。已换行坏记录、回退或重复提交会终止恢复。
 - `postprocessing` 阶段将每句五个位置按编号合并成 `raw/responses.jsonl`。增量处理只重算变化的句子。后处理若中断，通过原始证据重建，无需模型。最后提交 `published` 清单及文件摘要。
-- 已发布运行先核对身份、日志、快照、缓存和各文件摘要。派生文件缺失时按依赖重建并比对原摘要。已存在但内容损坏、缓存缺失或字段集合不符时拒绝恢复。完整且没有待补位置时直接返回。后处理缓存仅含 `vote_basis`、`aggregation_sha256`、`responses`、`files` 和 `result`。
+- 在线运行和离线重聚合都在清单顶层的 `results_sha256` 中按相对路径记录 6 份确定性发布产物的文件摘要，包括解析样本、共识、两份审计、完整决策和正式标注。
+- 在线运行的后处理缓存 `postprocessing` 仅含 `vote_basis`、`responses` 和 `summary_sha256`。`responses` 按句子编号保存回答摘要。`selected/summary.json` 含动态时间戳 `updated_at`，其摘要单独记在 `postprocessing.summary_sha256`。按句快照和尝试日志的摘要分别记在 `raw_sha256` 和 `attempts_sha256`。
+- 续跑已发布的在线运行时，程序先核对身份、日志、快照、缓存和文件摘要。已有文件摘要不符、缓存缺失或字段集合不符时拒绝恢复。没有待补采位置且 9 份文件均通过校验时，直接读取汇总并返回。仅缺派生文件时，重算受影响的阶段并核对确定性产物的原摘要。
 - 对已有运行执行 `--validate-only`（可与 `--resume` 合用）时只读回放一次日志，不修复断尾、不补文件、不请求模型。对已发布运行还会从解析样本独立复算共识，核对两份审计、决策、正式标注与汇总。
 
 #### Output
@@ -259,8 +261,8 @@ model.strict_schema=false（Qwen 配置均为 false，GPT-6 Luna 和 Sol 均为 
 | 文件 | 核验内容 |
 | --- | --- |
 | `aggregated/consensus.jsonl` | 每句状态、投票数、原因、正式坐标、真实 `exact_votes` 和 `accepted_by` |
-| `aggregated/aggregation_audit.jsonl` | 对应 `aggregation_audit_sha256`，含精确锁定、变体、簇支持者、候选得分、冲突、赋权或跳过原因 |
-| `aggregated/uncertainty_audit.jsonl` | 对应 `audit_sha256`，含原始有效位置及每份回答的标签集合，供两种跨度集合评分使用 |
+| `aggregated/aggregation_audit.jsonl` | 对应 `results_sha256["aggregated/aggregation_audit.jsonl"]`，含精确锁定、变体、簇支持者、候选得分、冲突、赋权或跳过原因 |
+| `aggregated/uncertainty_audit.jsonl` | 对应 `results_sha256["aggregated/uncertainty_audit.jsonl"]`，含原始有效位置及每份回答的标签集合，供两种跨度集合评分使用 |
 
 完整审计的 `exact_labels` 每项仅含 `label_id`、`text`、`start`、`end`、`sample_indexes`、`exact_votes` 和 `is_accepted`。最后一项表示是否获得足够的精确票。未精确锁定的跨度仍可能经边界裁决入选。候选的 `direct_sample_indexes`、`direct_support` 和 `direct_weight` 只记录自身及直接相邻的采样、人数和权重，不决定参选资格或得分。
 
@@ -312,12 +314,14 @@ model.strict_schema=false（Qwen 配置均为 false，GPT-6 Luna 和 Sol 均为 
 
 主流程发布结果前，[validator.py](../code/self_annotator/validator.py) 自动执行以下检查。
 
-1. 对照 `manifest.json` 中的文件摘要，核对采样解析结果、共识、不确定性审计、完整决策和正式标注的完整性。
-2. 核对决策数和正式标注数，检查每条决策的句子编号、数据集标识和数据来源。
+1. 对照 `manifest.json` 顶层的 `results_sha256`，核对解析样本、共识、聚合审计、不确定性审计、完整决策和正式标注的文件摘要。
+2. 核对决策总数，检查每条决策的句子编号、数据集标识和数据来源。
 3. 根据共识重建完整决策，再从 `accepted` 和 `negative` 决策重建正式标注，逐条核对内容和顺序。
-4. 独立运行 `validate()`、`validate_outputs()` 或 `repair_derived()` 时，从磁盘的 `parsed/samples.jsonl` 重新聚合一次，核对共识及两份审计。在线验证另查位置日志和快照，派生运行核对只读来源与引用摘要。
+4. 在线运行按 `postprocessing.summary_sha256` 核对 `selected/summary.json` 的文件摘要。核对统计内容时，在线和离线运行都略去 `updated_at`，根据正式标注和完整决策复算各项计数。
 
-验证通过时返回 `status=valid`，失败时报告具体原因。验证只检查文件完整性和数据一致性，不评价技能抽取的准确性。
+独立运行 `validate()`、`validate_outputs()` 或 `repair_derived()` 时，从磁盘的 `parsed/samples.jsonl` 重新聚合一次，核对共识及两份审计。在线验证另查位置日志和快照，派生运行核对本地来源引用与清单中的来源摘要。
+
+验证通过后，校验器返回 `run_id`、`status`（值为 `valid`）、`records`（决策数）、`formal`（正式标注数）和 `dataset_id`，失败时报告具体原因。验证只检查文件完整性和数据一致性，不评价技能抽取的准确性。
 
 ## 离线重聚合和历史数据
 

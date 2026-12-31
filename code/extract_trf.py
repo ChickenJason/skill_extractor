@@ -236,7 +236,7 @@ def run(
     origin = annotation_origin(manifest)
     raw = load_json(input_path)
     sentences = validate_sources(raw)
-    check_dataset(origin, input_path, raw)
+    check_dataset(manifest["settings"], input_path, raw)
     decisions = validate_decisions(rows, sentences)
     result = extract_trfs(
         sentences,

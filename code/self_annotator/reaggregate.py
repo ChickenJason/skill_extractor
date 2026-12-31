@@ -90,14 +90,13 @@ def repair_derived(*, config_path, run_id):
     _, paths, manifest = load_annotation_run(PROJECT_ROOT, config_path, run_id)
     require(manifest["run_kind"] == "offline_reaggregation", "Expected an offline derived run")
     check_reference(paths, manifest)
-    parsed_path = paths.parsed / "samples.jsonl"
-    check_artifact(parsed_path, manifest["parsed_sha256"])
+    hashes = manifest["results_sha256"]
+    parsed_name, *projections = ARTIFACTS
+    check_artifact(paths.root / parsed_name, hashes[parsed_name])
     missing = []
-    for key, name in ARTIFACTS.items():
-        if key == "parsed_sha256":
-            continue
+    for name in projections:
         if (paths.root / name).exists():
-            check_artifact(paths.root / name, manifest[key])
+            check_artifact(paths.root / name, hashes[name])
         else:
             missing.append(name)
     report = "selected/summary.json"
@@ -109,9 +108,8 @@ def repair_derived(*, config_path, run_id):
         with TemporaryDirectory() as folder:
             temp = build_self_annotation_run_paths(Path(folder), {"runs_root": "."}, run_id)
             _write_projections(temp, manifest["settings"], evidence)
-            for key, name in ARTIFACTS.items():
-                if key != "parsed_sha256":
-                    check_artifact(temp.root / name, manifest[key])
+            for name in projections:
+                check_artifact(temp.root / name, hashes[name])
             if report not in missing:
                 saved = load_json(paths.root / report)
                 fresh = load_json(temp.root / report)
@@ -198,14 +196,15 @@ def reaggregate_run(
 
         selected, evidence = _write_derived(paths, settings, parsed)
         hashes = published_hashes(paths)
-        require(hashes["parsed_sha256"] == parsed_digest, "Parsed samples.jsonl changed during reaggregation")
+        require(hashes["parsed/samples.jsonl"] == parsed_digest,
+                "Parsed samples.jsonl changed during reaggregation")
         manifest.update(
             {
                 "status": source_manifest["status"],
                 "publication_status": "published",
                 "completed_at": utc_now(),
                 "source_unchanged": True,
-                **hashes,
+                "results_sha256": hashes,
                 "summary": {
                     "source_records": len(raw_records),
                     "parsed_samples": len(parsed),

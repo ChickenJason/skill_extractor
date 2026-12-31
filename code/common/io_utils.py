@@ -11,6 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from time import sleep
 from typing import Any, Callable, Iterable
 
 from common.inline_spans import CLOSE_TAG, OPEN_TAG
@@ -217,6 +218,20 @@ def read_recoverable_jsonl(
     return records, repair
 
 
+def _replace_with_retry(source: Path, target: Path) -> None:
+    """A Windows reader can briefly block replacement of an otherwise writable file."""
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as error:
+            # Access denied, sharing violation, or lock violation on Windows.
+            if getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+            sleep(delay)
+    os.replace(source, target)
+
+
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -231,7 +246,7 @@ def _atomic_write(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
+        _replace_with_retry(temporary_path, path)
     finally:
         if temporary_path.exists():
             temporary_path.unlink()

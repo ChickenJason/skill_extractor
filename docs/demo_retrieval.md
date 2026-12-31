@@ -21,7 +21,9 @@
 
 程序按两个 JSON 的文件名在 `output/context_embeddings/` 查找同名 PKL，也可用 `--demo-embeddings` 和 `--query-embeddings` 指定。向量键须覆盖各自数据集的全部编号且无多余项，向量维度须一致。PKL 不含原句，修改原文后应重新生成向量。参见[句子向量化](../README.md#句子向量化)。
 
-只让 `accepted` 和 `negative` 进入示例池。[输入校验](../code/demo_retrieval/core.py)要求 `mode="self_annotation"` 且发布阶段为 `published`，核对 `config_sha256`、`aggregation_sha256`、输入、选中范围和原文、决策摘要及数据集身份。两种集合评分还校验实际读取的审计文件与 `audit_sha256` 一致，核对原始采样位置及跨度标签证据。`valid_votes`、`has_skill_votes`、`no_skill_votes` 及跨度的 `exact_votes` 都须为非负整数，票数必须与证据相符。指定其他路径也执行同样检查。
+只有 `accepted` 和 `negative` 进入示例池。[输入校验](../code/demo_retrieval/core.py)要求 `mode="self_annotation"` 且 `publication_status="published"`。程序核对 `config_sha256` 和 `settings.aggregation_sha256`，按清单核验示例集文件、选中索引及原文，并用 `results_sha256["selected/decisions.jsonl"]` 核对决策文件摘要。
+
+`span_f1` 和 `span_jaccard` 还会用 `results_sha256["aggregated/uncertainty_audit.jsonl"]` 核对实际读取的审计文件摘要，并检查原始采样位置及跨度标签证据。指定其他路径时也执行相同检查。`valid_votes`、`has_skill_votes`、`no_skill_votes` 及跨度的 `exact_votes` 都须为非负整数，票数必须与证据相符。
 
 ## 排序与伪标注
 
@@ -72,4 +74,8 @@ python .\code\trf_inference\preview.py --run-id trf-preview @shared `
 
 快照清单顶层只允许 `mode`（值为 `retrieval`）、`annotation`、`queries_sha256`、`parameters`、`sources`、`query_count`、`eligible_examples`、`vector_dimension`、`same_dataset`、`contents`、`created_at` 和 `identity`。`parameters` 仅含 `neighbors`、`examples`、`ranking_rule`、`tie_break`。`contents` 绑定 `records.json` 与 `selected_vectors.json` 的文件摘要，`identity` 由除自身和 `created_at` 外的清单字段计算。
 
-替换任一文件或混入旧产物会被拒绝。直接检索和快照检索保留相同的自标注来源字段，基线将其写入 `settings.upstream`。新建、预览和续跑均检查来源，续跑复用冻结提示词。当前模板的文字变动仅影响新运行。
+直接检索核验自标注文件和示例集身份，复用快照时核验快照身份、文件摘要和完整查询集。校验不通过时，程序拒绝加载。
+
+快照清单的 `annotation` 只含 `run_id` 和 `dataset_id`。两种检索方式都将这两个来源字段传给基线。基线在 `settings.upstream` 中用 `annotation` 记录示例集来源，用 `query_annotation` 记录目标句来源。另传 `--query-decisions` 时，程序会直接核验指定的自标注清单和决策文件。
+
+下游各阶段核对各自直接输入的摘要，仅读取来源标识时不再重复加载或校验上游共识配置。新建、预览和续跑均检查来源，续跑复用冻结提示词。当前模板的文字变动仅影响新运行。

@@ -51,11 +51,7 @@ def with_extra_field(manifest, path, field, value=True):
 
 
 def origin():
-    from common.consensus import frozen_consensus
-    return {"run_id": "fixture", "dataset_id": "fixture", "selected_count": 1,
-            **{key: "a"*64 for key in ("input_sha256", "selected_indexes_sha256",
-                                      "selected_sentences_sha256", "decisions_sha256", "audit_sha256")},
-            **frozen_consensus()}
+    return {"run_id": "fixture", "dataset_id": "fixture"}
 
 
 def trf_metadata(path, vector_path, decisions):
@@ -89,17 +85,23 @@ def publish_samples(path, rows, valid_counts=None):
     return sha256_file(output)
 
 
-def publish_decisions(path, audit=None, **kwargs):
+def publish_decisions(path, audit=None, *, parsed_sha256=None):
     from common.consensus import frozen_consensus
     from self_annotator.records import ARTIFACTS
     rows = read_jsonl(path)
-    if "parsed_sha256" not in kwargs and any(row["status"] == "unsolved" for row in rows):
-        kwargs["parsed_sha256"] = publish_samples(path, rows)
     digest = rows[0].get("source_sha256", "a" * 64)
     for row in rows:
         row.update(record_id=str(row["idx"]), dataset_id="fixture")
         row.setdefault("source_sha256", digest)
     atomic_write_jsonl(path, rows)
+    results_sha256 = {name: "a" * 64 for name in ARTIFACTS}
+    results_sha256["selected/decisions.jsonl"] = sha256_file(path)
+    if parsed_sha256 is None and any(row["status"] == "unsolved" for row in rows):
+        parsed_sha256 = publish_samples(path, rows)
+    if parsed_sha256 is not None:
+        results_sha256["parsed/samples.jsonl"] = parsed_sha256
+    if audit is not None:
+        results_sha256["aggregated/uncertainty_audit.jsonl"] = sha256_file(audit)
     manifest = {
         **header("self_annotation"), "status": "completed", "run_id": path.parent.parent.name,
         "publication_status": "published", "run_kind": "offline_reaggregation", "network_called": False,
@@ -112,9 +114,7 @@ def publish_decisions(path, audit=None, **kwargs):
                      "selected_indexes_sha256": sha256_json([r["idx"] for r in rows]),
                      "selected_sentences_sha256": sha256_json(sorted((r["idx"], r["sentence"]) for r in rows)),
                      **frozen_consensus()},
-        **{key: "a"*64 for key in ARTIFACTS},
-        "decisions_sha256": sha256_file(path), **kwargs,
-        **({"audit_sha256": sha256_file(audit)} if audit else {}),
+        "results_sha256": results_sha256,
     }
     manifest["config_sha256"] = checkpoint_identity(manifest)
     atomic_write_json(path.parent.parent / "manifest.json", manifest)

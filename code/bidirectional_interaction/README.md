@@ -11,8 +11,8 @@
 | 位置 | 角色 | 内容 | 何时变化 |
 | --- | --- | --- | --- |
 | 1–4 或 1–6，固定前缀 P | 两对或三对 user / assistant | 本方实际基线对话，保留原始顺序和字符 | 同一样本、同一分支内固定 |
-| 5 或 7，工作区 W | user | 当前轮次、总轮数、答案来源轮次、本方和对方上一轮的 `annotated_sentence` | 每轮整体替换 |
-| 6 或 8，交互任务 T | user | 专家身份、如何参考对方修正自己的标注、输出约束及目标原句 | 同一样本、同一分支内固定 |
+| 5 或 7，工作区 W | user | 当前轮次、总轮数、来源轮次、本方和对方上一轮的 `annotated_sentence` | 每轮整体替换。`revision_focus` 可在末尾附一行 `interaction_memory` |
+| 6 或 8，交互任务 T | user | 专家身份、如何参考对方修正自己的标注、输出约束及目标原句 | 基础任务固定。仅当 W 附有变化记录时，在输出约束前插入复核提示 |
 
 第 0 轮指双方原始 Stage 3 的预测。第一轮在 W 中再次显示本方初始预测，便于与对方对照。第 r 轮的两份 W 在调用任一模型之前一起冻结，均使用第 r−1 轮结果。无论两个请求的发出顺序和返回顺序如何，本轮先返回的答案最早只能在下一轮进入对方请求。
 
@@ -23,6 +23,18 @@
 每位专家只允许返回形如 `{"annotated_sentence":"Use <skill>SQL</skill> ."}` 的单字段 JSON。公共跨度解析器校验标签与原句，保留现有有限的乱码恢复规则，生成 `has_skill` 和 `spans`。
 
 [流程图和两轮请求示例](../../docs/interaction_flowcharts.md#双向交互示例)展示了具体消息。自我反思每轮重新分析证据和标注。双向交互每轮只更新各自的标注。需要一份最终答案时，可将两份预测交给 [Fusion Agent](../fusion_agent/README.md) 综合裁决。
+
+## 选择工作区
+
+`-InteractionWorkspace`（Python 为 `--interaction-workspace`）可选 `latest` 或 `revision_focus`。新建时默认 `latest`，W 展示上一轮双方的完整标注，T 直接用快照中的基础任务。两种策略在分支间都只传递技能跨度信息，示例、TRF 线索、Helpfulness 评分和理由只留在本方 `prefix`。K 轮仍为每句 2K 次逻辑调用，不增加蒸馏请求。
+
+**`revision_focus` 复核的是每位专家自己的轮间变化。** 第 1 轮（`source_round=0`）没有变化可比较。第 2 轮起，[revision.py](revision.py) 取最近最多 3 对已完成的预测，分别比较本方（`self`）和对方（`peer`）相邻两轮的标注。准备第 3 轮时比较第 0、1、2 轮，准备第 4 轮时只比较第 1、2、3 轮。若两人一直有分歧、各自却没改过，W 中的两份标注已显示这种分歧，不另记变化。
+
+1. 同一局部的 `X → Y → X` 合为一条，`returned_to_round` 指向最初的 X。片段在原句中重复才加 `region`，在该区域内仍有歧义才附 `before_offsets`、`after_offsets`。位置按原句 Unicode 码点从 0 起算，右端不含。
+2. 先选往返，再按轮次从新到旧、同轮 `actor="self"` 优先于 `actor="peer"`、原文位置从前到后排序。每位专家每次最多选 6 条，其中往返最多 4 条。往返满额后仍可选普通变化。
+3. W 末尾追加 `\n\ninteraction_memory: {"changes":[...]}`。T 在 `Skill is the only label.` 开始的最后 9 行之前插入 [`[Revision review]` 和复核要求](prompt_template/revision_common.txt)。若有 `region`，再在该提示前放一行[位置说明](../common/prompt_template/revision_region.txt)，多条共用。两处新增文本连同分隔换行合计最多 **1280 个 UTF-8 字节**。某条记录超限时整条跳过，继续尝试后续较短的记录。
+
+第 1 轮、窗口内无人修改或没有任何记录能入选时，W 和 T 都与同轮的 `latest` 逐字节相同。
 
 ## 输入和运行
 
@@ -41,8 +53,10 @@
   -RunId bidirectional-workspace-check `
   -TrfRun output/trf_inference/trf-baseline `
   -HelpfulnessRun output/helpfulness_inference/helpfulness-baseline `
-  -InteractionRounds 3 -Limit 3 -Preview
+  -InteractionRounds 3 -InteractionWorkspace revision_focus -Limit 3 -Preview
 ```
+
+只有 `revision_focus` 预览会在终端摘要中增加 `interaction_workspace`、`revision_memory`、`revision_prompt_pack`（指向 `input_snapshot.json#revision_prompt_pack`）和 `first_interaction_requests`。最后一项给出首个可交互样本的 `idx`、`round` 和两侧 `messages`。若无可用样本，该项为 `null`，并显示 `interaction_note`。预览不生成后续轮次的回答。
 
 正式运行独立写入 `output/bidirectional_interaction/<run-id>/`。Qwen 使用 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`，OpenAI 使用 `OPENAI_API_KEY` 和可选的 `OPENAI_BASE_URL`。
 
@@ -51,12 +65,12 @@
   -RunId bidirectional-workspace-r3 `
   -TrfRun output/trf_inference/trf-baseline `
   -HelpfulnessRun output/helpfulness_inference/helpfulness-baseline `
-  -InteractionRounds 3 -Workers 4
+  -InteractionRounds 3 -InteractionWorkspace revision_focus -Workers 4
 ```
 
-Python 入口为 `code/bidirectional_interaction/runner.py` 和同目录的 `preview.py`。参数为 `--run-id`、`--trf-run`、`--helpfulness-run`、`--interaction-rounds`、`--limit`、`--workers`、`--resume` 和 `--no-progress`。预览不接受恢复参数。
+Python 入口为 `code/bidirectional_interaction/runner.py` 和同目录的 `preview.py`。参数为 `--run-id`、`--trf-run`、`--helpfulness-run`、`--interaction-rounds`、`--interaction-workspace`、`--limit`、`--workers`、`--resume` 和 `--no-progress`。预览不接受恢复参数。
 
-新建时按双方清单的 `results_sha256` 核对预测、状态和过程文件。构造原始问答时直接读取两条基线保存的提示词。双向交互把双方原始问答和交互任务保存到 `input_snapshot.json`。新运行的输入摘要覆盖原句、来源状态、预测及模型回复，不包含用户提示词和交互任务文本。
+预览和正式运行各自冻结设置。`-Resume` / `--resume` 省略工作区参数时继承原策略，显式指定冲突值会在写文件和请求模型前报错。切换策略须换用新的 `-RunId` / `--run-id`。
 
 ## 并发请求
 
@@ -68,8 +82,8 @@ Python 入口为 `code/bidirectional_interaction/runner.py` 和同目录的 `pre
 
 | 文件 | 内容 |
 | --- | --- |
-| `manifest.json` | 模型配置、来源路径、轮数、输入数据摘要、状态、累计 `usage_summary` 和本次执行的 `performance` |
-| `input_snapshot.json` | 每句每个分支的 `prefix`、`task`、原始预测和来源状态 |
+| `manifest.json` | 工作区策略、模型配置、来源路径、轮数、输入数据摘要、状态、累计 `usage_summary` 和本次执行的 `performance` |
+| `input_snapshot.json` | `records` 保存每句各分支的 `prefix`、基础 `task`、原始预测和来源状态。`revision_focus` 另存共享的 `revision_prompt_pack` |
 | `checkpoints.jsonl` | 完整快照，含每句的 `checkpoint_sha256` 及各轮 `source_round`、双方 `workspace`、回复、预测、错误及 `usage_attempts` |
 | `checkpoint_updates.jsonl` | 最近快照之后的增量日志，记录后续轮次的两份工作区或单个分支的一次尝试，合并成功后清除 |
 | `rounds.jsonl` | 双方都完成的每一轮预测和 `agrees` |
@@ -87,7 +101,7 @@ Python 入口为 `code/bidirectional_interaction/runner.py` 和同目录的 `pre
 
 **恢复未结束的运行时，请保留同一目录中的快照和增量日志，并使用支持增量日志的入口。** 恢复按写入顺序读取完整行，忽略文件末尾因中断而未写入换行符的片段。已换行但无法解析的记录会报错。若快照已替换但日志仍在，已完成的轮次和已提交的尝试不会重复计数。
 
-恢复时先在内存中回放日志，核对两侧进度及用量，再修复滞后的输出。只用当前轮的冻结工作区重试尚未成功的分支。若最后一轮已完成但还有后续轮次，直接用这对预测准备下一轮。需要手动查看某次请求时，用快照中的 `prefix`、`task` 和断点中的 `workspace` 调用 `render_messages(prefix, workspace, task)`。
+恢复时先在内存中回放日志，核对两侧进度及用量，再修复滞后的输出。只重试当前轮尚未成功的分支。`revision_focus` 在写回前检查待续句两侧的基础任务和未完成分支的冻结 W。重试直接从 W 读取已选变化，按冻结提示包还原 T，不重扫历史来选取变化。只有开始新一轮时才根据已完成的预测生成新的 W。
 
 Workers 不参与恢复时的参数校验。可在串行与并发间切换，以下命令把上例调整为 2 个并发请求。
 
@@ -95,9 +109,16 @@ Workers 不参与恢复时的参数校验。可在串行与并发间切换，以
 .\scripts\bidirectional_interaction\run.ps1 -RunId bidirectional-workspace-r3 -Resume -Workers 2
 ```
 
-恢复时核对运行、分支配置、轮数和输入数据。重试直接使用快照中的 `prefix`、`task` 和断点中的 `workspace`，不重新生成或比对提示词。下一轮的 `workspace` 根据上一轮双方的预测生成。更改轮数或使用新版 T 时，请用新 Run ID 开始运行。续跑会沿用快照中的 T。
+**离线查看请求。** `latest` 可直接调用 `render_messages(prefix, workspace, task)`。`revision_focus` 先用 [render_task_for_workspace()](revision.py) 从冻结 W 和提示包还原本轮 T，再组装消息。要核查某条变化为何入选或被跳过，可调用同文件的 `explain_interaction_round(record, completed_steps, round_number, total_rounds, pack, config=...)`，传入该句断点中已完成的 `rounds`、快照提示包和清单中的 `revision_memory`。它按分支返回候选、入选项、跳过原因、`added_bytes` 及完整消息，不调用模型。
 
-`mode="bidirectional"` 的清单以 `sources.trf`、`sources.helpfulness` 记录两路来源，每路只含 `path` 和 `run_id`。`settings` 只含 `interaction_rounds`、`limit` 和 `branches`，每路配置只含 `model`、`generation`。`input_snapshot.json` 顶层只有 `records`。恢复时先检查字段集合，再核对 `config_sha256` 和 `input_sha256`。后者绑定原句、来源预测和实际回复。缺少必需字段、混入额外键或摘要不符时停止恢复。
+**冻结字段。** `mode="bidirectional"` 的 `sources.trf`、`sources.helpfulness` 各只含 `path`、`run_id`。`settings.branches` 中每路只含 `model`、`generation`。所有运行都必须显式保存 `settings.interaction_workspace`。
+
+| 策略 | `manifest.json` 的 `settings` | `input_snapshot.json` 顶层 |
+| --- | --- | --- |
+| `latest` | 仅 `interaction_workspace`、`interaction_rounds`、`limit`、`branches`，禁止 `revision_memory` | 仅 `records`，禁止 `revision_prompt_pack` |
+| `revision_focus` | 上述四项加 `revision_memory`，固定 `window_rounds=2`、`max_changes=6`、`max_returns=4`、`budget={"unit":"utf8_bytes","limit":1280}` | `records` 和 `revision_prompt_pack`，包内为 `common`、`region_note`、`suffix_lines=9` |
+
+`config_sha256` 绑定运行配置，包括工作区策略和可选的 `revision_memory`。`input_sha256` 仅从 `records` 的业务数据计算，包括原句、来源状态、预测及基线助手回复，排除用户提示词、基础任务文本和 `revision_prompt_pack`。字段缺失、多余或摘要不符都会阻止恢复。要改轮数或采用新版任务和提示包，请新建运行。
 
 正式断点与增量日志逐条核对 `checkpoint_sha256`，再检查当前轮位置、待执行分支的工作区和已完成分支的预测。恢复用量汇总时一并核对历史预测的跨度及各次用量，无需重新解析历史回复。所有检查通过后才修复输出并继续。原始来源可移走，若来源清单仍在则核对模型服务商。已全部完成的运行无需凭据。
 
@@ -127,7 +148,7 @@ Workers 不参与恢复时的参数校验。可在串行与并发间切换，以
 ## 离线测试
 
 ```powershell
-python -m pytest tests/test_bidirectional_interaction.py tests/test_bidirectional_concurrency.py tests/test_bidirectional_checkpoints.py -q
+python -m pytest tests/test_bidirectional_revision.py tests/test_bidirectional_interaction.py tests/test_bidirectional_concurrency.py tests/test_bidirectional_checkpoints.py -q
 ```
 
-伪客户端覆盖 1 至 10 轮的请求结构、两份 T 仅专家名称不同、同步冻结、真实 Stage 3 提示词、输入及断点校验、失败恢复、用量重建和 PowerShell 参数传递。并发测试控制两个分支的返回顺序，检查跨句独立推进、奇数并发上限、串并行输出一致、降并发恢复、Ctrl+C 和写盘中断。断点测试覆盖日志尾行截断、完整行损坏、合并中断和失败尝试的去重。
+伪客户端覆盖 1 至 10 轮的请求结构、基础任务仅专家名称不同、两侧视角、往返折叠、字节上限、冻结输入校验、同步冻结、真实 Stage 3 提示词、输入及断点校验、失败恢复、用量重建和 PowerShell 参数传递。并发测试控制两个分支的返回顺序，检查跨句独立推进、奇数并发上限、串并行输出一致、降并发恢复、Ctrl+C 和写盘中断。断点测试覆盖日志尾行截断、完整行损坏、合并中断和失败尝试的去重。

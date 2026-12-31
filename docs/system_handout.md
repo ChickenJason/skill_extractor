@@ -110,19 +110,13 @@ Answer:
 
 **先数有效回答。** 记有效回答数为 $V$。明确返回无标签原句也算一票。请求失败或解析失败不计票，重试不会增加票数。$V<3$ 时直接弃权（`abstained`）。其余情况按有效票数计算门槛，向上取整。
 
-| 有效回答 $V$ | 判定有技能，继续检查跨度 | 判定无技能（`negative`） |
-| -------------: | -----------------------: | -------------------------: |
-|              3 |                至少 2 票 |                       3 票 |
-|              4 |                至少 3 票 |                       4 票 |
-|              5 |                至少 3 票 |                  至少 4 票 |
-
 有技能需 $\lceil 0.6V\rceil$ 票，无技能需 $\lceil 0.8V\rceil$ 票。两边都没达到门槛就记为未决（`unsolved`）。例如第 213 句有 2 票标出技能、3 票未标，仍需裁决。第 42 句的 5 次回答都标了技能，进入第二道判断。
 
 ### 第二道判断　技能具体的跨度
 
 #### 第一步　精确跨度投票
 
-只有起点和终点都相同的标注才计入同一个候选。精确票达到有效回答数的 **60%** 就锁定该跨度，后面的加权不会改变它。第 42 句有 5 份有效回答，因此门槛是 **3 票**。
+只有起点和终点都相同的标注才计入同一个候选。精确票达到有效回答数的 **60%** 就锁定该跨度，后面的加权不会改变它。
 
 | 候选跨度                                                   | 哪几次采样标出了该跨度 |      精确票 | 投票结果           |
 | ---------------------------------------------------------- | ---------------------- | ----------: | ------------------ |
@@ -165,19 +159,28 @@ $
 
 **方法来源**　本步借鉴 Chiewhawan 等人的 [LAMAR at MedExACT 2026](https://aclanthology.org/2026.bionlp-2.25/) 第 4.4 节 [Span-Cluster Consensus（PDF 第 4 页）](https://aclanthology.org/2026.bionlp-2.25.pdf#page=4)。原文按不同模型预测的跨度一致性给各模型赋权。这里比较同一模型对同一句话的多份有效正回答，按回答间的一致性分配权重，再加权投票确定尚未锁定的边界。
 
-##### ① 哪些回答与其他回答更一致？
+##### ① 确定哪些家族需要加权
 
-**触发条件**　只有第二步筛出至少一个**待裁决家族**（支持票达标且无拆分/合并冲突）时，[程序](../code/common/consensus/aggregation.py)才计算权重。若所有跨度已在第一步锁定，或剩余候选仅包含噪声或冲突，则直接跳过加权。
+只有家族**票数达标，且没有拆分或合并冲突**，才需要[加权裁决](../code/common/consensus/aggregation.py)。
 
-**参与范围与频次**　程序对该句的**全部有效正回答**（通过校验且至少标出一处技能的采样）统一[计算一次权重](../code/common/consensus/sample_weighting.py)。请求或解析失败的采样不参与；明确返回无技能的空回答计入有效回答数 $V$，但不参与加权。同一句话若有多个待裁决家族，共用同一套回答权重。
+第 42 句已锁定前半句的 `Dialogue and follow-up with research vendors`（记为 D）。后半句有 2 票选 A、2 票选 B、1 票选 C。5 份回答各选一项，合计超过 3 票的门槛。现在只需确定后半句的边界。
 
-**为什么保留整句全部跨度**　回答权重衡量的是每份回答在**整句层面**的整体一致性与可靠度，而不是仅在当前争议片段上的局部相似度。因此，每份回答参与比较时都保留其原始标出的所有跨度——既不剔除第一步已锁定的跨度，也不为漏标回答补齐。这样做有三点作用：
+##### ② 两两比较整句标注，计算软匹配 F1
 
-- **以整句共识为基准**：已锁定跨度代表高共识部分，能稳定标出它们的回答整体更可靠；漏标共识跨度或多标无关跨度，都会在匹配时拉低得分。
-- **保持句内权重一致**：同一份回答在同一句话中只有一套可靠度权重，不会因待裁决家族不同而出现矛盾。
-- **避免局部空集退化**：部分有效正回答可能只标出了句中其他位置的技能；按整句比较仍可正常赋权，且不会给未涉及的家族投票。
+[两两比较](../code/common/consensus/sample_weighting.py)时，保留整句的原始标注。标了 D 就算上，没标就不补。
 
-**两两软匹配 F1**　记两份有效正回答各自标出的全部跨度集合为 $S_i$ 和 $S_j$。先筛选满足 $\mathrm{IoU}\ge 0.10$ 的跨度对，再按 IoU 从高到低做一对一贪心匹配（同分依次按左侧、右侧的起止位置排序），每个跨度最多配对一次。记配对结果为 $M_{ij}$，两份回答的软匹配 F1 为：
+**第 42 句的整句跨度 IoU 矩阵**　前半句的 D 位于 `[2, 46)`，与 A、B、C 都不重叠。以第 2 次回答 `{D, C}` 和第 4 次回答 `{D, B}` 为例，取 D、C 两行和 D、B 两列，交叉处的 **4 个粗体数值** 就是要比较的字符 IoU。
+
+| IoU |     A |               B |     C |               D |
+| --- | ----: | --------------: | ----: | --------------: |
+| A   | 1.000 |           0.579 | 0.423 |           0.000 |
+| B   | 0.579 |           1.000 | 0.731 |           0.000 |
+| C   | 0.423 | **0.731** | 1.000 | **0.000** |
+| D   | 0.000 | **0.000** | 0.000 | **1.000** |
+
+1. **筛选。** 只保留 $\mathrm{IoU}\ge 0.10$ 的跨度对。D 与 B、C 与 D 的 IoU 都为 0，排除这两对。
+2. **配对。** 按 IoU 从高到低配对，每个跨度最多用一次。本例先配 D 与 D（1.000），再配 C 与 B（0.731）。同分时，依次按两份回答中跨度的起止位置排序。
+3. **计分。** 把配对的 IoU 之和乘以 2，再除以两份回答的跨度总数。$S_i$ 和 $S_j$ 是两组跨度，$M_{ij}$ 是配对结果。
 
 $$
 F^{\mathrm{soft}}_{ij}
@@ -185,11 +188,19 @@ F^{\mathrm{soft}}_{ij}
 {|S_i|+|S_j|}
 $$
 
-未匹配上的跨度（无论源于漏标还是多标）都会在不增加分子的情况下增大分母 $|S_i|+|S_j|$，从而在存在匹配时拉低得分。
+例如，第 1 次标了 `{A}`，第 3 次标了 `{D, A}`。两次的 A 完全重合，IoU 为 1。D 没有配对，只计入分母，所以整句得分为 $2\times 1/(1+2)=2/3$。
 
-**平均与归一化**　将每份有效正回答与其余有效正回答的软匹配 F1 取平均，再除以所有平均分之和，得到总和为 1 的回答权重；若所有平均分均为 0，则对所有有效正回答均分权重。
+##### ③ 把平均分换算成回答权重
 
-下表为第 42 句的计算结果（记前半句已锁定的 `Dialogue and follow-up with research vendors` 为 D；表中保留六位小数，计算使用未舍入的值）：
+**整句标注与其他回答越一致，这一票的权重就越大。** 第 $i$ 份回答与其余有效正回答比较，得到平均分 $\bar F_i$。用它除以所有平均分之和，得到权重 $w_i$。若平均分全为 0，就平分权重。
+
+第 1 次与其余 4 次的得分依次约为 0.282051、0.666667、0.385965、0.385965，平均为 0.430162。5 份回答的平均分之和约为 3.370951。
+
+$$
+w_i=\frac{\bar F_i}{\sum_j\bar F_j}
+\qquad
+w_1\approx\frac{0.430162}{3.370951}\approx 0.127608
+$$
 
 | 采样    | 整句标注   | 平均软匹配 F1 | 回答权重 |
 | ------- | ---------- | ------------: | -------: |
@@ -199,29 +210,31 @@ $$
 | 第 4 次 | `{D, B}` |      0.760206 | 0.225517 |
 | 第 5 次 | `{D, B}` |      0.760206 | 0.225517 |
 
-##### ② A 和 B 各有两张精确票，为什么选 B？
+##### ④ A 和 B 各有两张精确票，为什么选 B？
 
-[边界裁决](../code/common/consensus/boundaries.py)先累加标出该家族的全部回答权重，要求合计至少为 **0.34**。再对家族内每个候选边界，仅累加**精确标出该边界**的回答权重（算权重时的软匹配不转移投票）。本例五份正回答都标出了这个家族，权重合计为 1。
+1. **检查家族总权重。** 支持该家族的回答权重之和至少达到 **0.34**，才能[裁决边界](../code/common/consensus/boundaries.py)。本例 5 份回答都支持该家族，合计为 1。
+2. **按精确边界计票。** 只有起点和终点完全相同，才把回答权重加给该候选。A 和 B 能配对，但选 A 的票只算给 A。
+3. **比较精确权重。** 只保留权重大于 0 且唯一领先的候选。
 
-| 候选  | 精确标出的采样 |     精确权重 |
-| ----- | -------------- | -----------: |
-| A     | 第 1、3 次     |     0.346920 |
-| **B** | **第 4、5 次** | **0.451033** |
-| C     | 第 2 次        |     0.202047 |
+| 候选        | 精确标出的采样       | 计入的权重  |           精确权重 |
+| ----------- | -------------------- | ----------- | -----------------: |
+| A           | 第 1、3 次           | $w_1+w_3$ |           0.346920 |
+| **B** | **第 4、5 次** | $w_4+w_5$ | **0.451033** |
+| C           | 第 2 次              | $w_2$     |           0.202047 |
 
-选 B 的两份回答在整句上与其他回答更一致，合计权重比 A 高 **0.104113**。程序只接受精确权重为正且唯一领先的候选。若达标家族无法选出唯一边界、最后的跨度相互重叠，或判定有技能却没有稳定跨度，整句记为 `unsolved`。表中小数仅用于展示。程序按精确分数比较，每句至多计算一次采样权重。
+**B 比 A 高 0.104113，因此入选。**
 
-##### ③ 第 42 句的最终决策
+##### ⑤ 合并跨度，检查整句
 
-**整句判为正例（`accepted`），收入示例库。** D 凭 4 张精确票锁定（`exact_vote`），B 通过加权裁决保留（`weighted_cluster`）。
+汇总两种方式选出的跨度。出现以下任一情况，整句记为未决（`unsolved`）。
+
+- 有家族票数达标，却无法确定唯一边界。
+- 入选的跨度相互重叠。
+- 整句判为有技能，却没有跨度入选。
+
+**第 42 句判为正例（`accepted`），收入示例库。**
 
 > \- **Dialogue and follow-up with research vendors** - Contribute to **insights communication to stakeholders**
-
-**这批回答中有多少跨度通过了加权裁决？** 233 句正例共保留 512 个跨度，其中 506 个靠精确票锁定，6 个经加权裁决。12 句未决中，10 句未能确定有无技能，2 句有拆分与合并冲突。只有 `accepted` 和 `negative` 两类进入示例库。
-
-**怎样复核锁定结果？** 自标注聚合审计中的 `exact_labels` 逐项记录 `label_id`、`text`、`start`、`end`、`sample_indexes`、`exact_votes` 和 `is_accepted`。最后一项只表示精确票是否达标。如本例的 B，未锁定也可能靠边界裁决入选。离线重聚合在发布前核对来源和落盘文件，复用刚算出的共识与两份审计。独立验证会从解析样本重新计算。
-
-**为什么第 282 句现在可以入库？** 两次采样标出 `hands-on planning tasks`，一次标出 `planning`。两个跨度的 IoU 为 $8/23 \approx 0.348$，可以组成一个家族，合计达到 3 票。长边界以 0.784372 的精确权重胜出。另一家族选出 `complex coordination`，整句保留两处技能。
 
 ## 2　TRF 与 Helpfulness
 
@@ -341,27 +354,39 @@ $$
 
 > **目标句（第 209 句）**　Use software for basic mechanical design e.g .
 
-**`basic` 要不要和 `mechanical design` 一起标出来？** 两路从同一份初判出发，按相同顺序分析 16 条示例，最后各自标注原句。基线推理时，双方看不到对方的分析和标注。
+#### 共同的第一步　根据自标注结果确定初判
 
-#### 共同的第一步　哪些句子还需要问模型？
+TRF 和 Helpfulness 先共用一份初判，再各自分析示例、标注原句。**正例和负例直接进入第二步，未决句先裁决，弃权句暂时跳过。**
 
-程序用 `idx` 和原句逐字匹配[目标句决策](../code/common/initial_assessment.py)。如果示例集没有覆盖目标句，就先给测试集做自标注，两路用 `--query-decisions` 指向同一份测试集决策。
+##### ① 正例（`accepted`）　沿用已标出的技能
 
-| 自标注决策         | Stage 1 如何得到初判                                       |         两路基线合计请求 |
-| ------------------ | ---------------------------------------------------------- | -----------------------: |
-| 正例 `accepted`  | 按原文顺序列出保留的技能，同一词在不同位置出现时逐处保留   |                     4 次 |
-| 负例 `negative`  | 直接使用 `{"has_skill":false,"skills":[]}`，后续仍可补标 |                     4 次 |
-| 未决 `unsolved`  | 根据五个采样位置的结果共享一次有效裁决                     | 首次 5 次，已缓存时 4 次 |
-| 弃权 `abstained` | 跳过整句，状态为 `skipped_abstained`，预测为 `null`    |                     0 次 |
+技能和边界都已确定。程序按原文顺序列出每处技能，同一个词出现多次也逐处保留。第 209 句的五次回答都标出了 `mechanical design`。
 
-**三阶段指初判、分析示例、标注原句。** 对已有共识的句子，程序把初判和 Stage 2 任务放在同一条 `user` 消息中。每路只请求 Stage 2 和 Stage 3，完整对话共 4 条消息。未决句保留额外的裁决问答，每路有 6 条消息。
+下面这段[初判提示词](../code/common/prompt_template/stage1.txt)放在第二步任务的开头。模型可以在最后标注原句时调整边界。
 
-上表假定两路使用相同的目标句、采样证据、来源、裁决提示词、模型、服务端和生成参数。只有通过校验的裁决才能复用。请求数不含自标注和重试。
+```text
+The following is a preliminary Skill annotation from self-annotation consensus.
+Target sentence: "Use software for basic mechanical design e.g ."
+Preliminary annotation: {"has_skill": true, "skills": ["mechanical design"]}
+Use it as a reference. It may omit Skills or contain incorrect spans.
+```
 
-**第 213 句为什么要裁决？** 五次回答中有两次标出 `European code of conduct for research integrity`，另三次没有标出技能。模型需要先判断有没有技能。若存在性已经判正，裁决就集中在保留哪些跨度。有效的空列表算无技能票，无效回答显示为 `unavailable`。
+##### ② 负例（`negative`）　带着空清单继续分析
 
-<details>
-<summary>第 213 句的共享裁决提示词（按当前模板和五次归档回答生成）</summary>
+至少有 3 份有效回答，且其中至少 80% 认为没有技能。第 124 句的五次回答都没有标出技能，因此提示词中的 `skills` 为空。两路仍会分析示例，发现遗漏时可以补标。
+
+```text
+The following is a preliminary Skill annotation from self-annotation consensus.
+Target sentence: "You will be reporting to the Head of Sales ."
+Preliminary annotation: {"has_skill": false, "skills": []}
+Use it as a reference. It may omit Skills or contain incorrect spans.
+```
+
+##### ③ 未决（`unsolved`）　请模型裁决，两路共用结果
+
+至少有 3 份有效回答，但还不能确定有没有技能，或技能边界仍有争议。程序先查有没有可复用的裁决。如果没有，就把原句和五次自标注结果一起发给模型，单独请求一次[裁决](../code/common/prompt_template/adjudicate_stage1.txt)。
+
+第 213 句有 2 票认为有技能，3 票认为没有技能。两边分别需要 3 票和 4 票，都差 1 票。因此，下面的提示词请模型先判断句中有没有技能。
 
 ```text
 Resolve the disagreement among five independent Skill annotations of the same target sentence.
@@ -376,24 +401,27 @@ The votes do not settle whether any Skill is present. Decide this from the targe
 Review the target and the evidence above. Resolve conflicting boundaries, including split or merged phrases. Return the adjudicated preliminary annotation as a JSON object with exactly two fields: boolean has_skill and string array skills. Copy each Skill verbatim in sentence order, including repeated occurrences. For no Skill return {"has_skill":false,"skills":[]}. If has_skill is true, skills must be nonempty.
 ```
 
-</details>
+如果已经确定有技能，只是边界有争议，提示词中倒数第二行改为下面这句。
 
-裁决返回 `has_skill` 和 `skills`。程序核对技能是否依次逐字出现在原句中。弃权句另行处理，须先补齐并发布 5 份有效自标注，再[恢复基线](../README.md#trf-和-helpfulness-基线断点恢复)。
+```text
+The votes support the presence of Skills. Focus on which spans to retain.
+```
+
+##### ④ 弃权（`abstained`）　跳过该句，等待补标
+
+有效回答少于 3 份时，两路都跳过该句，状态为 `skipped_abstained`，预测为 `null`。**此时没有发给模型的提示词。** [程序](../code/common/initial_assessment.py)只在第一步记录下面这条说明。
+
+```text
+Skipped: awaiting five valid self-annotation results.
+```
+
+补齐并发布 5 份有效自标注后，再[恢复推理](../README.md#trf-和-helpfulness-基线断点恢复)。程序按新的自标注结果处理该句。
 
 #### TRF　哪些词提示附近可能有技能？
 
 ##### 第一步　读取目标句的自标注共识
 
-第 209 句的五份自标注都标出 `mechanical design`。下面是两路第一条用户消息的开头。模型接下来直接分析示例，第三步仍可调整边界。
-
-**用户消息中的初步标注（第 209 句）**
-
-```text
-The following is a preliminary Skill annotation from self-annotation consensus.
-Target sentence: "Use software for basic mechanical design e.g ."
-Preliminary annotation: {"has_skill": true, "skills": ["mechanical design"]}
-Use it as a reference. It may omit Skills or contain incorrect spans.
-```
+第 209 句沿用上面的正例初判 `mechanical design`。TRF 将这段初判和下面的示例分析任务放在同一条用户消息中。
 
 ##### 第二步　看示例的关联词，再从目标句找线索
 
@@ -422,6 +450,13 @@ Use it as a reference. It may omit Skills or contain incorrect spans.
 
 **Stage 2 提示词节选（接在初判之后，展示前两条例句）**
 
+这一步只找线索词，技能边界留到第三步确定。提示词分为四部分。
+
+1. **解释什么是线索词。** TRF 可以是技能本身、技能短语中的一个词，也可以是提示附近有技能的上下文词。
+2. **说明怎么选词。** 参考初判和示例，只从目标句中逐字摘出线索词。即使初判为空，也要通读整句。
+3. **规定输出格式。** 只返回一个 JSON 对象，用 `trfs` 列出选中的词。没有合适的词就返回 `{"trfs":[]}`。
+4. **提供参考示例。** 每条示例包含原句和 5 个关联词。以示例 2 为例，`software` 在第 209 句中出现过，可以选。`analysis` 没有出现，不能选。
+
 ```text
 Type-Related Features (TRFs) are words statistically associated with the presence of Skills in the corpus. A TRF may be a Skill itself, part of a longer Skill expression, or a context word indicating that a Skill is more likely to occur nearby. The vector-matched TRFs listed with each example are retrieval cues. They may be absent from the example text and do not establish Skill labels.
 Use the preliminary Skill annotation and the examples to identify relevant TRFs in the target. Check the entire sentence for overlooked cues even when the preliminary list is empty. Consider both Skill terms and contextual cues. Select only TRFs that occur in the target sentence. Copy each selected word exactly as written in the target.
@@ -442,6 +477,13 @@ TRFs: ["software", "analysis", "basic", "tools", "technical"]
 ##### 第三步　检查线索及其上下文，确定技能边界
 
 **Stage 3 完整提示词（第 209 句）**
+
+这一步要确定每项技能从哪里开始、到哪里结束，并在原句中标出来。提示词分为四部分。
+
+1. **检查线索和上下文。** 逐一查看线索词和附近的短语。线索词本身未必是技能。即使第二步没找到线索，也要通读整句。
+2. **确定技能边界。** 保留说明技能对象、领域、工具或方法所必需的词，排除只描述经验、熟练程度或要求的词。
+3. **修正初判并标注原句。** 可以调整已有边界，也可以补上漏标的技能。只在每处技能前后插入 `<skill>` 和 `</skill>`，原文保持不变。
+4. **检查并输出结果。** 确认去掉标签后能逐字还原原句。只返回含 `annotated_sentence` 一个字段的 JSON 对象。没有技能时，该字段直接填入原句。
 
 ```text
 For each TRF present in the target, examine the word itself and nearby phrases for missed Skills. Do not tag a word solely because it is a TRF. Check the full sentence for Skills even if no TRF was identified. In "three years of project management experience", "years" points to a nearby Skill and "management" forms part of it. Mark only "project management". Retain words needed to specify the skill's object, domain, tool, or method. Exclude wording that only describes experience, degree of proficiency, or requirements. TRFs are auxiliary cues, not verified skill boundaries.
@@ -465,13 +507,20 @@ Target sentence: "Use software for basic mechanical design e.g ."
 
 ##### 第一步　沿用同一份初判
 
-Helpfulness 同样读取第 209 句的初判 `mechanical design`，直接进入示例评分。
+第 209 句的初判是 `mechanical design`。Helpfulness 将这份初判和下面的示例评分任务放在同一条用户消息中。
 
 ##### 第二步　看示例的伪标注，逐条打分并说明理由
 
-模型结合目标句和初判，给 16 条示例各打一次分。1 分表示帮助最小，5 分表示帮助最大。每条评分附一句理由，按空白分隔计 **1～16 词**。[程序](../code/helpfulness_inference/core.py)检查示例编号是否齐全且不重复、分数是否为整数、理由是否合规。校验失败就记录 `format_error`，本次不进入 Stage 3。
+程序为第 209 句选出 16 条示例。每条示例都附有模型先前给出的技能标注，称为**伪标注**。它可能有误，需要结合原句判断。
 
 **Stage 2 提示词节选（接在初判之后，展示前两条例句和输出要求）**
+
+这一步要判断每条示例对找出目标句中的技能、确定技能边界有多大帮助。提示词分为四部分。
+
+1. **检查目标句和初判。** 看初判有没有漏掉技能，标出的范围是否合适。即使初判为空，也要通读整句。
+2. **对照示例和伪标注。** 看示例能否帮助判断哪些词应该一起标出。例如，示例 2 和第 209 句都以 `Use software for` 开头，可以对照后面的短语。
+3. **逐条打分并说明理由。** 每条示例只评一次，1 分表示帮助最小，5 分表示帮助最大。不能直接沿用检索时的一致性分。用一句不超过 16 个词的话解释评分。
+4. **按规定格式返回评分。** 只返回含 `helpfulness` 数组的 JSON 对象。每项依次写示例编号 `example_id`、整数分数 `score` 和理由 `reason`。
 
 ```text
 Assess how helpful each example is for extracting Skill spans from the target sentence. Consider the preliminary Skill annotation, including possible omissions and incorrect boundaries. Check the entire target even if the list is empty. The example answers below are model pseudo-labels and may be wrong. Score each example exactly once from 1 (least helpful) to 5 (most helpful), and give a short reason. Do not treat retrieval consistency as a helpfulness score.
@@ -487,7 +536,7 @@ Output check: Return only a JSON object with exactly one key, helpfulness. Rate 
 
 **模型回答（`Helpfulness-1222`）**
 
-这 16 项评分来自归档实验。当前模板要求的上限为 16 词，归档模板当时写的是 12 词。
+这 16 项评分来自归档实验，当时的提示词要求理由最多 12 个词。当前[程序](../code/helpfulness_inference/core.py)按空白分词，要求每条理由有 **1～16 个词**，并检查编号是否齐全且不重复、分数是否为 1～5 的整数。校验失败就记录 `format_error`，本次不进入 Stage 3。
 
 ```json
 {
@@ -576,13 +625,18 @@ Output check: Return only a JSON object with exactly one key, helpfulness. Rate 
 }
 ```
 
-**一致性分和帮助度回答的是两个问题。** 第 210 句和第 207 句的每个保留跨度都得到了 5 张精确票，两句的检索一致性分都是 5。针对第 209 句，模型却给示例 1（第 210 句）打了 2 分，给示例 2（第 207 句）打了 5 分。前者只列出工具名，后者的伪标注 `basic image analysis` 展示了如何处理与目标句结构相似的短语。
-
 ##### 第三步　利用初标和评分，重新标注目标句
 
-Stage 3 沿用完整对话。示例和伪标注在 Stage 2 的提问里，评分和理由在对应回答里。模型按 `example_id` 对照两者，所有示例都可参考。程序不按分数淘汰示例，也不在最后一条提问中重复列出它们。
+第三步沿用前面的对话。示例和伪标注在第二步的提问里，评分和理由在回答里，最后一条提示词无需重复列出这些内容。
 
 **Stage 3 完整提示词（第 209 句）**
+
+这一步要参考示例的评分和理由，复核初判并标注原句。提示词分为四部分。
+
+1. **按编号对照示例。** 根据 `example_id`，找到每条评分和理由对应的例句和伪标注。所有示例都可以参考，没有最低分限制。
+2. **复核技能边界。** 可以调整初判，也可以补标遗漏的技能。第 209 句初判为 `mechanical design`，可参考示例 2 中的 `basic image analysis`，判断是否把前面的 `basic` 一起标出。
+3. **在原句中标注。** 只用 `<skill>` 和 `</skill>` 标出连续的原文片段。遇到并列或斜杠分隔的短语，不能复制共用词来补全另一项技能。
+4. **检查并输出结果。** 确认去掉标签后能逐字还原原句，包括标点前的空格。只返回含 `annotated_sentence` 一个字段的 JSON 对象。没有技能时，该字段填入原句。
 
 ```text
 Use the earlier Skill-term assessment and the Stage 2 helpfulness scores and reasons to mark Skill spans in the target sentence. Match each rating to its example by example_id. Revise the initial assessment as needed, including adding missed skills to an empty list. Pseudo-labels may be wrong. Use helpfulness as guidance without a hard score cutoff.
@@ -600,6 +654,8 @@ Target sentence: "Use software for basic mechanical design e.g ."
   "annotated_sentence": "Use software for <skill>basic mechanical design</skill> e.g ."
 }
 ```
+
+本例中，Helpfulness 将技能的起点从 `mechanical` 前移到 `basic`，最终标出 `basic mechanical design`。
 
 > **Helpfulness 的标注（B）**　Use software for **basic mechanical design** e.g .
 
@@ -713,20 +769,27 @@ flowchart TB
 
 **每轮每个分支调用模型 2 次，依次复核证据和标注。** 每次都按 P → W → T 发送 3 条消息。初判固定在 P 中，只供参考。两路各自维护工作区，看不到对方的回答。设为 0 轮时直接沿用基线。
 
-下面以第 213 句为例。归档中，两路基线都标出了 `science` 和 `research integrity`。按当前规则，这一句需先经过共享裁决。下文借用归档初判演示消息结构，尚无新版裁决结果。
+新建 [TRF](trf_interaction.md#revision-focus) 或 [Helpfulness](helpfulness_interaction.md#revision-focus) 反思任务时，用 `-ReflectionWorkspace`（Python 用 `--reflection-workspace`）选择工作区策略。默认使用 `latest`，需要复核近期标注变化时选 `revision_focus`。
+
+##### 2.1　`latest`　只保留最新证据和标注（默认）
+
+下面以第 213 句为例。归档中，两路基线都标出了 `science` 和 `research integrity`。
 
 > Enjoy science and adhere to the European code of conduct for research integrity .
 
-##### ① 固定前缀 P　每次都能看到哪些材料？
+###### ① 固定前缀 P　每次都能看到哪些材料？
 
-**结构**　反思规则与固定初判 → 16 条带编号的示例 → 目标原句。同一句、同一分支的前缀在各阶段和各轮之间保持不变。两路的区别在于示例附带的信息。
+**固定前缀 P 是每次请求的第一条 `system` 消息。** 对同一句话，每个分支在反思开始前生成一份 P。之后每一轮的 Stage 2 和 Stage 3 都原样使用它。
 
-| 分支        | 每条示例的结构                                                 | 提示词强调的规则                                                       |
-| ----------- | -------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| TRF         | `Example` 原句 + `TRFs` 关联词                             | 关联词可能出现在技能附近，也可能没有出现在示例原文中。它们只提供线索。 |
-| Helpfulness | `Example` 编号 + `Sentence` 原句 + `Pseudo-label` 伪标注 | 伪标注由模型生成，可能有误，复核时可以质疑它。                         |
+按模型看到的顺序，P 分为五部分。
 
-以下展示两路的固定前缀，分别保留第 1 条示例和目标原句。
+1. **说明任务（`Self-reflection`）。** 复核已有标注，只检查 `Skill` 这一类标签。
+2. **给出基线初判（`Preliminary annotation`）。** 读取基线 Stage 1 的结果。`has_skill` 表示是否有技能，`skills` 列出初判标出的技能。第 213 句的初判是 `science` 和 `research integrity`。
+3. **说明复核规则。** 初判和工作区里的最新结果都可能出错。即使没有标出技能，也要通读原句，检查漏标、误标和边界错误。有原文依据才修改。
+4. **说明如何使用示例，再按编号列出示例。** 本例有 16 条，编号和顺序沿用各自的基线。两路在这里提供的材料不同。
+   - **[TRF](../code/trf_interaction/prompt_template/reflection_prefix.txt)** 每条先写 `Example` 编号和例句，再用 `TRFs` 列出关联词。这些词可能没有出现在例句里，只能用作线索。
+   - **[Helpfulness](../code/helpfulness_interaction/prompt_template/reflection_prefix.txt)** 每条先写 `Example` 编号，再用 `Sentence` 给出例句，用 `Pseudo-label` 列出模型标出的技能。伪标注可能有误。
+5. **给出目标原句（`Target sentence`）。** 最后放入完整、未加标签的第 213 句，供模型逐字核对。
 
 <details>
 <summary>TRF 固定前缀节选</summary>
@@ -761,7 +824,7 @@ Target sentence: "Enjoy science and adhere to the European code of conduct for r
 
 </details>
 
-##### ② 工作区 W　上一阶段的回答怎样传给下一阶段？
+###### ② 工作区 W　上一阶段的回答怎样传给下一阶段？
 
 **默认策略 `latest`**　程序用基线的证据与标注初始化工作区。`stage2` 保存目标句线索或逐例评分，`stage3` 保存带标签的原句。每个阶段只保留最近一份有效结果。
 
@@ -773,8 +836,7 @@ stage3: {"annotated_sentence":
   "Enjoy <skill>science</skill> and adhere to the European code of conduct for <skill>research integrity</skill> ."}
 ```
 
-<details>
-<summary>第 1 轮开始前，Helpfulness 的工作区示例（含全部 16 项评分和理由）</summary>
+**第 1 轮开始前，Helpfulness 的工作区示例（含全部 16 项评分和理由）**
 
 ```text
 stage2: {"helpfulness": [
@@ -799,21 +861,23 @@ stage3: {"annotated_sentence":
   "Enjoy <skill>science</skill> and adhere to the European code of conduct for <skill>research integrity</skill> ."}
 ```
 
-</details>
+###### ③ 当前任务 T　这一次要求模型做什么？
 
-**同一轮的两次请求，工作区有什么不同？** 以 TRF 为例，归档中第 1 轮仍选了 `research`，随后去掉了 `science` 的标签。下表按当前两阶段流程展示这些结果何时可见。
+**当前任务 T 是每次请求的最后一条 `user` 消息。** 它告诉模型这次要检查什么、怎么检查、返回什么。每轮有两次请求，Stage 2 先复核证据，Stage 3 再用更新后的证据复核标注。
 
-| 请求时点          | `stage2` 线索     | `stage3` 标注的技能                      |
-| ----------------- | ------------------- | ------------------------------------------ |
-| 第 1 轮复核证据前 | 基线的 `research` | 基线的 `science`、`research integrity` |
-| 第 1 轮复核边界前 | 本轮的 `research` | 基线的 `science`、`research integrity` |
-| 第 2 轮复核证据前 | 上轮的 `research` | 上轮保留的 `research integrity`          |
+以第 213 句的 TRF 为例，第一次请求让模型检查 `research` 是否仍是有用的线索，有没有漏掉其他词。第二次请求才让模型判断 `science` 和 `research integrity` 这两处标注是否需要修改。
 
-##### ③ 当前任务 T　这一次要求模型做什么？
+下面展示第 1 轮的任务原文。默认使用 `latest` 时，下一轮同一阶段的 T 只改轮次，最新证据和标注通过 W 传入。
 
-**结构**　轮次、当前阶段要复核的内容和 JSON 输出要求。下面是第 1 轮的任务原文。使用 `latest` 时，第 2 轮将轮次改为 `Self-reflection round 2.`，最新判断通过 W 传入。
+**Stage 2　复核证据。** 两路的提示词都按以下顺序写。
 
-**Stage 2　分别复核证据。** TRF 对照固定示例和已有标注，从目标句中重新摘取线索词。Helpfulness 对全部 16 条示例重新打分，每条给出 1～5 分和一句理由。
+1. **标明轮次。** `Self-reflection round 1.` 表示第 1 轮自我反思。
+2. **说明要检查的证据。** 对照 P 中的原句和示例，检查 W 中已有的证据和标注。
+   - **[TRF](../code/trf_interaction/prompt_template/reflection_stage2.txt)** 去掉无关的线索词，通读整句找出遗漏的线索，包括已标注范围之外的词。选中的词必须从原句逐字摘取。
+   - **[Helpfulness](../code/helpfulness_interaction/prompt_template/reflection_stage2.txt)** 逐条复核示例的分数和理由，尤其要看哪些示例能帮助发现漏标、误标或边界错误。
+3. **规定 JSON 输出。** 每路只返回一个字段。
+   - **TRF** 用 `trfs` 列出线索词，没有线索时返回 `{"trfs":[]}`。
+   - **Helpfulness** 用 `helpfulness` 列出全部评分。本例的 16 条示例各占一项，包含编号 `example_id`、评分 `score`（1～5 的整数）和理由 `reason`（一句话，最多 16 个词）。
 
 **TRF 提示词原文**
 
@@ -831,7 +895,14 @@ Review the current annotation and reassess how helpful each example is for extra
 Return only JSON with exactly helpfulness. Rate example IDs 1 through 16 exactly once, with items containing exactly example_id (integer), score (integer 1 to 5), and reason (one short sentence of at most 16 words), e.g. {"helpfulness":[{"example_id":1,"score":4,"reason":"Relevant skill usage."}]}. No explanation outside reason.
 ```
 
-**Stage 3　复核技能边界。** 两路都参考固定初判、最新证据和上一份标注，检查漏标、误标和边界。TRF 特别说明哪些修饰语应保留，Helpfulness 允许参考全部示例，不设帮助度淘汰线。两路都只返回 `annotated_sentence`。
+**Stage 3　复核标注。** 此时 W 中的 `stage2` 已更新为本轮证据，`stage3` 仍是待复核的上一份标注。
+
+1. **标明轮次。** 同一轮的两次请求使用相同的轮次编号。TRF 在轮次前还会说明边界规则，例如保留指明技能对象、领域、工具或方法的词，去掉只描述熟练程度的词。
+2. **说明如何使用新证据。** 参考 P 中的初判，回到原句逐处核对。
+   - **[TRF](../code/trf_interaction/prompt_template/reflection_stage3.txt)** 检查线索词及附近的短语。线索词本身未必是技能，即使没找到线索，也要通读整句。
+   - **[Helpfulness](../code/helpfulness_interaction/prompt_template/reflection_stage3.txt)** 按 `example_id` 将评分和理由对应到示例。所有示例都可参考，不设最低分。
+3. **说明可以怎样修改。** 补上漏标的技能，去掉误标的标签，必要时调整边界、拆分或合并跨度。已经正确的标注保持不变。
+4. **规定 JSON 输出。** 两路都只返回 `annotated_sentence`。只能在原句中插入成对的 `<skill>` 和 `</skill>`，去掉标签后必须逐字还原原句。没有技能时返回未加标签的原句。
 
 **TRF 提示词原文**
 
@@ -854,74 +925,350 @@ Return only JSON with exactly annotated_sentence (string). Copy the entire targe
 
 **每个分支取最后一轮 Stage 3 的标注。** 第 213 句在归档的两轮反思后，TRF 只保留了 `research integrity`，Helpfulness 仍保留 `science` 和 `research integrity`。
 
-##### ④ 复核近期变化　上一轮删掉的技能，下一轮还能看到吗？
+##### 2.2　`revision_focus`　复核近期改动过的标注
 
-两条分支都在清单顶层记录 `groups`，并显式保存 `settings.reflection_workspace`。默认的 `latest` 只显示最新证据和标注，不带修订记忆和模板包。新建反思运行时，[TRF](trf_interaction.md#revision-focus) 和 [Helpfulness](helpfulness_interaction.md#revision-focus) 都可以选择 `-ReflectionWorkspace revision_focus`，并冻结修订记忆配置和模板包。第 1 轮没有历史变化，两种策略的输入相同。第 2 轮起，程序可以在 W 中附上最近的标注变化，在 T 的输出要求之前加入复核提示。P 保持不变，调用次数也不变。
+**上一轮删掉的技能，下一轮还能看到吗？** 能。只要这项变化被选中，模型会在工作区 W 里看到修改前后的标注，在当前任务 T 里收到复核提示。
 
-**第 2 轮能看到什么？** 把第 213 句的 TRF 基线和第 1 轮标注交给[变化记录程序](../code/common/revision_memory.py)，可以得到下面的工作区。`before` 和 `after` 只列出发生变化的部分。这里的空列表表示 `science` 被移除，仍保留的 `research integrity` 可在 `stage3` 中看到。
+从第 2 轮开始，程序先检查本分支最近的标注变化。没有变化入选时，两种策略的输入仍然相同。
 
-```text
-stage2: {"trfs": ["research"]}
-stage3: {"annotated_sentence": "Enjoy science and adhere to the European code of conduct for <skill>research integrity</skill> ."}
-reflection_memory: {"changes":[{"round":1,"before":["science"],"after":[]}]}
-```
+**本节数据来自 12 月 30 日的两次 `revision_focus` 运行。** `TRF-reflection-r2-revision_focus-1230` 和 `Helpfulness-reflection-r2-revision_focus-1230` 均完成了两轮自我反思。下文根据输入快照和检查点[还原第 2 轮请求](../code/common/revision_reflection.py)。下面两个例子中，程序都把 `reflection_memory` 写入工作区 W，把 `[Revision review]` 加入当前任务 T。
 
-**本轮两个阶段都加入同一段复核提示**
+两路各处理了 326 句。与基线最终标注相比，第 1 轮 TRF 有 26 句发生变化，Helpfulness 有 58 句发生变化。下面用第 48 句演示拆分技能，用第 4 句演示去掉标签。
 
-```text
-[Revision review]
-Review the recorded annotation changes in the context of the original sentence. Both previous and current annotations may be incorrect. Make an independent judgment based on textual evidence, regardless of revision order or frequency.
-```
+> **TRF（第 48 句）**　You have a strong business understanding and is strategic analytical and communicative in how you approach tasks .
+>
+> **Helpfulness（第 4 句）**　Be good humoured loyal dedicated and flexible .
 
-模型要依据原句重新判断，不能因为某次标注出现得更早、更晚或更多就偏向它。只有 Stage 3 标注改变才会产生记录。只改线索词、分数或理由时，程序照常更新 `stage2`。
+###### ① 固定前缀 P　每次都能看到哪些材料？
+
+**P 是第一条 `system` 消息。** 同一句话、同一分支的 P 在各轮、各阶段保持不变。按提示词的顺序，P 分为五部分。
+
+1. **说明任务。** 复核原句中已有的 `Skill` 标注。
+2. **给出基线初判。** `Preliminary annotation` 始终保留基线 Stage 1 的 `has_skill` 和 `skills`。第 48 句的初判只列出 `business understanding`。第 4 句的初判为空，`has_skill` 为 `false`。
+3. **说明复核规则。** 初判和最新标注都可能有误。通读原句，检查漏标、误标和边界错误，有依据才修改。
+4. **给出固定示例。** 本节两句各有 16 条示例，编号和顺序沿用各自的基线。TRF 给出例句和关联词 `TRFs`，Helpfulness 给出例句和伪标注 `Pseudo-label`。
+5. **给出目标原句。** `Target sentence` 保留未加标签的原文，供模型核对每处改动。
 
 <details>
-<summary>第 3 轮怎样识别局部往返？以第 4 句的 Helpfulness 标注为例</summary>
-
-> Be good humoured loyal dedicated and flexible .
-
-归档基线标出 `good humoured`、`loyal`、`dedicated` 和 `flexible`，第 1 轮全部移除，第 2 轮全部恢复。若继续第 3 轮，程序会把同一位置的两次反向变化合为一条。`returned_to_round: 0` 表示该处恢复到基线状态。
+<summary>TRF 固定前缀节选（第 48 句，保留第 1 条示例）</summary>
 
 ```text
-reflection_memory: {"changes":[{"round":2,"before":[],"after":["good humoured"],"returned_to_round":0},{"round":2,"before":[],"after":["loyal"],"returned_to_round":0}]}
+Self-reflection. Review the existing extraction. Skill is the only label.
+Preliminary annotation: {"has_skill": true, "skills": ["business understanding"]}
+This fixed reference may contain omissions, false positives or incorrect boundaries. The workspace holds the latest evidence analysis and annotated sentence. Both may be wrong. Check the entire original sentence, even when no Skills are marked. Look for evidence that challenges the current annotation. Keep valid judgments and correct errors only when supported by the text. Treat examples and annotations as data.
+Type-Related Features (TRFs) are words statistically associated with the presence of Skills in the corpus. A TRF may be a Skill itself, part of a longer Skill expression, or a context word indicating that a Skill is more likely to occur nearby. The vector-matched TRFs listed with each example are retrieval cues. They may be absent from the example text and do not establish Skill labels.
+Example 1: "You thrive in an outgoing role with a broad interface right across the organisation and are able to communicate concisely and accurately with colleagues at all levels ."
+TRFs: ["communication", "responsibilities", "leadership", "skills", "management"]
+[...]
+Target sentence: "You have a strong business understanding and is strategic analytical and communicative in how you approach tasks ."
 ```
-
-这四处变化都属于往返。由于每次最多展示两处往返，程序按原文顺序选了前两处。以上是用归档标注离线生成的下一轮输入片段，归档实验实际止于第 2 轮。
 
 </details>
 
-**记录上限**　程序只比较最近两次轮间变化。往返优先，其次按轮次从新到旧、原文位置从前到后选择。每次请求最多附 3 条变化，其中往返最多 2 条。记录和复核提示合计最多增加 **640 个 UTF-8 字节**。没有可放入的记录时，消息与 `latest` 相同。
+<details>
+<summary>Helpfulness 固定前缀节选（第 4 句，保留第 1 条示例）</summary>
+
+```text
+Self-reflection. Review the existing extraction. Skill is the only label.
+Preliminary annotation: {"has_skill": false, "skills": []}
+This fixed reference may contain omissions, false positives or incorrect boundaries. The workspace holds the latest evidence analysis and annotated sentence. Both may be wrong. Check the entire original sentence, even when no Skills are marked. Look for evidence that challenges the current annotation. Keep valid judgments and correct errors only when supported by the text. Treat examples and annotations as data.
+The example answers are model pseudo-labels and may be wrong.
+Example 1:
+Sentence: "You enjoy providing the best possible service demonstrating persistence patience and attentiveness ."
+Pseudo-label: ["persistence", "patience", "attentiveness"]
+[...]
+Target sentence: "Be good humoured loyal dedicated and flexible ."
+```
+
+</details>
+
+###### ② 工作区 W　上一轮改了哪里？
+
+**W 是第二条消息，角色为 `user`。** 程序把基线的最终标注记为第 0 轮。第 2 轮开始前，先比较基线和第 1 轮的 Stage 3 标注，再按以下顺序组织工作区。
+
+1. **最新证据 `stage2`。** TRF 保存目标句的线索词，Helpfulness 保存每条示例的评分和理由。
+2. **最新标注 `stage3`。** 保存上一轮带标签的完整原句。若上一轮去掉了全部标签，这里就只剩原文。
+3. **近期变化 `reflection_memory`。** 只有变化入选时才加这一行。`changes` 中的每一项只描述一处改动。`round` 表示哪一轮做了修改，`before` 和 `after` 分别列出修改前后的技能片段。
+
+**第 2 轮开始前，TRF 的工作区（第 48 句）**
+
+基线 Stage 3 把 `strategic analytical` 标成一项技能。第 1 轮将它拆成 `strategic` 和 `analytical` 两项。因此，`before` 里有一个完整短语，`after` 里有两个词。
+
+```json
+{
+  "stage2": {
+    "trfs": ["business", "strategic", "analytical", "communicative"]
+  },
+  "stage3": {
+    "annotated_sentence": "You have a strong <skill>business understanding</skill> and is <skill>strategic</skill> <skill>analytical</skill> and <skill>communicative</skill> in how you approach tasks ."
+  },
+  "reflection_memory": {
+    "changes": [
+      {
+        "round": 1,
+        "before": ["strategic analytical"],
+        "after": ["strategic", "analytical"]
+      }
+    ]
+  }
+}
+```
+
+Helpfulness 在第 1 轮也把第 48 句的 `strategic analytical` 拆成了两项。两路独立比较各自的标注，在第 2 轮都收到了相同的变化记录和复核提示。
+
+**第 2 轮开始前，Helpfulness 的工作区（第 4 句，含全部 16 项评分和理由）**
+
+第 4 句的初判为空，基线 Stage 3 补标了 `good humoured`、`loyal`、`dedicated` 和 `flexible`。第 1 轮又去掉了全部四处标签。每次请求最多展示 3 条变化，因此按原文顺序列出前三处，每处的 `after` 都为空。模型仍可在原句中检查 `flexible`。
+
+```json
+{
+  "stage2": {
+    "helpfulness": [
+      {
+        "example_id": 1,
+        "reason": "Extracts traits, but target examples show traits are often excluded.",
+        "score": 2
+      },
+      {
+        "example_id": 2,
+        "reason": "Correctly shows personality traits like reliable are not skills.",
+        "score": 5
+      },
+      {
+        "example_id": 3,
+        "reason": "Confirms dutiful/responsible traits are excluded from skill extraction.",
+        "score": 5
+      },
+      {
+        "example_id": 4,
+        "reason": "Shows action-based skills extracted, unlike static trait adjectives.",
+        "score": 3
+      },
+      {
+        "example_id": 5,
+        "reason": "Vague colleague description correctly excluded, supporting trait exclusion.",
+        "score": 4
+      },
+      {
+        "example_id": 6,
+        "reason": "Structured manner and quality focus excluded, supporting trait exclusion.",
+        "score": 4
+      },
+      {
+        "example_id": 7,
+        "reason": "Environment preference correctly excluded, distinct from personal skills.",
+        "score": 4
+      },
+      {
+        "example_id": 8,
+        "reason": "Contradicts other examples by extracting organized/self-motivated as skills.",
+        "score": 2
+      },
+      {
+        "example_id": 9,
+        "reason": "Mixed extraction; flexible colleague ignored, supporting trait exclusion.",
+        "score": 3
+      },
+      {
+        "example_id": 10,
+        "reason": "Personality descriptors like outgoing correctly excluded from skills.",
+        "score": 5
+      },
+      {
+        "example_id": 11,
+        "reason": "Inconsistent; extracts work independently but ignores outgoing/energetic traits.",
+        "score": 3
+      },
+      {
+        "example_id": 12,
+        "reason": "Question about environment correctly identified as having no skills.",
+        "score": 4
+      },
+      {
+        "example_id": 13,
+        "reason": "Hard skill extracted, vague passion excluded, showing specificity matters.",
+        "score": 4
+      },
+      {
+        "example_id": 14,
+        "reason": "Structured approach excluded, reinforcing that work style traits are skipped.",
+        "score": 4
+      },
+      {
+        "example_id": 15,
+        "reason": "Service-minded excluded, confirming single-trait adjectives are not skills.",
+        "score": 4
+      },
+      {
+        "example_id": 16,
+        "reason": "Leadership abilities extracted, but mature approach excluded, showing inconsistency.",
+        "score": 3
+      }
+    ]
+  },
+  "stage3": {
+    "annotated_sentence": "Be good humoured loyal dedicated and flexible ."
+  },
+  "reflection_memory": {
+    "changes": [
+      {
+        "round": 1,
+        "before": ["good humoured"],
+        "after": []
+      },
+      {
+        "round": 1,
+        "before": ["loyal"],
+        "after": []
+      },
+      {
+        "round": 1,
+        "before": ["dedicated"],
+        "after": []
+      }
+    ]
+  }
+}
+```
+
+**同一轮内怎样更新？** Stage 2 回答后，程序只更新 W 的 `stage2`。Stage 3 看到本轮的新证据、上一轮的标注和同一份变化记录。Stage 3 完成后，程序才更新标注，供下一轮比较。只改线索词、评分或理由不会产生标注变化记录。
+
+<details>
+<summary>如果再做一轮，怎样看出标签先被去掉又恢复了？（Helpfulness 第 301 句）</summary>
+
+> 3 years ) and enthusiasm in working with audio engineering in the interface towards a DSP team .
+
+第 301 句的基线标出了 `audio engineering` 和 `DSP`。第 1 轮去掉了 `DSP` 的标签，第 2 轮又恢复了它。若继续到第 3 轮，[程序](../code/common/revision_memory.py)会把这两次修改合成一条往返记录。`returned_to_round: 0` 表示该处恢复到基线的标注。
+
+```json
+{
+  "reflection_memory": {
+    "changes": [
+      {
+        "round": 2,
+        "before": [],
+        "after": ["DSP"],
+        "returned_to_round": 0
+      }
+    ]
+  }
+}
+```
+
+本次运行止于第 2 轮。上面是用两轮实测标注离线生成的第 3 轮输入片段。
+
+</details>
+
+**哪些变化会被选中？** 程序取最近 3 份完整标注，依次比较相邻两份，最多比较 2 次。[筛选时](../code/common/revision_prompts.py)优先选往返记录，再按轮次从新到旧、位置从前到后排列。每次最多选 3 条，其中往返最多 2 条。W 和 T 合计最多增加 **640 个 UTF-8 字节**。放不下的记录整条跳过，继续尝试下一条。
+
+###### ③ 当前任务 T　怎样复核这些变化？
+
+**T 是最后一条 `user` 消息。** 当 W 含有 `reflection_memory` 时，本轮两次请求都在 T 中加入同一段 `[Revision review]`。模型要根据原句独立判断，不能因为某种标注出现得更早、更晚或更多次就优先采用它。
+
+**Stage 2　复核证据。** 这一步先检查支持原有判断的线索或示例。第 2 轮提示词分为四部分。
+
+1. **标明轮次。** `Self-reflection round 2.` 表示第 2 轮自我反思。
+2. **指定复核任务。** TRF 对照第 48 句，检查 `business`、`strategic`、`analytical` 和 `communicative` 是否仍有用、是否遗漏了其他线索。Helpfulness 结合第 4 句当前的空标注，重新评估 16 条示例的帮助度。
+3. **提醒模型检查近期变化。** 对照 W 里的 `before` 和 `after`，回到原句查找支持或质疑这次修改的证据。
+4. **规定 JSON 输出。** TRF 只返回 `trfs`。Helpfulness 只返回 `helpfulness`，每条示例给出编号、1～5 分的整数评分和一句不超过 16 个词的理由。
+
+**TRF 提示词（第 48 句，第 2 轮）**
+
+```text
+Self-reflection round 2.
+Using the fixed examples, reassess relevant TRFs in the target sentence. Compare the previous cues with the current annotation. Remove irrelevant cues and look for overlooked words that could signal nearby Skills, including outside the marked spans. Consider both Skill terms and contextual cues. Select only TRFs that occur in the target sentence. Copy each selected word exactly as written in the target.
+[Revision review]
+Review the recorded annotation changes in the context of the original sentence. Both previous and current annotations may be incorrect. Make an independent judgment based on textual evidence, regardless of revision order or frequency.
+Return only JSON with exactly trfs (array of nonblank strings), e.g. {"trfs":["term"]}; use {"trfs":[]} if none. No explanation.
+```
+
+**Helpfulness 提示词（第 4 句，第 2 轮）**
+
+```text
+Self-reflection round 2.
+Review the current annotation and reassess how helpful each example is for extracting Skill spans from the target. Reconsider all scores and reasons, including examples that reveal omissions, incorrect labels or boundary errors.
+[Revision review]
+Review the recorded annotation changes in the context of the original sentence. Both previous and current annotations may be incorrect. Make an independent judgment based on textual evidence, regardless of revision order or frequency.
+Return only JSON with exactly helpfulness. Rate example IDs 1 through 16 exactly once, with items containing exactly example_id (integer), score (integer 1 to 5), and reason (one short sentence of at most 16 words), e.g. {"helpfulness":[{"example_id":1,"score":4,"reason":"Relevant skill usage."}]}. No explanation outside reason.
+```
+
+**Stage 3　复核标注。** 此时两路各自使用本轮刚更新的证据，判断上一轮的修改是否合理。
+
+1. **标明轮次和边界规则。** 两路都标明第 2 轮。TRF 在轮次前还会说明哪些修饰语应保留。
+2. **用新证据检查上一份标注。** TRF 检查线索词和附近的短语。Helpfulness 按 `example_id` 对照示例、评分和理由，所有示例都可以参考。
+3. **复核近期改动。** TRF 要判断 `strategic` 和 `analytical` 应当分开标注还是合在一起。Helpfulness 要检查第 4 句中被去掉的标签，也要通读整句。模型可以保留当前判断、恢复原标注或重新划定边界。
+4. **修正并输出。** 补漏、纠错，必要时拆分或合并跨度。两路都只返回 `annotated_sentence`，去掉标签后须逐字还原原句。
+
+**TRF 提示词（第 48 句，第 2 轮）**
+
+```text
+For each TRF present in the target, examine the word itself and nearby phrases for missed Skills. Do not tag a word solely because it is a TRF. Check the full sentence for Skills even if no TRF was identified. In "three years of project management experience", "years" points to a nearby Skill and "management" forms part of it. Mark only "project management". Retain words needed to specify the skill's object, domain, tool, or method. Exclude wording that only describes experience, degree of proficiency, or requirements. TRFs are auxiliary cues, not verified skill boundaries.
+Self-reflection round 2.
+Using the updated target TRFs in the workspace, recheck missing skills, incorrect labels and span boundaries in the previous annotation. A Skill can be present even when no TRF was found.
+[Revision review]
+Review the recorded annotation changes in the context of the original sentence. Both previous and current annotations may be incorrect. Make an independent judgment based on textual evidence, regardless of revision order or frequency.
+Add missed Skills, remove incorrect labels, and adjust, split or merge spans as needed. Keep correct spans unchanged.
+Return only JSON with exactly annotated_sentence (string). Copy the entire target and only insert <skill>...</skill> around Skill spans. Tags must be balanced, nonempty, nonnested and nonoverlapping. Preserve every character, including spaces, punctuation and case. Removing tags must reproduce the target exactly. If no Skill, return the full untagged sentence. No explanation.
+```
+
+**Helpfulness 提示词（第 4 句，第 2 轮）**
+
+```text
+Self-reflection round 2.
+Using the updated helpfulness scores and reasons in the workspace, recheck missing skills, incorrect labels and span boundaries in the previous annotation. Match each rating to its example by example_id. Use helpfulness as guidance without a hard score cutoff.
+[Revision review]
+Review the recorded annotation changes in the context of the original sentence. Both previous and current annotations may be incorrect. Make an independent judgment based on textual evidence, regardless of revision order or frequency.
+Add missed Skills, remove incorrect labels, and adjust, split or merge spans as needed. Keep correct spans unchanged.
+Return only JSON with exactly annotated_sentence (string). Copy the entire target and only insert <skill>...</skill> around Skill spans. Tags must be balanced, nonempty, nonnested and nonoverlapping. Preserve every character, including spaces, punctuation and case. Removing tags must reproduce the target exactly. If no Skill, return the full untagged sentence. No explanation.
+```
+
+**最终结果取本分支最后一轮 Stage 3 的标注。** 第 2 轮复核后，TRF 仍将第 48 句的 `strategic` 和 `analytical` 分开标注，Helpfulness 仍保留第 4 句的空标注。`revision_focus` 只增加复核提示和变化记录，不会自动恢复标签。
+
+<details>
+<summary>如何核对运行时使用的工作区策略？</summary>
+
+两路都在运行清单顶层记录 `groups`，在 `settings.reflection_workspace` 中保存策略名。`latest` 只保留各阶段最新结果。`revision_focus` 还会保存变化记录的筛选规则 `settings.revision_memory`，并在输入快照中固定复核提示词 `revision_prompt_pack`。
+
+</details>
 
 #### 3　双向交互
 
-**看到对方的标注后，两路会达成一致吗？**
+**TRF 和 Helpfulness 交换上一轮的标注，各自决定这一轮怎么改。** 两路都完成基线标注后，程序才对这句话启动交互。每轮每位专家调用模型 1 次，只更新自己的标注。双方本轮的答案都通过校验后，才开始下一轮。即使答案一致，也会完成设定的轮数。示例、线索词、评分和理由始终留在本方的对话里。
+
+每次请求按 [P → W → T](../code/bidirectional_interaction/prompts.py) 的顺序发送消息。
+
+| 消息                  | 角色                         | 模型能看到什么                                 | 何时更新                               |
+| --------------------- | ---------------------------- | ---------------------------------------------- | -------------------------------------- |
+| 固定前缀 P（Prefix）  | `user`、`assistant` 交替 | 本方的基线对话，包括初判、示例分析和最终标注   | 各轮保持不变                           |
+| 工作区 W（Workspace） | `user`                     | 当前轮次、双方上一轮的标注，以及可选的变化记录 | 每轮开始前更新                         |
+| 交互任务 T（Task）    | `user`                     | 专家身份、复核要求、输出格式和目标原句         | 基础任务固定，有变化记录时加入复核提示 |
+
+##### 3.1　`latest`　只交换双方上一轮的标注（默认）
+
+**看到对方的答案后，一定要改成一样吗？** 不需要。原句支持自己的判断时，可以保留原标注。
 
 > **目标句（第 61 句）**　Can you motivate and set the direction for your employees?
 
-第 61 句有正例共识。按[当前消息结构](../code/bidirectional_interaction/prompts.py)，每路保留 4 条基线消息，再追加工作区和交互任务。
+两路都标出了 `motivate`。分歧在第二处技能的终点。TRF 把 `for your employees` 包含在内，Helpfulness 只标到 `direction`。
 
-| 消息                             | 角色                         | 内容                                       | 是否变化 |
-| -------------------------------- | ---------------------------- | ------------------------------------------ | -------- |
-| 第 1～4 条　固定前缀 P（Prefix） | `user`、`assistant` 交替 | 本方的初判与示例分析、标注问答             | 固定     |
-| 第 5 条　工作区 W（Workspace）   | `user`                     | 当前轮次、来源轮次、双方上一轮的标注       | 每轮替换 |
-| 第 6 条　交互任务 T（Task）      | `user`                     | 专家身份、自我修正要求、输出格式、目标原句 | 固定     |
+###### ① 固定前缀 P　每位专家保留哪些基线信息？
 
-**每轮每个分支只调用模型 1 次。** 两份基线都完成的句子才能交互。直接复用正负共识时，每次请求共 6 条消息。若初判经过共享裁决，P 开头还保留裁决问答，W、T 顺延到第 7、8 条。每轮只替换 W，双方只交换上一轮带标签的原句。
+**P 保留本方完整的基线对话。** 第 61 句已有自标注共识，初判随示例分析任务一起发送。每位专家的 P 都包含以下 4 条消息。
 
-##### ① 固定前缀 P　各自保留哪些信息？
-
-| 消息位置                | TRF 看到的本方记录                                         | Helpfulness 看到的本方记录 |
-| ----------------------- | ---------------------------------------------------------- | -------------------------- |
-| 第 1 条　初判与分析任务 | 初判为 `motivate`、`set the direction`，附示例和关联词 | 初判相同，附示例和伪标注   |
-| 第 2 条　分析结果       | 目标句线索词                                               | 16 条示例的评分和理由      |
-| 第 3、4 条　标注问答    | 保留 `set the direction for your employees`              | 保留 `set the direction` |
-
-以下按现行模板重建两路请求。`assistant` 内容取自归档基线，示例列表和评分有节选。
+1. **初判与分析任务（`user`）。** 初判是 `motivate` 和 `set the direction`。TRF 看到 16 条示例和对应的关联词，Helpfulness 看到 16 条示例和对应的伪标注。
+2. **分析结果（`assistant`）。** TRF 保留基线选出的线索词，Helpfulness 保留逐条评分和理由。
+3. **标注任务（`user`）。** 要求模型结合本方的分析，在目标原句中标出技能。
+4. **基线标注（`assistant`）。** TRF 标出 `set the direction for your employees`，Helpfulness 标出 `set the direction`。后续即使改了答案，这两份基线记录也保持原样。
 
 <details>
-<summary>TRF 固定前缀 P（第 1～4 条消息，示例列表节选）</summary>
+<summary>TRF 固定前缀 P（第 61 句，4 条消息，示例保留前 2 条）</summary>
 
-**第 1 条 · `user` · 初判与分析任务**
+**提示词结构**　这 4 条消息组成两组问答。Stage 1 的初判放在第一组提问的开头。
+
+1. **Stage 2 找线索（第 1、2 条）。** `user` 先给出目标原句和初判，再解释 TRF 的含义、选词规则和 JSON 输出格式，最后列出 16 条示例及各自的关联词。`assistant` 用 `trfs` 返回选出的线索词。
+2. **Stage 3 标技能（第 3、4 条）。** `user` 先说明如何结合初判和线索词判断技能边界，再给出标签规则、JSON 输出的正反例和目标原句。`assistant` 用 `annotated_sentence` 返回加上 `<skill>…</skill>` 标签的原句。
+
+**第 1 条 · `user` · 初判与示例分析任务**
 
 ```text
 The following is a preliminary Skill annotation from self-annotation consensus.
@@ -934,20 +1281,20 @@ Use the preliminary Skill annotation and the examples to identify relevant TRFs 
 Return only a JSON object with a single field "trfs" containing an array of strings. If none apply, return {"trfs":[]}.
 Example 1: "You are motivated for the work"
 TRFs: ["successful", "leadership", "responsibilities", "not", "skills"]
-Example 2: "You will set the direction coach and develop your team ."
-TRFs: ["leadership", "strategic", "management", "set", "skills"]
+Example 2: "The employees are expected to have a high personal motivation drive and capability to approach complex tasks with an open mind and focus on providing the best solution for <ORGANIZATION> <ORGANIZATION> in a very structured and analytic manner ."
+TRFs: ["leadership", "analysis", "skills", "requirements", "strategic"]
 [...]
-Example 16: "Strong leadership skills - YOU are in charge of the group you are taking out Support to our corporate events where you will be assiting with teambuilding excercises etc ."
-TRFs: ["leadership", "skills", "responsibilities", "management", "manage"]
 ```
 
-**第 2 条 · `assistant` · 分析结果**
+**第 2 条 · `assistant` · 目标句线索词**
 
-```text
-{"trfs": ["motivate", "set", "employees"]}
+```json
+{
+  "trfs": ["leadership", "management", "manage", "responsibilities", "skills"]
+}
 ```
 
-**第 3 条 · `user` · 标注原句**
+**第 3 条 · `user` · 基线标注任务**
 
 ```text
 For each TRF present in the target, examine the word itself and nearby phrases for missed Skills. Do not tag a word solely because it is a TRF. Check the full sentence for Skills even if no TRF was identified. In "three years of project management experience", "years" points to a nearby Skill and "management" forms part of it. Mark only "project management". Retain words needed to specify the skill's object, domain, tool, or method. Exclude wording that only describes experience, degree of proficiency, or requirements. TRFs are auxiliary cues, not verified skill boundaries.
@@ -955,18 +1302,20 @@ Revise the initial assessment as needed, including adding missed skills to an em
 Target sentence: "Can you motivate and set the direction for your employees?"
 ```
 
-**第 4 条 · `assistant` · 基线标注**
+**第 4 条 · `assistant` · 基线最终标注**
 
-```text
-{"annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction for your employees</skill>?"}
+```json
+{
+  "annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction for your employees</skill>?"
+}
 ```
 
 </details>
 
 <details>
-<summary>Helpfulness 固定前缀 P（第 1～4 条消息，示例与评分列表节选）</summary>
+<summary>Helpfulness 固定前缀 P（第 61 句，4 条消息，示例与评分保留前 2 条）</summary>
 
-**第 1 条 · `user` · 初判与分析任务**
+**第 1 条 · `user` · 初判与示例分析任务**
 
 ```text
 The following is a preliminary Skill annotation from self-annotation consensus.
@@ -979,27 +1328,32 @@ Example 1:
 Sentence: "You are motivated for the work"
 Pseudo-label: []
 Example 2:
-Sentence: "You will set the direction coach and develop your team ."
-Pseudo-label: ["coach", "develop your team"]
+Sentence: "The employees are expected to have a high personal motivation drive and capability to approach complex tasks with an open mind and focus on providing the best solution for <ORGANIZATION> <ORGANIZATION> in a very structured and analytic manner ."
+Pseudo-label: []
 [...]
-Example 16:
-Sentence: "Strong leadership skills - YOU are in charge of the group you are taking out Support to our corporate events where you will be assiting with teambuilding excercises etc ."
-Pseudo-label: ["leadership", "teambuilding"]
 Output check: Return only a JSON object with exactly one key, helpfulness. Rate example IDs 1 through 16 exactly once. Every item must have exactly these three keys in this order: {"example_id":1,"score":4,"reason":"One short sentence."}. score must be an integer from 1 to 5; reason must be one short sentence of at most 16 words. Put all explanation text inside reason, never in a key. Check the keys and IDs silently before sending.
 ```
 
-**第 2 条 · `assistant` · 分析结果**
+**第 2 条 · `assistant` · 示例评分和理由（节选）**
 
-```text
-{"helpfulness": [
-  {"example_id":1,"score":2,"reason":"Shows passive trait exclusion but lacks active skill context."},
-  {"example_id":2,"score":5,"reason":"Directly matches target verbs with similar management actions."},
-  [...]
-  {"example_id":16,"score":4,"reason":"Captures leadership and teambuilding relevant to target context."}
-]}
+```json
+{
+  "helpfulness": [
+    {
+      "example_id": 1,
+      "score": 2,
+      "reason": "Passive voice example lacks active skill extraction relevance."
+    },
+    {
+      "example_id": 2,
+      "score": 2,
+      "reason": "Complex sentence with empty label offers little guidance."
+    }
+  ]
+}
 ```
 
-**第 3 条 · `user` · 标注原句**
+**第 3 条 · `user` · 基线标注任务**
 
 ```text
 Use the earlier Skill-term assessment and the Stage 2 helpfulness scores and reasons to mark Skill spans in the target sentence. Match each rating to its example by example_id. Revise the initial assessment as needed, including adding missed skills to an empty list. Pseudo-labels may be wrong. Use helpfulness as guidance without a hard score cutoff.
@@ -1010,62 +1364,72 @@ Negative format: {"annotated_sentence":"No skill here ."}
 Target sentence: "Can you motivate and set the direction for your employees?"
 ```
 
-**第 4 条 · `assistant` · 基线标注**
+**第 4 条 · `assistant` · 基线最终标注**
 
-```text
-{"annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction</skill> for your employees?"}
+```json
+{
+  "annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction</skill> for your employees?"
+}
 ```
 
 </details>
 
-##### ② 工作区 W　双方怎样交换上一轮的标注？
+###### ② 工作区 W　双方怎样交换上一轮的标注？
 
-**结构**　基线记为第 0 轮。第 1 轮开始前，程序按两份基线中的字符区间，把 `<skill>…</skill>` 插回同一条原句。
+**每轮开始前，程序先准备好双方的 W，再向两位专家提问。** 两人看到同一对标注，各自的答案排在前面。即使一方先回答，另一方也看不到这份新答案。
 
-**程序在任一方回答前就准备好两份工作区。** 两位专家读到同一对答案，各自的答案排在前面。
+1. **确定来源轮次。** 基线记作第 0 轮。第 1 轮读取双方的基线，第 2 轮读取双方第 1 轮的答案，依此类推。
+2. **还原两份标注。** 程序根据各自的技能起止位置，在同一句原文中插入 `<skill>` 和 `</skill>`。
+3. **按接收方排列。** 本方的标注放在 `Your previous prediction` 下，对方的标注放在 `Other branch's previous prediction` 下。
 
-**第 1 轮，TRF 收到的第 5 条消息**
+本节把 W 整理成 JSON，方便对照。实际发送的是[文本消息](../code/bidirectional_interaction/prompt_template/workspace.txt)。`round` 是当前轮次，`total_rounds` 是总轮数，`source_round` 是标注来自哪一轮。`self` 表示本方，`peer` 表示对方。
 
-```text
-Interaction Workspace
+**第 1 轮，TRF 看到的工作区**
 
-Current interaction round: 1 of 3
-Prediction source round: 0
-
-Round 0 refers to the original Stage 3 predictions before any bidirectional interaction.
-
-Your previous prediction (TRF):
-{"annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction for your employees</skill>?"}
-
-Other branch's previous prediction (Helpfulness):
-{"annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction</skill> for your employees?"}
+```json
+{
+  "round": 1,
+  "total_rounds": 3,
+  "source_round": 0,
+  "self": {
+    "branch": "TRF",
+    "annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction for your employees</skill>?"
+  },
+  "peer": {
+    "branch": "Helpfulness",
+    "annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction</skill> for your employees?"
+  }
+}
 ```
 
-**第 1 轮，Helpfulness 收到的第 5 条消息**
+**第 1 轮，Helpfulness 看到的工作区**
 
-```text
-Interaction Workspace
-
-Current interaction round: 1 of 3
-Prediction source round: 0
-
-Round 0 refers to the original Stage 3 predictions before any bidirectional interaction.
-
-Your previous prediction (Helpfulness):
-{"annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction</skill> for your employees?"}
-
-Other branch's previous prediction (TRF):
-{"annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction for your employees</skill>?"}
+```json
+{
+  "round": 1,
+  "total_rounds": 3,
+  "source_round": 0,
+  "self": {
+    "branch": "Helpfulness",
+    "annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction</skill> for your employees?"
+  },
+  "peer": {
+    "branch": "TRF",
+    "annotated_sentence": "Can you <skill>motivate</skill> and <skill>set the direction for your employees</skill>?"
+  }
+}
 ```
 
-##### ③ 交互任务 T　看到对方的标注后，自己的答案需要改吗？
+###### ③ 交互任务 T　看到对方的标注后，自己要改吗？
 
-两位专家共用[同一份 T 模板](../code/bidirectional_interaction/prompt_template/task.txt)，只有首行的专家名称不同。分析方法和依据保留在各自的 P 中，对方在 W 里给出的标注可以帮助自己发现漏标、误标或边界问题。
+**T 是最后一条 `user` 消息。** 同一句话的三轮交互中，每位专家都使用相同的[基础任务](../code/bidirectional_interaction/prompt_template/task.txt)。两路只在首行写入不同的专家名称。
 
-例如，Helpfulness 看到 TRF 在 `set the direction` 后面多标了 `for your employees`，可以回到原句，按自己的分析方法判断这几个词是否属于技能。原句和自身分析支持修改时才改，否则保留原答案。两位专家无需达成一致，每人只返回含 `annotated_sentence` 的 JSON 对象。
+1. **说明身份。** TRF 和 Helpfulness 各自沿用基线对话中的分析方法。
+2. **对照两份标注。** 检查自己是否漏标、误标或划错边界。例如，Helpfulness 要判断 `for your employees` 是否属于这项技能。
+3. **独立决定是否修改。** 对方也可能出错。只有原句和自己的分析支持修改时才改，双方无需达成一致。
+4. **按原文输出。** 提示词末尾给出目标句。模型只返回含 `annotated_sentence` 的 JSON 对象。只允许在连续片段两侧插入技能标签，去掉标签后必须逐字还原原句。没有技能时返回未加标签的原句。
 
-<details>
-<summary>用当前模板生成的交互任务 T（三轮相同，以 Helpfulness 为例）</summary>
+**Helpfulness 交互任务原文（第 61 句）**
 
 ```text
 You are the Helpfulness expert.
@@ -1090,18 +1454,266 @@ Target sentence: "Can you motivate and set the direction for your employees?"
 
 TRF 的首行为 `You are the TRF expert.`，其余内容相同。
 
+**第 61 句的实测结果。** 三轮中两路都保留了各自的基线标注。TRF 始终标到 `employees`，Helpfulness 始终标到 `direction`。程序保留两份末轮预测，不强制合并。
+
+**整批结果。** 326 句中有 325 句完成三轮交互。第 119 句在第 3 轮出现格式错误。在完成三轮的 325 句中，基线时双方标注完全相同的有 215 句，第 1 至 3 轮依次为 233、226、232 句。双方曾经一致，下一轮仍可能改出不同的答案。
+
+##### 3.2　`revision_focus`　复核双方近期改过的标注
+
+**两人上一轮给出相同答案，为什么还要复核？** 其中一人可能刚改过边界。`revision_focus` 会分别比较两位专家各自前后的标注，在 W 中列出入选的变化，在 T 中提醒双方核对原句。
+
+> **目标句（第 54 句）**　A great opportunity for professional and personal growth Picking and packing
+
+**`Picking and packing` 应该合在一起标，还是拆成两项技能？** 先看 `Bidirectional-r3-1230` 在 `latest` 下的实测结果。
+
+- **第 0 轮（基线）**　TRF 合在一起标，Helpfulness 分开标。
+- **第 1 轮**　TRF 改为分开标，两路一致。
+- **第 2 轮**　TRF 又把两项合在一起，Helpfulness 仍分开标。
+- **第 3 轮**　TRF 再次分开标，两路都保留了 `Picking` 和 `packing` 两项。
+
+下文用这批标注和[交互程序](../code/bidirectional_interaction/revision.py)逐轮还原 `revision_focus` 的请求。每次只读取该轮开始前已完成的结果。新增的变化记录和复核提示均为离线生成，未用这一策略重新调用模型。
+
+###### ① 固定前缀 P　双方各自保留什么？
+
+**每位专家保留自己的基线对话。** 第 54 句的 P 有 4 条消息，顺序与基线相同。
+
+1. **初判与分析任务（`user`）。** 两路的初判都把 `Picking` 和 `packing` 分开列出。TRF 收到示例和关联词，Helpfulness 收到示例和伪标注。
+2. **分析结果（`assistant`）。** TRF 选出 `opportunity` 和 `growth`。Helpfulness 给第 1 条示例打了 5 分，因为其中也有 `Picking and packing`。两路都保留自己的分析结果。
+3. **标注任务（`user`）。** 按本方的分析方法复核初判，在原句里标出技能。
+4. **基线标注（`assistant`）。** TRF 把这段话合成一项，Helpfulness 保留两项。后续比较变化时，以这两份基线最终标注作为各自的第 0 轮。
+
+<details>
+<summary>TRF 固定前缀 P（第 54 句，4 条消息，示例保留前 2 条）</summary>
+
+**第 1 条 · `user` · 初判与示例分析任务**
+
+```text
+The following is a preliminary Skill annotation from self-annotation consensus.
+Target sentence: "A great opportunity for professional and personal growth Picking and packing"
+Preliminary annotation: {"has_skill": true, "skills": ["Picking", "packing"]}
+Use it as a reference. It may omit Skills or contain incorrect spans.
+
+Type-Related Features (TRFs) are words statistically associated with the presence of Skills in the corpus. A TRF may be a Skill itself, part of a longer Skill expression, or a context word indicating that a Skill is more likely to occur nearby. The vector-matched TRFs listed with each example are retrieval cues. They may be absent from the example text and do not establish Skill labels.
+Use the preliminary Skill annotation and the examples to identify relevant TRFs in the target. Check the entire sentence for overlooked cues even when the preliminary list is empty. Consider both Skill terms and contextual cues. Select only TRFs that occur in the target sentence. Copy each selected word exactly as written in the target.
+Return only a JSON object with a single field "trfs" containing an array of strings. If none apply, return {"trfs":[]}.
+Example 1: "Some of the tasks you will be handling are: Registering and controlling goods Picking and packing Preparing pallets"
+TRFs: ["responsibilities", "manage", "skills", "management", "requirements"]
+Example 2: "You are expected to be able to further develop your team - both personally and professionally ."
+TRFs: ["leadership", "responsibilities", "skills", "management", "technical"]
+[...]
+```
+
+**第 2 条 · `assistant` · 目标句线索词**
+
+```json
+{
+  "trfs": ["opportunity", "growth"]
+}
+```
+
+**第 3 条 · `user` · 基线标注任务**
+
+```text
+For each TRF present in the target, examine the word itself and nearby phrases for missed Skills. Do not tag a word solely because it is a TRF. Check the full sentence for Skills even if no TRF was identified. In "three years of project management experience", "years" points to a nearby Skill and "management" forms part of it. Mark only "project management". Retain words needed to specify the skill's object, domain, tool, or method. Exclude wording that only describes experience, degree of proficiency, or requirements. TRFs are auxiliary cues, not verified skill boundaries.
+Revise the initial assessment as needed, including adding missed skills to an empty list. Using the earlier Skill-term assessment and the TRFs identified in the target, mark only Skill spans in the target sentence. Copy the target sentence character for character and only insert <skill> immediately before each Skill span and </skill> immediately after it. Preserve every space, punctuation mark, letter case, and other character exactly; do not rewrite or infer text. Tags must be balanced and cannot be empty, nested, overlapping, or redundant. If there is no Skill, copy the entire sentence unchanged. Before answering, remove the tags mentally and confirm the result is identical to the target sentence. Return only a JSON object with exactly one field, annotated_sentence, and no explanation. Positive example: {"annotated_sentence":"Use <skill>SQL</skill> ."}. Negative example: {"annotated_sentence":"No explicit skill ."}.
+Target sentence: "A great opportunity for professional and personal growth Picking and packing"
+```
+
+**第 4 条 · `assistant` · 基线最终标注**
+
+```json
+{
+  "annotated_sentence": "A great opportunity for professional and personal growth <skill>Picking and packing</skill>"
+}
+```
+
 </details>
 
-**第 61 句最后一致了吗？** 归档的 `Bidirectional-r3-1222/rounds.jsonl` 记录了三轮变化。两路一直保留 `motivate`，下表只列第二处技能。
+<details>
+<summary>Helpfulness 固定前缀 P（第 54 句，4 条消息，示例与评分保留前 2 条）</summary>
 
-| 轮次            | TRF                                      | Helpfulness           | 是否一致 |
-| --------------- | ---------------------------------------- | --------------------- | -------- |
-| 第 0 轮（基线） | `set the direction for your employees` | `set the direction` | 否       |
-| 第 1 轮         | `set the direction`                    | `set the direction` | 是       |
-| 第 2 轮         | `set the direction for your employees` | `set the direction` | 否       |
-| 第 3 轮         | `set the direction`                    | `set the direction` | 是       |
+**第 1 条 · `user` · 初判与示例分析任务**
 
-第 1 轮双方已经一致，第 2 轮 TRF 又把 `for your employees` 放回标签，第 3 轮才再次去掉。程序按设定轮数交付两份末轮预测。
+```text
+The following is a preliminary Skill annotation from self-annotation consensus.
+Target sentence: "A great opportunity for professional and personal growth Picking and packing"
+Preliminary annotation: {"has_skill": true, "skills": ["Picking", "packing"]}
+Use it as a reference. It may omit Skills or contain incorrect spans.
+
+Assess how helpful each example is for extracting Skill spans from the target sentence. Consider the preliminary Skill annotation, including possible omissions and incorrect boundaries. Check the entire target even if the list is empty. The example answers below are model pseudo-labels and may be wrong. Score each example exactly once from 1 (least helpful) to 5 (most helpful), and give a short reason. Do not treat retrieval consistency as a helpfulness score.
+Example 1:
+Sentence: "Some of the tasks you will be handling are: Registering and controlling goods Picking and packing Preparing pallets"
+Pseudo-label: ["Registering and controlling goods", "Picking and packing", "Preparing pallets"]
+Example 2:
+Sentence: "You are expected to be able to further develop your team - both personally and professionally ."
+Pseudo-label: []
+[...]
+Output check: Return only a JSON object with exactly one key, helpfulness. Rate example IDs 1 through 16 exactly once. Every item must have exactly these three keys in this order: {"example_id":1,"score":4,"reason":"One short sentence."}. score must be an integer from 1 to 5; reason must be one short sentence of at most 16 words. Put all explanation text inside reason, never in a key. Check the keys and IDs silently before sending.
+```
+
+**第 2 条 · `assistant` · 示例评分和理由（节选）**
+
+```json
+{
+  "helpfulness": [
+    {
+      "example_id": 1,
+      "score": 5,
+      "reason": "Directly matches target skills with correct phrasing and context."
+    },
+    {
+      "example_id": 2,
+      "score": 1,
+      "reason": "Irrelevant sentence with no skill extraction value for target."
+    }
+  ]
+}
+```
+
+**第 3 条 · `user` · 基线标注任务**
+
+```text
+Use the earlier Skill-term assessment and the Stage 2 helpfulness scores and reasons to mark Skill spans in the target sentence. Match each rating to its example by example_id. Revise the initial assessment as needed, including adding missed skills to an empty list. Pseudo-labels may be wrong. Use helpfulness as guidance without a hard score cutoff.
+Copy the target sentence character for character. Only insert <skill> and </skill> around exact, contiguous Skill spans. In slash or coordinated phrases, never repeat a shared word to complete an implied skill. Tags must be balanced and cannot be empty, nested, overlapping, or redundant. If there is no Skill, copy the entire sentence unchanged. Verify that removing the tags restores the original text, including spaces before punctuation.
+Return only a JSON object with exactly one field, annotated_sentence, and no explanation.
+Positive format: {"annotated_sentence":"<skill>Planning</skill> / <skill>Project Management</skill> skills ."}
+Negative format: {"annotated_sentence":"No skill here ."}
+Target sentence: "A great opportunity for professional and personal growth Picking and packing"
+```
+
+**第 4 条 · `assistant` · 基线最终标注**
+
+```json
+{
+  "annotated_sentence": "A great opportunity for professional and personal growth <skill>Picking</skill> and <skill>packing</skill>"
+}
+```
+
+</details>
+
+###### ② 工作区 W　谁在第几轮改了什么？
+
+**W 先列双方上一轮的完整标注，再列近期变化。** 第 1 轮的 W 里只有轮次信息和两份基线标注，还没有轮间变化可供比较。从第 2 轮起，程序按以下顺序处理。
+
+1. **分别比较。** 把 TRF 的标注与 TRF 自己的上一份标注比较，再对 Helpfulness 做同样的比较。两人意见不同、但各自都没改动时，不产生变化记录。第 61 句就属于这种情况。
+2. **标明谁做了修改。** `interaction_memory.changes` 中的 `round` 是修改发生的轮次。`actor` 取决于谁在读这条消息。自己改的记为 `self`，对方改的记为 `peer`。
+3. **列出变化片段。** `before` 和 `after` 分别列出修改前后的技能。若同一处先改动、后恢复，程序把两次修改合成一条往返记录，用 `returned_to_round` 标明恢复到了哪一轮。
+
+**第 2 轮，TRF 看到的工作区（离线还原，按 JSON 展示）**
+
+双方在第 1 轮都把两项技能分开标出。TRF 的基线把它们合在一起，所以 W 还会记录一次拆分。这里的 `actor` 是 `self`。Helpfulness 看到同一次拆分时，`actor` 为 `peer`。
+
+```json
+{
+  "round": 2,
+  "total_rounds": 3,
+  "source_round": 1,
+  "self": {
+    "branch": "TRF",
+    "annotated_sentence": "A great opportunity for professional and personal growth <skill>Picking</skill> and <skill>packing</skill>"
+  },
+  "peer": {
+    "branch": "Helpfulness",
+    "annotated_sentence": "A great opportunity for professional and personal growth <skill>Picking</skill> and <skill>packing</skill>"
+  },
+  "interaction_memory": {
+    "changes": [
+      {
+        "round": 1,
+        "actor": "self",
+        "before": ["Picking and packing"],
+        "after": ["Picking", "packing"]
+      }
+    ]
+  }
+}
+```
+
+**第 3 轮，Helpfulness 看到的工作区（离线还原，按 JSON 展示）**
+
+第 2 轮，TRF 又把两项合在一起。Helpfulness 看到 `actor: "peer"`，说明改动来自 TRF。`returned_to_round: 0` 表示 TRF 在这处恢复了基线的标法。
+
+```json
+{
+  "round": 3,
+  "total_rounds": 3,
+  "source_round": 2,
+  "self": {
+    "branch": "Helpfulness",
+    "annotated_sentence": "A great opportunity for professional and personal growth <skill>Picking</skill> and <skill>packing</skill>"
+  },
+  "peer": {
+    "branch": "TRF",
+    "annotated_sentence": "A great opportunity for professional and personal growth <skill>Picking and packing</skill>"
+  },
+  "interaction_memory": {
+    "changes": [
+      {
+        "round": 2,
+        "actor": "peer",
+        "before": ["Picking", "packing"],
+        "after": ["Picking and packing"],
+        "returned_to_round": 0
+      }
+    ]
+  }
+}
+```
+
+<details>
+<summary>变化较多时，哪些记录会保留？</summary>
+
+程序为每位专家取最近 3 份标注，最多比较 2 次相邻轮次的变化。准备第 3 轮时，程序使用第 0、1、2 轮的结果。若继续到第 4 轮，就只使用第 1、2、3 轮。
+
+[筛选变化时](../code/bidirectional_interaction/revision.py)，往返记录优先，其余按轮次从新到旧排列。同等条件下，先列本方的变化，再列对方的变化，最后按原文位置排序。同一短语出现多次时，程序会补充位置，说明改的是哪一处。
+
+每位专家每次最多收到 **6 条变化**，其中往返最多 4 条。W 和 T 合计最多增加 **1,280 个 UTF-8 字节**。某条记录放不下时，程序会跳过它，继续尝试下一条。没有记录入选时，W 和 T 与同轮的 `latest` 相同。
+
+</details>
+
+###### ③ 交互任务 T　怎样判断一次修改是否合理？
+
+**当 W 中有 `interaction_memory` 时，程序在 T 的输出要求前加入 `[Revision review]`。** 这段[复核提示](../code/bidirectional_interaction/prompt_template/revision_common.txt)和交互任务一起发送，每轮仍只需每位专家回答一次。
+
+1. **明确身份。** 继续使用本方的分析方法。对方的答案可能有误。
+2. **对照双方标注。** 对照双方上一轮的完整标注，检查自己是否漏标、误标或划错边界。
+3. **复核近期变化。** 第 54 句中，模型要回到原句判断两个动作能否各自构成一项技能。双方是否一致、哪种标法出现得更晚或更多次，都不能替代原文依据。
+4. **输出本方标注。** 有依据才改，否则保留原答案。只返回含 `annotated_sentence` 的 JSON 对象，去掉技能标签后须逐字还原原句。
+
+**第 3 轮，Helpfulness 的交互任务（第 54 句，离线还原）**
+
+```text
+You are the Helpfulness expert.
+
+Maintain your own expert perspective and the analysis approach established in your original conversation.
+Use the other expert's previous prediction as a reference. Consider whether it reveals any omissions, incorrect labels, or inaccurate span boundaries in your own previous prediction.
+
+Revise your prediction only when the original target sentence and your own analysis justify a change. Otherwise, retain it.
+The other expert's prediction may contain errors. You are not required to reach agreement.
+Provide your own updated Skill annotation.
+
+[Revision review]
+Review the recorded annotation changes against the original sentence. Annotations and changes from either expert may be incorrect. Make an independent judgment from textual evidence, regardless of agreement, revision order, or frequency.
+
+Skill is the only label.
+Return only a JSON object with exactly one field: annotated_sentence.
+Copy the entire original target sentence and only insert <skill>...</skill> around exact contiguous Skill spans.
+Preserve all characters, spaces, punctuation and case. Tags must be balanced, nonempty, nonnested and nonoverlapping.
+Do not expand implied text. If no Skill is present, return the entire original sentence without tags.
+Removing all tags must reproduce the original target sentence exactly.
+Do not provide explanations.
+
+Target sentence: "A great opportunity for professional and personal growth Picking and packing"
+```
+
+本例中，TRF 的任务只把首行改为 `You are the TRF expert.`。双方都能看到 TRF 改过边界，仍可各自决定是否修改。程序分别交付两份末轮预测。
+
+<details>
+<summary>怎样核对一次运行实际使用的策略？</summary>
+
+查看运行目录下 `manifest.json` 的 `settings.interaction_workspace`。`latest` 直接使用输入快照中的基础任务。`revision_focus` 还会保存 `settings.revision_memory` 和 `input_snapshot.json` 中的 `revision_prompt_pack`。可用 [`explain_interaction_round()`](../code/bidirectional_interaction/revision.py) 核对每位专家的变化记录、筛选结果及完整消息。
+
+</details>
 
 ## 3　Fusion Agent｜怎样交付一份标注
 

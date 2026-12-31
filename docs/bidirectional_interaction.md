@@ -26,7 +26,8 @@ sources.py       读取 TRF 和 Helpfulness 的基础推理结果
     ├─ 任一方没完成基础推理 → 记下原因，跳过这句话
     └─ 双方都完成
          ↓
-state.py         用上一轮的两份答案，同时准备好本轮双方要看的内容
+state.py         用上一轮的两份标注同时准备双方的工作区
+revision.py      选择 revision_focus 时，按各自视角整理近期变化并生成复核提示
 prompts.py       每位专家各收到 6 条或 8 条消息
     ├─ 离线预览 → 保存第一轮输入，到此结束
     └─ 正式运行
@@ -46,9 +47,14 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 
 下文用归档 `output/bidirectional_interaction/Bidirectional-r3-1222/` 展示[第 5 句的三轮标注](#24-第-5-句的三轮标注)和[第 116 句的失败重试](#42-从断点恢复)。这批记录使用当时的交互提示词，仅供查阅。预览和新实验使用符合[当前初判协议](../README.md#基线共用目标句初判)的 `trf-demo` 和 `helpfulness-demo`。
 
-新建时用两份 `mode="inference"` 清单的 `branch` 区分专家，并按 `results_sha256` 核对预测、状态和过程文件。双向运行的 `mode` 为 `bidirectional`。`sources.trf` 和 `sources.helpfulness` 各只含 `path`、`run_id`。`settings` 仅含 `interaction_rounds`、`limit`、`branches`，各分支分别冻结 `model` 和 `generation`。
+新建时用两份 `mode="inference"` 清单的 `branch` 区分专家，并按 `results_sha256` 核对预测、状态和过程文件。双向运行的 `mode` 为 `bidirectional`。`sources.trf` 和 `sources.helpfulness` 各只含 `path`、`run_id`。`settings.branches` 下每路分别保存 `model` 和 `generation`。所有双向清单都必须显式记录 `settings.interaction_workspace`。
 
-恢复时核对字段集合、`config_sha256` 和 `input_sha256`。`input_snapshot.json` 顶层只有 `records`。输入摘要绑定原句、来源状态、预测及基线模型回复，不包括用户提示词和交互任务文本。
+| 工作区策略 | `manifest.json` 的 `settings` | `input_snapshot.json` 顶层 |
+| --- | --- | --- |
+| `latest`（默认） | `interaction_workspace`、`interaction_rounds`、`limit`、`branches`，不得含 `revision_memory` | 仅 `records`，不得含 `revision_prompt_pack` |
+| `revision_focus` | 除上述四项，还必须有 `revision_memory`，固定 `window_rounds=2`、`max_changes=6`、`max_returns=4`、`budget={"unit":"utf8_bytes","limit":1280}` | `records` 和 `revision_prompt_pack`，后者冻结 `common`、`region_note`、`suffix_lines=9` |
+
+恢复时先检查字段集合。`config_sha256` 绑定运行配置，包括 `settings` 中的策略和可选的 `revision_memory`。`input_sha256` 只根据 `records` 中的原句、来源状态、预测、基线助手回复等业务数据计算，不包括用户提示词、基础交互任务文本或 `revision_prompt_pack`。旧清单若缺少策略字段，不能按默认值续跑。
 
 以下命令在项目根目录用 PowerShell 执行，文件路径也从这里算起。为了方便试跑，预览和新建运行的命令都只取前 10 句，并使用独立的运行名。
 
@@ -64,6 +70,7 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 - `output/helpfulness_inference/helpfulness-demo/`（`-HelpfulnessRun` / `--helpfulness-run`，已有的 [Helpfulness 基础推理](helpfulness_inference.md)结果）
 - `args.run_id`（`-RunId` / `--run-id`，本次预览名为 `bidirectional-preview`）
 - `args.interaction_rounds`（`-InteractionRounds` / `--interaction-rounds`，要交互几轮，填正整数，默认 1，本例为 3）
+- `args.interaction_workspace`（`-InteractionWorkspace` / `--interaction-workspace`，默认 `latest`。选择 `revision_focus` 可复核双方的近期标注变化）
 - `args.limit`（`-Limit` / `--limit`，按 `idx` 从小到大取前几句，填正整数，省略时处理全部句子）
 - `preview`（PowerShell 使用 `-Preview`。直接用 Python 时运行 `preview.py`，无需 API 密钥）
 
@@ -92,6 +99,8 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 - `output/bidirectional_interaction/.previews/bidirectional-preview/helpfulness/predictions.jsonl`（Helpfulness 的最终预测，预览时同样为 `null`）
 
 先看终端摘要里的 `statuses` 和 `planned_logical_calls`。本例前 10 句都可以交互。每句每轮两位专家各回答一次，所以正式运行的计划请求数为 `10 句 × 3 轮 × 2 位专家 = 60 次`。**本次预览实际请求 0 次。**
+
+在预览命令中加上 `-InteractionWorkspace revision_focus` 并换一个预览名，终端摘要会多出 `interaction_workspace`、`revision_memory`、`revision_prompt_pack`（值为 `input_snapshot.json#revision_prompt_pack`）和 `first_interaction_requests`。最后一项列出首个可交互样本的 `idx`、`round` 和两侧 `messages`。若没有可交互样本，该项为 `null`，另有 `interaction_note` 说明原因。第 1 轮还没有轮间变化，想看复核提示可直接读第 2.5 节的离线示例。
 
 ### 1.2 检查哪些句子可以交互
 
@@ -137,7 +146,7 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 
 每位专家每轮回答 1 次。当前基线直接使用共识时，初步标注与 Stage 2 任务合在一条用户消息里，基线前缀共 4 条，追加工作区和交互任务后共 6 条。未决句有额外一对裁决问答，共 8 条。任意一方为 `skipped_abstained` 时跳过该句。
 
-以下按归档示例的 8 条消息编号。以 TRF 为例，前 6 条是它自己做基础推理时的问答，第 7 条列出上一轮的两份答案，第 8 条是交互任务。第 2.3 节用当前模板展示这条任务。对同一个句子和同一位专家，换到下一轮时只有第 7 条会变。
+以下按归档示例的 8 条消息编号。以 TRF 为例，前 6 条是它自己的基线问答 P，第 7 条是工作区 W，第 8 条是交互任务 T。默认 `latest` 每轮只替换 W。`revision_focus` 在有变化入选时，会在 W 末尾附上变化记录，在 T 的输出要求前加入复核提示。两种策略的消息条数相同。
 
 ### 2.1 保留本方基线对话
 
@@ -159,7 +168,7 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 | `unsolved` | 五次采样证据与共享裁决问答 | Stage 2、3 各一对问答 | 6 条 |
 | `abstained` | 跳过该句 | 无 | 0 条 |
 
-**双方交换的只有最终标注。** TRF 的示例和线索词、Helpfulness 的示例、评分和理由都保留在各自的前缀中。
+**两位专家只交换技能跨度标注及其变化。** TRF 的示例和线索词、Helpfulness 的示例、评分和理由都保留在各自的固定前缀 `prefix` 中。
 
 #### Output
 
@@ -177,6 +186,7 @@ runner.py        分别导出 TRF 和 Helpfulness 的最终预测
 - `self.record["sentence"]`（正在处理的原句）
 - `self.record["branches"]`（第 1 轮从这里读取两位专家的基础预测）
 - `self.rounds[-1]`（从第 2 轮开始，读取刚刚完成的上一轮结果）
+- `revision_focus` 还从同一句的已完成轮次和基线中取出窗口内的标注，用于比较本方和对方各自的变化
 - `self.total_rounds`（设定的总轮数，本例为 3）
 
 #### Process
@@ -225,16 +235,16 @@ Helpfulness 看到的轮次相同。它的对照表先列出自己的短标注 `
 
 - `source["prefix"]`（第 1～6 条，本方基础推理的问答）
 - `self.rounds[-1][branch]["workspace"]`（第 7 条，本轮对照的两份答案）
-- `source["task"]`（第 8 条，交互任务 T、回复格式和目标原句）
+- `source["task"]`（第 8 条的基础任务，含回复格式和目标原句。若 W 中有变化记录，还需用快照中的提示包还原本轮 T）
 
 #### Process
 
-最后两条消息的角色都是 `user`。两位专家共用同一个 T。对于同一句话，只有首行的 `<branch>` 分别填为 `TRF` 和 `Helpfulness`。各自的分析方法和证据已经保存在 P 中。
+最后两条消息的角色都是 `user`。两位专家共用基础任务模板。对于同一句话，基础任务只有首行的 `<branch>` 分别填为 `TRF` 和 `Helpfulness`。各自的分析方法和证据已经保存在 P 中。
 
 每位专家参考 W 中对方上一轮的回答，判断自己的标注是否有遗漏、误标或边界偏差。以第 5 句的第二处标注为例，看到对方只标了 `inspire`，TRF 可以回到原句，结合自己的分析判断 `them to support the cause` 是否属于这项技能。只有依据充分才修改，否则保留自己的标注。Helpfulness 也从自身视角做同样的判断。双方可以继续持有不同意见。
 
 <details>
-<summary>用当前模板生成第 5 句的交互任务 T（以 TRF 为例）</summary>
+<summary>用当前模板生成第 5 句的基础任务 T（以 TRF 为例）</summary>
 
 ```text
 You are the TRF expert.
@@ -261,12 +271,12 @@ Target sentence: "As a promotor you therefore need to engage people in the stree
 
 #### Output
 
-- `messages`（`render_messages()` 返回的八条消息，一次发给一位专家。下一轮会替换第 7 条，消息总数仍为 8）
+- `messages`（`render_messages()` 返回的八条消息，一次发给一位专家。下一轮会替换第 7 条，按当轮 W 决定第 8 条是否加入复核提示）
 
 <details>
-<summary>从正式运行文件还原第 5 句任意一轮的完整请求，不调用模型</summary>
+<summary>从历史归档还原第 5 句当时的完整请求，不调用模型</summary>
 
-下面直接读取归档快照中当时的 T，默认显示当时 TRF 在第 1 轮收到的八条消息。把 `round_number` 改为 2 或 3 就能查看后续轮次，把 `branch` 改成 `"helpfulness"` 就能看另一位专家收到的消息。
+下面直接读取归档快照中当时的 T，默认显示当时 TRF 在第 1 轮收到的八条消息。把 `round_number` 改为 2 或 3 就能查看后续轮次，把 `branch` 改成 `"helpfulness"` 就能看另一位专家收到的消息。新建的 `revision_focus` 运行还需要还原复核提示，方法见第 2.5 节。
 
 ```python
 import json
@@ -364,6 +374,85 @@ Other branch's previous prediction (Helpfulness):
 
 第 5 句在 `rounds.jsonl` 中有三行，`agrees` 依次为 `true`、`false`、`false`。即使第 1 轮已经一致，程序仍会按 `-InteractionRounds 3` 继续完成后两轮。
 
+### 2.5 第 5 句的边界为什么值得再看一次？
+
+**以下片段是离线重建。** `Bidirectional-r3-1222` 是历史归档。这里沿用第 2.4 节记录的标注，用当前的[工作区与复核模板](../code/bidirectional_interaction/revision.py)重建 `revision_focus` 下的 W 和 T。归档请求里没有这些新增片段，也不能由此推断使用新策略后模型会怎样回答。
+
+**第 1 轮（`source_round=0`）** 的 W 列出两份基线标注。第 2 轮起，程序取最近最多 3 对已完成的预测，分别沿两位专家自己的时间顺序比较相邻标注，最多比较两次轮间变化。例如，准备第 3 轮时比较第 0、1、2 轮，准备第 4 轮时只比较第 1、2、3 轮。若两人一直意见不同却都没改过，分歧已在 W 的两份完整标注中可见，不写入 `interaction_memory`。第 1 轮、窗口内没有变化或没有记录能入选时，W、T 都与同轮 `latest` 逐字节相同。
+
+**第 2 轮，双方刚刚达成一致。** 只看第 1 轮的答案，看不出 TRF 曾经标得更长。对照基线，TRF 缩短了两处边界，Helpfulness 没改。`round` 记录变化发生在哪一轮。`actor` 相对于接收消息的专家，因而同一修改在两侧分别记为 `self` 和 `peer`。一直没变的 `engage people` 不占记录名额。
+
+TRF 的 W 末尾空一行，追加这一行。
+
+```text
+interaction_memory: {"changes":[{"round":1,"actor":"self","before":["inspire them to support the cause"],"after":["inspire"]},{"round":1,"actor":"self","before":["conveying knowledge about how <ORGANIZATION> works"],"after":["conveying knowledge"]}]}
+```
+
+Helpfulness 的 W 末尾追加这一行。
+
+```text
+interaction_memory: {"changes":[{"round":1,"actor":"peer","before":["inspire them to support the cause"],"after":["inspire"]},{"round":1,"actor":"peer","before":["conveying knowledge about how <ORGANIZATION> works"],"after":["conveying knowledge"]}]}
+```
+
+**准备第 3 轮时，可以看到 TRF 在第 2 轮把两处边界改回了基线。** 同一局部的 `X → Y → X` 合成一条往返记录。`returned_to_round: 0` 表示第 2 轮恢复了该处的第 0 轮标注。第 1 轮缩短边界的记录已折叠，两个位置合计只占两条。
+
+TRF 看到自己的两次往返。
+
+```text
+interaction_memory: {"changes":[{"round":2,"actor":"self","before":["inspire"],"after":["inspire them to support the cause"],"returned_to_round":0},{"round":2,"actor":"self","before":["conveying knowledge"],"after":["conveying knowledge about how <ORGANIZATION> works"],"returned_to_round":0}]}
+```
+
+Helpfulness 看到对方的两次往返。
+
+```text
+interaction_memory: {"changes":[{"round":2,"actor":"peer","before":["inspire"],"after":["inspire them to support the cause"],"returned_to_round":0},{"round":2,"actor":"peer","before":["conveying knowledge"],"after":["conveying knowledge about how <ORGANIZATION> works"],"returned_to_round":0}]}
+```
+
+**这两轮的 T 在哪里变化？** 程序在 `Skill is the only label.` 开始的最后 9 行前插入以下两行，随后空一行，保留原来的输出要求和目标句。
+
+```text
+[Revision review]
+Review the recorded annotation changes against the original sentence. Annotations and changes from either expert may be incorrect. Make an independent judgment from textual evidence, regardless of agreement, revision order, or frequency.
+```
+
+提示要求两位专家独立依据原句判断。双方曾经同意、谁改得更晚、某个答案出现得更多，都不能说明该标注正确。
+
+**如何选择记录？** 先选往返，再按轮次从新到旧、同轮 `actor="self"` 优先于 `actor="peer"`、原句位置从前到后排序。片段在原句中重复才给出 `region`。若在这个区域内仍无法唯一定位，再加 `before_offsets` 和 `after_offsets`，按原句从 0 开始的 Unicode 码点计数，右端不含。只要有一条入选记录带 `region`，就在 `[Revision review]` 前共用一行[位置说明](../code/common/prompt_template/revision_region.txt)。
+
+每位专家每次请求最多选 **6 条变化，其中往返最多 4 条**。W 的 `\n\ninteraction_memory: {"changes":[...]}` 与 T 的复核提示、可选位置说明和分隔换行合计最多增加 **1280 个 UTF-8 字节**。过长的记录整条跳过，继续尝试较短的后续记录。往返满额后仍可选普通变化。在第 5 句的重建示例中，第 2 轮每侧请求增加 509 字节，第 3 轮每侧增加 553 字节。无需额外蒸馏请求，K 轮每句仍计划 2K 次逻辑调用。
+
+<details>
+<summary>离线核查当前 revision_focus 运行中的某一轮</summary>
+
+使用新运行快照中的基础任务和提示包，从 `checkpoints.jsonl` 取同一句的 `rounds`。[explain_interaction_round()](../code/bidirectional_interaction/revision.py) 只用目标轮之前已完成的标注，按分支返回候选、入选项、跳过原因、实际新增字节和重建消息。下例假定第 2 轮已完成。请把目录名换成自己的运行名。
+
+```python
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "code")
+from bidirectional_interaction.revision import explain_interaction_round
+
+root = Path("output/bidirectional_interaction/bidirectional-focus-r3")
+settings = json.loads((root / "manifest.json").read_text(encoding="utf-8"))["settings"]
+snapshot = json.loads((root / "input_snapshot.json").read_text(encoding="utf-8"))
+record = next(r for r in snapshot["records"] if r["idx"] == 5)
+with (root / "checkpoints.jsonl").open(encoding="utf-8") as file:
+    steps = next(r["rounds"] for r in map(json.loads, file) if r["idx"] == record["idx"])
+
+audit = explain_interaction_round(
+    record, steps, 3, settings["interaction_rounds"], snapshot["revision_prompt_pack"],
+    config=settings["revision_memory"],
+)
+for branch, view in audit.items():
+    print(branch, view["added_bytes"], view["memory_line"], view["omitted_counts"])
+```
+
+若要核对已冻结的请求，直接取该轮断点的 `workspace`，用同模块的 `render_task_for_workspace()` 和冻结提示包还原 T，再调用 `render_messages(prefix, workspace, task)`。这也是失败重试时的做法，不重新挑选变化。
+
+</details>
+
 ## 3. 正式运行与查看结果
 
 ### 3.1 正式运行
@@ -378,6 +467,7 @@ Other branch's previous prediction (Helpfulness):
 - `output/helpfulness_inference/helpfulness-demo/`（`-HelpfulnessRun`，Helpfulness 的基础推理目录）
 - `args.run_id`（`-RunId` / `--run-id`，本例为 `bidirectional-r3-demo`。以英文字母或数字开头，其余可用英文字母、数字、点、下划线和连字符）
 - `args.interaction_rounds`（`-InteractionRounds`，本例交互 3 轮）
+- `args.interaction_workspace`（`-InteractionWorkspace` / `--interaction-workspace`，本例沿用默认 `latest`。要运行第 2.5 节的策略，请加 `-InteractionWorkspace revision_focus`，并使用独立的 `-RunId`，如 `bidirectional-focus-r3`）
 - `args.limit`（`-Limit`，本例取前 10 句）
 - `args.workers`（`-Workers` / `--workers`，一次最多允许多少个模型请求，填正整数，默认 1，本例为 4）
 
@@ -606,7 +696,7 @@ Other branch's previous prediction (Helpfulness):
 .\scripts\bidirectional_interaction\run.ps1 -RunId bidirectional-r3-demo -Resume -Workers 2
 ```
 
-恢复时，程序先读回原来的输入和进度，再判断每句话该从哪里继续。
+`-Resume` / `--resume` 省略工作区参数时继承清单中的策略。显式指定冲突值时，程序会在写文件或请求模型前拒绝恢复。`revision_focus` 先在内存中回放增量日志，检查待续句两侧的基础任务布局及未完成分支的冻结工作区，包括变化条数、跨度位置和字节预算。通过检查后再修复输出，并按下表继续。
 
 | 逐句状态                              | 恢复时怎么处理                                                   |
 | ------------------------------------- | ---------------------------------------------------------------- |
@@ -645,6 +735,6 @@ Helpfulness 第一次就成功了。TRF 第一次返回的内容未通过格式�
 
 恢复时可以调整 `-Workers`。来源目录、句数限制和轮数可以省略，重新指定时必须与原运行一致。如果所有请求都已经完成，程序只根据断点重新生成结果文件，无需 API 密钥。
 
-恢复时会沿用输入快照中的 T。要使用新版交互提示词、调整轮数或换用新的基础推理结果，请用新的 `-RunId` 启动正式运行。
+恢复沿用快照里的基础任务。`revision_focus` 还会复用冻结的提示包和本轮 W 中已选的记录。要切换工作区策略、使用新版提示词、调整轮数或换用新的基础推理结果，请用新的 `-RunId` / `--run-id` 启动正式运行。
 
 全部句子完成时，整体状态为 `completed`。这次第 116 句重试成功后，第 223 句仍因基础推理失败而跳过，所以整批运行仍显示 `completed_with_errors`，并返回非零退出码。其余 325 句的结果已保存。

@@ -31,6 +31,12 @@ from common.skill_spans import parse_response_with_reconstruction  # noqa: E402
 from bidirectional_interaction import checkpoints  # noqa: E402
 from bidirectional_interaction.executor import InteractionPerformance, execute_interactions  # noqa: E402
 from bidirectional_interaction.prompts import BRANCHES  # noqa: E402
+from bidirectional_interaction.revision import (
+    WORKSPACES,
+    bidirectional_revision_preview,
+    resolve_bidirectional_workspace_settings,
+    validate_bidirectional_workspace_snapshot,
+)
 from bidirectional_interaction.sources import freeze_sources, input_digest  # noqa: E402
 from bidirectional_interaction.state import QueryState  # noqa: E402
 from bidirectional_interaction.usage import add_usage, usage_rows, usage_summary  # noqa: E402
@@ -42,6 +48,8 @@ def parse_args(argv=None):
     parser.add_argument("--trf-run", help="Completed TRF inference source directory")
     parser.add_argument("--helpfulness-run", help="Completed Helpfulness inference source directory")
     parser.add_argument("--interaction-rounds", type=int, help="Additional exchange rounds (default: 1)")
+    parser.add_argument("--interaction-workspace", choices=WORKSPACES,
+                        help="Workspace for new rounds (default: latest, inherited on resume)")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--workers", type=int, default=1,
                         help="Maximum concurrent requests across both branches (default: 1)")
@@ -105,6 +113,14 @@ def _write_outputs(root, states, manifest, *, resume=False):
     atomic_write_json(root / "manifest.json", manifest)
 
 
+def _query_state(record, manifest, pack, checkpoint=None):
+    settings = manifest["settings"]
+    return QueryState(
+        record, settings["interaction_rounds"], checkpoint, identity=manifest["config_sha256"],
+        workspace_strategy=settings["interaction_workspace"], revision_pack=pack,
+        revision_config=settings.get("revision_memory"))
+
+
 def _prepare(args, preview):
     validate_run_id(args.run_id)
     require(not (preview and args.resume), "Offline preview does not accept --resume")
@@ -122,17 +138,18 @@ def _prepare(args, preview):
             require(arg is None or str(resolve_project_path(PROJECT_ROOT, arg).resolve()) ==
                     manifest["sources"][branch]["path"], "Resume source path conflicts")
         snapshot = load_json(root / "input_snapshot.json")
-        require(isinstance(snapshot, dict) and set(snapshot) == {"records"}, "Invalid bidirectional snapshot fields")
+        pack = validate_bidirectional_workspace_snapshot(args, manifest["settings"], snapshot)
         records = indexed(snapshot["records"], "Frozen inputs")
         require(bool(records), "Empty frozen inputs")
         require(input_digest(snapshot["records"]) == manifest.get("input_sha256"), "Frozen inputs changed")
         saved = required_jsonl(root, "checkpoints.jsonl")
         require(saved.keys() == records.keys(), "Checkpoint queries differ from frozen inputs")
         identity = check_identity(manifest)
-        states = {idx: QueryState(record, manifest["settings"]["interaction_rounds"],
-                                  checked_checkpoint(saved[idx], identity), identity=identity)
+        states = {idx: _query_state(record, manifest, pack, checked_checkpoint(saved[idx], identity))
                   for idx, record in records.items()}
         checkpoints.replay_updates(root, states)
+        for state in states.values():
+            state.preflight()
         return root, manifest, list(states.values())
     if root.exists():
         raise FileExistsError(f"Run ID already exists: {root}. Use --resume or a new run-id.")
@@ -140,18 +157,20 @@ def _prepare(args, preview):
     trf_root = resolve_project_path(PROJECT_ROOT, args.trf_run)
     helpfulness_root = resolve_project_path(PROJECT_ROOT, args.helpfulness_run)
     snapshot, branches, sources, provider = freeze_sources(trf_root, helpfulness_root, args.limit)
+    settings = {"interaction_rounds": rounds, "limit": args.limit, "branches": branches}
+    resolve_bidirectional_workspace_settings(args, settings, snapshot)
     manifest = {
-        "mode": "bidirectional", "run_id": args.run_id,
-        "settings": {"interaction_rounds": rounds, "limit": args.limit, "branches": branches},
+        "mode": "bidirectional", "run_id": args.run_id, "settings": settings,
         "sources": sources, "input_sha256": input_digest(snapshot["records"]),
         "created_at": utc_now(), "status": "preview" if preview else "prepared",
         "usage_summary": usage_summary(),
     }
     apply_resolved_provider(manifest, provider)
     manifest["config_sha256"] = checkpoint_identity(manifest)
-    states = [QueryState(record, rounds, identity=manifest["config_sha256"])
-              for record in snapshot["records"]]
+    pack = snapshot.get("revision_prompt_pack")
+    states = [_query_state(record, manifest, pack) for record in snapshot["records"]]
     for state in states:
+        state.preflight()
         state.prepare_round()
     track_progress(manifest, "bidirectional", _progress(states, 0))
     root.mkdir(parents=True, exist_ok=False)
@@ -190,7 +209,8 @@ def _summary(root, manifest, states, preview=False):
             "interaction_rounds": manifest["settings"]["interaction_rounds"], "statuses": statuses,
             "planned_logical_calls": sum(state.record["eligible"] for state in states)
                                      * 2 * manifest["settings"]["interaction_rounds"],
-            "has_errors": bool(statuses.keys() - ({"complete", "pending"} if preview else {"complete"}))}
+            "has_errors": bool(statuses.keys() - ({"complete", "pending"} if preview else {"complete"})),
+            **(bidirectional_revision_preview(manifest, states) if preview else {})}
 
 
 def run(args, *, client_factory=None, progress=None, preview=False):

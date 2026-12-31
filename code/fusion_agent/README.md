@@ -40,7 +40,9 @@
 | 自我反思 | `mode=self_reflection` | `self_reflection_all/` |
 | 双向交互 | `mode=bidirectional` | `trf/` 或 `helpfulness/` 下的预测，根目录下的共享状态 |
 
-基础推理须通过[初判来源](../../README.md#基线共用目标句初判)和自标注证据校验。独立反思须核对 `groups`、显式的 `settings.reflection_workspace` 和输入快照。`latest` 不带修订记忆及提示包，`revision_focus` 必须两者齐全。双向交互的 `sources` 保存两路路径和运行 ID。多次采样须已发布且状态为 `completed` 或 `completed_with_errors`，并核对配置身份、输入摘要格式及 `multi_sample_all/` 下预测、状态、投票审计的索引和摘要。
+基础推理须通过[初判来源](../../README.md#基线共用目标句初判)和自标注证据校验。独立反思须核对 `groups`、显式的 `settings.reflection_workspace` 和输入快照。`latest` 不带修订记忆及提示包，`revision_focus` 必须两者齐全。多次采样须已发布且状态为 `completed` 或 `completed_with_errors`，并核对配置身份、输入摘要格式及 `multi_sample_all/` 下预测、状态、投票审计的索引和摘要。
+
+对 `mode="bidirectional"` 来源，[读取程序](sources.py)核对 `sources` 中两路路径和运行 ID，并按显式的 `settings.interaction_workspace` 检查 `input_snapshot.json`。`latest` 的快照顶层仅含 `records`，禁止 `settings.revision_memory` 和快照中的 `revision_prompt_pack`。`revision_focus` 要求清单中的 `settings.revision_memory` 符合固定配置，快照顶层同时含 `records` 和有效的 `revision_prompt_pack`。即使只取一侧预测也要通过这些检查。
 
 `mode="fusion"` 的清单按来源模式检查精确字段。`sources.trf` 和 `sources.helpfulness` 各含 `mode`、`path`、`run_id`。只有多次采样来源另带 `settings`、`config_sha256`、`input_sha256`、`results_sha256`。Fusion 自身的 `settings` 只含 `model`、`generation`、`limit`。恢复时核对本次运行的 `config_sha256` 和整个 `input_snapshot.json` 的 `input_sha256`。快照顶层只有 `records`。
 

@@ -166,10 +166,12 @@ TRF 使用[两轮自我反思](trf_interaction.md#2-自我反思流程)，Helpfu
 
 #### Process
 
-1. **检查运行目录。** 预览目录不可用。程序按专家的运行模式和分支核对清单、服务商及模型设置。基线须通过上游来源校验。独立反思须有与范围一致的 `groups` 和显式的 `settings.reflection_workspace`。`latest` 不带修订记忆和模板包，`revision_focus` 要求两者齐全。双向交互须提供两路来源。
+1. **检查运行目录。** 预览目录不可用。程序按专家的运行模式和分支核对清单、服务商及模型设置。基线须通过上游来源校验。独立反思须有与范围一致的 `groups` 和显式的 `settings.reflection_workspace`。`latest` 不带修订记忆和模板包，`revision_focus` 要求两者齐全。双向交互须提供两路来源，详见下方的工作区校验。
 2. **核对句子编号。** 例如，TRF 的预测文件里有 `idx=5`，它的状态文件里就必须有且只有一条 `idx=5` 的记录，反过来也一样。每个文件里的编号都必须是整数，不能重复。Helpfulness 也按同样的规则检查。两位专家可以处理不同数量的句子。
 3. **核对原句和预测。** 原句要有实际内容，不能只有空白，也不能预先带有技能标签。状态为 `complete` 时，记录里不能有错误。只要标出了技能，`has_skill` 就应为 `true`。没有标出技能时，`has_skill` 应为 `false`，`spans` 应为 `[]`。
 4. **检查位置是否准确。** 按 `start` 和 `end` 从原句取出一段文字，结果必须和 `text` 完全相同，且不能全是空白。起止位置都要是整数，满足 `0 ≤ start < end ≤ len(sentence)`。程序按位置排序，两段技能可以挨着，但不能重叠。
+
+**双向交互来源的工作区校验。** `mode="bidirectional"` 的清单必须显式保存 `settings.interaction_workspace`。[来源读取程序](../code/fusion_agent/sources.py)在读取预测前核对该策略和 `input_snapshot.json`。`latest` 只允许快照顶层有 `records`，清单不得带 `settings.revision_memory`，快照不得带 `revision_prompt_pack`。`revision_focus` 则必须同时有符合固定配置的 `settings.revision_memory` 和有效的 `revision_prompt_pack`，快照顶层为 `records` 和该提示包。复核记录不会随预测传给 Fusion 模型。
 
 多次采样来源须为正式发布的 `completed` 或 `completed_with_errors` 运行。核对采样设置、输入摘要格式和配置身份，以及 `multi_sample_all/` 下预测、状态、投票审计的索引和摘要。未发布的中断目录须先离线恢复。在线来源禁止带 `reaggregation_source`，离线重聚合来源必须带此对象。
 

@@ -113,7 +113,7 @@ def test_versionless_publication_and_reaggregation_keep_run_identity(job, tmp_pa
     from self_annotator.reaggregate import reaggregate_run
 
     run, root, client = job
-    run()
+    result = run()
     defaults = io_utils.load_json(ROOT / "config/annotation_defaults.json")
     assert set(defaults) == {"module", "model", "generation", "output"}
     assert defaults["module"] == "self_annotator"
@@ -121,9 +121,22 @@ def test_versionless_publication_and_reaggregation_keep_run_identity(job, tmp_pa
     assert set(config) == {"module", "model", "generation", "output", "provider", "prompt", "aggregation"}
     published = io_utils.load_json(root / "manifest.json")
     derived = reaggregate_run(source_root=root, run_id="derived", config=config)
-    assert set(published["postprocessing"]) == {"vote_basis", "aggregation_sha256", "responses", "files", "result"}
+    assert published["postprocessing"] == {
+        "vote_basis": consensus.VOTE_BASIS,
+        "responses": {str(row["idx"]): io_utils.sha256_json(row)
+                      for row in io_utils.read_jsonl(root / "raw/responses.jsonl")},
+        "summary_sha256": io_utils.sha256_file(root / "selected/summary.json"),
+    }
+    assert "postprocessing" not in derived
+    assert result == {
+        "run_id": "trial", "status": "valid", "records": 3, "formal": 3,
+        "dataset_id": published["settings"]["dataset_id"],
+    }
     for manifest in (published, derived):
         current = root.parent / manifest["run_id"]
+        assert {"cache_sha256", "parsed_sha256", "consensus_sha256", "aggregation_audit_sha256",
+                "audit_sha256", "decisions_sha256", "annotations_sha256"}.isdisjoint(manifest)
+        assert manifest["results_sha256"] == {name: io_utils.sha256_file(current / name) for name in ARTIFACTS}
         assert "schema_version" not in manifest and "offline_reaggregation" not in manifest
         assert manifest["run_kind"] == ("online" if manifest is published else "offline_reaggregation")
         assert manifest["config_sha256"] == run_contract.checkpoint_identity(manifest)
@@ -136,7 +149,9 @@ def test_versionless_publication_and_reaggregation_keep_run_identity(job, tmp_pa
         assert summary.pop("updated_at")
         assert {"annotation_schema", "consensus_schema"}.isdisjoint(summary)
         assert summary == selection.summary_fields(formal, decisions)
-        assert validate(tmp_path / "config.json", manifest["run_id"])["formal"] == 3
+        assert validate(tmp_path / "config.json", manifest["run_id"]) == {
+            **result, "run_id": manifest["run_id"],
+        }
     assert len(client.calls) == 15
 
 
@@ -152,13 +167,32 @@ def test_annotation_run_kinds_reject_extra_fields_after_rehashing(job, tmp_path)
     for original in (derived, io_utils.load_json(root / "manifest.json")):
         path = root.parent / original["run_id"] / "manifest.json"
         for layer in ((), ("settings",)):
-            for field in ("offline_reaggregation", "schema_version", "template_sha256", "future"):
+            for field in ("offline_reaggregation", "schema_version", "template_sha256", "future",
+                          "cache_sha256", "decisions_sha256"):
                 invalid = with_extra_field(original, layer, field)
                 with pytest.raises(ValueError, match=field):
                     records.verify_publication(invalid)
                 io_utils.atomic_write_json(path, invalid)
                 with pytest.raises(ValueError, match=field):
                     validate(config_path, original["run_id"])
+
+
+def test_unpublished_manifest_accepts_partial_results_and_checks_retained_cache(job):
+    run, root, _ = job
+    run()
+    manifest = io_utils.load_json(root / "manifest.json")
+    name = "selected/annotations.json"
+    manifest.update(status="running", publication_status="postprocessing",
+                    results_sha256={name: manifest["results_sha256"][name]})
+    assert records.check_resume_manifest(manifest) is manifest
+    manifest["postprocessing"]["responses"] = {1: "a" * 64}
+    with pytest.raises(ValueError, match="Invalid postprocessing cache"):
+        records.check_resume_manifest(manifest)
+    manifest.pop("postprocessing")
+    assert records.check_resume_manifest(manifest) is manifest
+    manifest["results_sha256"]["unrelated.jsonl"] = "a" * 64
+    with pytest.raises(ValueError, match="Invalid results_sha256"):
+        records.check_resume_manifest(manifest)
 
 
 @pytest.mark.parametrize("field,value", [
@@ -215,9 +249,8 @@ def test_retired_artifact_fields_rejected_with_matching_digests(job, tmp_path, n
     item[field] = value
     write = io_utils.atomic_write_jsonl if is_jsonl else io_utils.atomic_write_json
     write(path, data)
-    for key, relative in ARTIFACTS.items():
-        if relative == name:
-            manifest[key] = io_utils.sha256_file(path)
+    if name in ARTIFACTS:
+        manifest["results_sha256"][name] = io_utils.sha256_file(path)
     io_utils.atomic_write_json(derived / "manifest.json", manifest)
     records.verify_publication(manifest)
     with pytest.raises(ValueError, match=message):
@@ -251,8 +284,8 @@ def test_derived_publication_and_each_disk_replay_vote_once_per_sentence(job, tm
     paths = io_utils.build_self_annotation_run_paths(tmp_path, config["output"], "derived")
     assert [call.args[0]["run_id"] for call in verify.call_args_list] == ["trial", "derived"]
     reference.assert_called_once_with(paths, derived)
-    for key, name in ARTIFACTS.items():
-        assert source[key] == derived[key]
+    assert source["results_sha256"] == derived["results_sha256"]
+    for name in ARTIFACTS:
         assert (root / name).read_bytes() == (paths.root / name).read_bytes()
     expected = validate(config_path, "derived")
     check_calls("validate", disk_replay=True)
@@ -270,9 +303,9 @@ def test_derived_publication_and_each_disk_replay_vote_once_per_sentence(job, tm
 @pytest.mark.parametrize("fault,message", [
     ("parsed/samples.jsonl", "Written samples.jsonl"),
     ("late_parsed", "Parsed samples.jsonl changed"),
-    ("aggregated/consensus.jsonl", "consensus_sha256"),
-    ("aggregated/aggregation_audit.jsonl", "aggregation_audit_sha256"),
-    ("aggregated/uncertainty_audit.jsonl", "audit_sha256"),
+    ("aggregated/consensus.jsonl", "aggregated/consensus.jsonl"),
+    ("aggregated/aggregation_audit.jsonl", "aggregated/aggregation_audit.jsonl"),
+    ("aggregated/uncertainty_audit.jsonl", "aggregated/uncertainty_audit.jsonl"),
     ("selected/annotations.json", "Formal annotations differ"),
     ("raw/source_reference.json", "reference differs from manifest"),
     ("reference_path", "reference differs from source"),
@@ -344,8 +377,7 @@ def test_publication_is_reproducible_and_rejects_tampering(job, tmp_path):
     assert derived["source_unchanged"] and not derived["network_called"]
     assert derived["settings"]["model"] == manifest["settings"]["model"]
     assert validate(tmp_path / "config.json", "replay")["formal"] == 3
-    for key in ARTIFACTS:
-        assert manifest[key] == derived[key]
+    assert manifest["results_sha256"] == derived["results_sha256"]
     audit = root / "aggregated/aggregation_audit.jsonl"
     evidence = io_utils.read_jsonl(audit)
     evidence[0]["weighting_applied"] = True
@@ -387,9 +419,12 @@ def test_prepare_once_and_completed_resume_is_read_only(job, tmp_path, monkeypat
     for mod, name in [(runner, "validate_records"),
                       (parse_answers, "parse_raw_records"), (consensus, "aggregate_records"),
                       (selection, "select_annotations"), (runner, "_validate_artifacts"),
-                      (runner, "_validate_files")]:
+                      (runner, "_validate_files"), (validator, "aggregate_records"),
+                      (runner, "_publish"), (io_utils, "_atomic_write")]:
         monkeypatch.setattr(mod, name, lambda *a, **kw: pytest.fail("unexpected replay"))
+    reads = spy(monkeypatch, runner, "load_json")
     assert run("--resume") == result
+    reads.assert_any_call(root / "selected/summary.json")
     assert schema.call_count == validate_id.call_count == 2
     assert ask_qwen.require_credentials.call_count == 1
     assert before == {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
@@ -403,19 +438,40 @@ def test_resume_rejects_legacy_summary_stamps_without_rewriting_files(job):
     run, root, client = job
     result = run()
     manifest = io_utils.load_json(root / "manifest.json")
-    stamps = manifest["postprocessing"]["files"]
-    for stage in ("raw", "parsed", "aggregated"):
-        name = f"{stage}/summary.json"
-        assert name not in stamps
-        stamps[name] = [2, 1]
-    # Keep one old report and leave the other two missing.
-    (root / "raw/summary.json").write_bytes(b"{}")
+    stamps = runner._expected_stamps(manifest)
+    assert set(stamps) == {*ARTIFACTS, "raw/responses.jsonl", "raw/sample_attempts.jsonl", "selected/summary.json"}
+    legacy = [f"{stage}/summary.json" for stage in ("raw", "parsed", "aggregated")]
+    for name in legacy:
+        (root / name).write_bytes(b"{}")
+    before = {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+    assert run("--resume") == result
+    assert before == {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+    manifest["postprocessing"]["files"] = {name: [2, 1] for name in legacy}
     io_utils.atomic_write_json(root / "manifest.json", manifest)
     before = {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
     with pytest.raises(ValueError, match="cache"):
         run("--resume")
     assert len(client.calls) == 15
     assert before == {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+
+
+def test_online_summary_requires_both_digest_and_matching_counts(job, tmp_path):
+    run, root, client = job
+    run()
+    path = root / "selected/summary.json"
+    summary = io_utils.load_json(path)
+    summary["formal_annotations"] -= 1
+    io_utils.atomic_write_json(path, summary)
+    with pytest.raises(ValueError, match="File differs from the published run: summary.json"):
+        validate(tmp_path / "config.json", "trial")
+    with pytest.raises(ValueError, match="File differs from the published run"):
+        run("--resume")
+    manifest = io_utils.load_json(root / "manifest.json")
+    manifest["postprocessing"]["summary_sha256"] = io_utils.sha256_file(path)
+    io_utils.atomic_write_json(root / "manifest.json", manifest)
+    with pytest.raises(ValueError, match="Formal annotation count differs from selected summary"):
+        validate(tmp_path / "config.json", "trial")
+    assert len(client.calls) == 15
 
 
 def test_resume_and_reaggregate_use_saved_records_without_prompt_comparison(job, tmp_path, monkeypatch):
@@ -598,8 +654,10 @@ def test_s12_each_unchanged_manifest_checked_once(job, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("fault", [
-    "postprocessing", "empty_cache", "responses", "aggregation_audit_sha256", "publication_status",
-    "samples", "generation", "status", "summary_digest", "cache_run_id",
+    "postprocessing", "empty_cache", "responses", "aggregated/aggregation_audit.jsonl", "publication_status",
+    "samples", "generation", "status", "summary_digest", "cache_run_id", "response_digest", "response_count",
+    "results_sha256", "raw_sha256", "attempts_sha256", "vote_basis", "summary_in_results",
+    "bad_results_type", "bad_result_digest",
 ])
 def test_s12_invalid_publication_fails_at_every_entry(job, tmp_path, fault):
     from self_annotator.reaggregate import reaggregate_run
@@ -615,16 +673,28 @@ def test_s12_invalid_publication_fails_at_every_entry(job, tmp_path, fault):
         else:
             manifest["settings"]["generation"] = None
         manifest["config_sha256"] = run_contract.checkpoint_identity(manifest)
-    elif fault in ("empty_cache", "responses", "summary_digest", "cache_run_id"):
-        if fault == "empty_cache":
-            manifest["postprocessing"] = {}
-        elif fault == "summary_digest":
-            manifest["postprocessing"]["files"]["selected/summary.json"] = None
-        elif fault == "cache_run_id":
-            manifest["postprocessing"]["result"]["run_id"] = "other"
-        else:
-            manifest["postprocessing"].pop("responses")
-        manifest["cache_sha256"] = io_utils.sha256_json(manifest["postprocessing"])
+    elif fault in ARTIFACTS:
+        manifest["results_sha256"].pop(fault)
+    elif fault == "summary_in_results":
+        manifest["results_sha256"]["selected/summary.json"] = manifest["postprocessing"]["summary_sha256"]
+    elif fault == "bad_results_type":
+        manifest["results_sha256"] = list(ARTIFACTS)
+    elif fault == "bad_result_digest":
+        manifest["results_sha256"]["selected/annotations.json"] = "invalid"
+    elif fault == "empty_cache":
+        manifest["postprocessing"] = {}
+    elif fault == "summary_digest":
+        manifest["postprocessing"]["summary_sha256"] = None
+    elif fault == "cache_run_id":
+        manifest["postprocessing"]["result"] = {"run_id": "other"}
+    elif fault == "vote_basis":
+        manifest["postprocessing"]["vote_basis"] = "other"
+    elif fault == "response_digest":
+        manifest["postprocessing"]["responses"]["1"] = "invalid"
+    elif fault == "response_count":
+        manifest["postprocessing"]["responses"].pop("1")
+    elif fault == "responses":
+        manifest["postprocessing"].pop("responses")
     else:
         manifest.pop(fault)
     io_utils.atomic_write_json(path, manifest)
@@ -643,18 +713,17 @@ def test_s12_invalid_publication_fails_at_every_entry(job, tmp_path, fault):
 
 
 @pytest.mark.parametrize("key", ["aggregation_output_version", "vote_basis", "aggregation_sha256",
-                                 "parser_version", "responses", "files", "result", "unexpected"])
+                                 "parser_version", "responses", "summary_sha256", "files", "result", "unexpected"])
 def test_reject_old_or_missing_cache(job, key):
     run, root, client = job
     run()
     path = root / "manifest.json"
     manifest = io_utils.load_json(path)
     cache = manifest["postprocessing"]
-    if key in {"parser_version", "aggregation_output_version", "unexpected"}:
-        cache[key] = "inline-parser-v5.1" if key == "parser_version" else 4
-    else:
+    if key in {"vote_basis", "responses", "summary_sha256"}:
         cache.pop(key)
-    manifest["cache_sha256"] = io_utils.sha256_json(cache)
+    else:
+        cache[key] = "inline-parser-v5.1" if key == "parser_version" else 4
     io_utils.atomic_write_json(path, manifest)
     with pytest.raises(ValueError, match="cache"):
         run("--resume")
@@ -728,12 +797,14 @@ def test_only_retry_changed_sentence_and_merge_sorted_outputs(job, monkeypatch):
 @pytest.mark.parametrize("target, counts", [
     ("parsed/samples.jsonl", (15, 0, 0)),
     ("selected/summary.json", (0, 0, 0)),
+    ("aggregated/aggregation_audit.jsonl", (0, 3, 0)),
     ("aggregated/consensus.jsonl", (0, 3, 0)), ("aggregated/uncertainty_audit.jsonl", (0, 3, 0)),
     ("selected/annotations.json", (0, 0, 1)), ("selected/decisions.jsonl", (0, 0, 1)),
 ])
 def test_missing_output_only_recomputes_affected_stage(job, monkeypatch, target, counts):
     run, root, client = job
     result = run()
+    hashes = io_utils.load_json(root / "manifest.json")["results_sha256"]
     path = root / target
     original = path.read_bytes()
     path.unlink()
@@ -743,6 +814,7 @@ def test_missing_output_only_recomputes_affected_stage(job, monkeypatch, target,
     )]
     assert run("--resume") == result
     assert tuple(fn.call_count for fn in calls) == counts
+    assert io_utils.load_json(root / "manifest.json")["results_sha256"] == hashes
     assert len(client.calls) == 15
     assert ask_qwen.require_credentials.call_count == 1
     if target.endswith("/summary.json"):
@@ -752,6 +824,21 @@ def test_missing_output_only_recomputes_affected_stage(job, monkeypatch, target,
         assert actual == expected
     else:
         assert path.read_bytes() == original
+
+
+def test_reconstruction_must_match_the_published_hashes(job):
+    run, root, client = job
+    run()
+    name = "parsed/samples.jsonl"
+    (root / name).unlink()
+    path = root / "manifest.json"
+    manifest = io_utils.load_json(path)
+    manifest["results_sha256"][name] = "0" * 64
+    io_utils.atomic_write_json(path, manifest)
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="Reconstruction differs from published hashes"):
+        run("--resume")
+    assert len(client.calls) == 15 and path.read_bytes() == before
 
 
 def test_completed_resume_accepts_reformatted_snapshot_but_rejects_changed_input(job, tmp_path):
@@ -1142,32 +1229,40 @@ def test_formal_annotations_are_bound_to_decisions_and_reject_tampering(job, tmp
         os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     with pytest.raises(ValueError, match="annotations.json"):
         validate(tmp_path / "config.json", "trial")
-    if replacement in ("sentence", "boolean"):
-        manifest = io_utils.load_json(root / "manifest.json")
-        manifest["annotations_sha256"] = io_utils.sha256_file(path)
-        io_utils.atomic_write_json(root / "manifest.json", manifest)
-        with pytest.raises(ValueError, match="cache differs"):
-            validate(tmp_path / "config.json", "trial")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="File differs from the published run"):
         run("--resume")
+    manifest = io_utils.load_json(root / "manifest.json")
+    manifest["results_sha256"]["selected/annotations.json"] = io_utils.sha256_file(path)
+    io_utils.atomic_write_json(root / "manifest.json", manifest)
+    with pytest.raises(ValueError, match="Formal annotations differ from selected decisions"):
+        validate(tmp_path / "config.json", "trial")
     assert len(client.calls) == 15 and path.read_bytes() != original
 
 
-@pytest.mark.parametrize("key", ARTIFACTS)
+@pytest.mark.parametrize("name", ARTIFACTS)
 @pytest.mark.parametrize("damage", ["missing", "wrong"])
-def test_resume_checks_every_cached_publication(job, tmp_path, key, damage):
+def test_resume_checks_every_cached_publication(job, tmp_path, name, damage):
     run, root, client = job
-    expected = run()
+    run()
     path = root / "manifest.json"
     manifest = io_utils.load_json(path)
-    digest = manifest.pop(key)
+    hashes = manifest["results_sha256"]
     if damage == "wrong":
-        manifest[key] = "0" * 64
+        hashes[name] = "0" * 64
+    else:
+        hashes.pop(name)
     io_utils.atomic_write_json(path, manifest)
-    with pytest.raises(ValueError):
+    message = ("File differs from the published run" if damage == "wrong"
+               else "Missing published self-annotation evidence")
+    with pytest.raises(ValueError, match=message):
         run("--resume")
     assert io_utils.load_json(path) == manifest and len(client.calls) == 15
-    with pytest.raises(ValueError):
+    if damage == "wrong":
+        message = {
+            "selected/decisions.jsonl": "Decisions differ from the published self-annotation run",
+            "aggregated/uncertainty_audit.jsonl": "Uncertainty audit differs from the published self-annotation run",
+        }.get(name, message)
+    with pytest.raises(ValueError, match=message):
         validate(tmp_path / "config.json", "trial")
 
 
@@ -1186,9 +1281,9 @@ def test_changed_consensus_is_detected_by_validator(job, tmp_path):
     rows[0]["sentence"] = "different"
     io_utils.atomic_write_jsonl(path, rows)
     manifest = io_utils.load_json(root / "manifest.json")
-    manifest["consensus_sha256"] = io_utils.sha256_file(path)
+    manifest["results_sha256"]["aggregated/consensus.jsonl"] = io_utils.sha256_file(path)
     io_utils.atomic_write_json(root / "manifest.json", manifest)
-    with pytest.raises(ValueError, match="cache differs"):
+    with pytest.raises(ValueError, match="Selected decisions differ from published consensus"):
         validate(cfg, "trial")
 
 
@@ -1335,7 +1430,8 @@ def test_illegal_attempt_never_repaired(job, damage):
     assert log.read_bytes() == original and len(client.calls) == 5
 
 
-def test_t19_t25_derived_repairs_only_missing_projections_without_parent(job, tmp_path, monkeypatch):
+@pytest.mark.parametrize("target", [*ARTIFACTS[1:], "selected/summary.json", None])
+def test_t19_t25_derived_repairs_only_missing_projections_without_parent(job, tmp_path, monkeypatch, target):
     from self_annotator import reaggregate
     from self_annotator.reaggregate import reaggregate_run, repair_derived
     run, root, client = job
@@ -1346,10 +1442,10 @@ def test_t19_t25_derived_repairs_only_missing_projections_without_parent(job, tm
     derived = parent / "derived"
     original = (derived/"manifest.json").read_bytes()
     root.rename(parent/"archived")
-    for name in ("aggregated/consensus.jsonl", "aggregated/aggregation_audit.jsonl",
-                 "aggregated/uncertainty_audit.jsonl", "selected/decisions.jsonl",
-                 "selected/annotations.json", "selected/summary.json"):
+    missing = (target,) if target else (*ARTIFACTS[1:], "selected/summary.json")
+    for name in missing:
         (derived/name).unlink()
+    unchanged = {p: p.stat().st_mtime_ns for p in derived.rglob("*") if p.is_file()}
     with pytest.raises((ValueError, FileNotFoundError)):
         validate(config_path, "derived")
     checks = spy(monkeypatch, reaggregate, "check_artifact")
@@ -1358,8 +1454,9 @@ def test_t19_t25_derived_repairs_only_missing_projections_without_parent(job, tm
     assert [c.args[0] for c in checks.call_args_list].count(derived / "parsed/samples.jsonl") == 1
     independent.assert_called_once()
     assert (derived/"manifest.json").read_bytes() == original
-    for key, name in ARTIFACTS.items():
-        assert io_utils.sha256_file(derived/name) == manifest[key]
+    assert all(p.stat().st_mtime_ns == stamp for p, stamp in unchanged.items())
+    for name in ARTIFACTS:
+        assert io_utils.sha256_file(derived/name) == manifest["results_sha256"][name]
     with pytest.raises((ValueError, FileNotFoundError)):
         run("--resume", run_id="derived")
     (derived/"parsed/samples.jsonl").unlink()

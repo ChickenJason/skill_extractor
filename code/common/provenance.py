@@ -1,6 +1,5 @@
 """Source stamps shared by annotation consumers and frozen inference inputs."""
 
-from common.consensus import check_consensus
 from common.consensus.config import consensus_scope
 from common.io_utils import require, sha256_file, sha256_json
 from common.run_contract import STAGES, annotation_settings, check_fields, valid_digest
@@ -30,35 +29,26 @@ def validate_retrieval(value):
 @consensus_scope()
 def annotation_origin(manifest):
     settings = annotation_settings(manifest)
-    origin = {key: settings[key] for key in (
-        "dataset_id", "input_sha256", "selected_count", "selected_indexes_sha256",
-        "selected_sentences_sha256", "aggregation", "aggregation_sha256")}
-    origin.update({key: manifest[key] for key in ("run_id", "decisions_sha256", "audit_sha256")})
+    origin = {"run_id": manifest.get("run_id"), "dataset_id": settings.get("dataset_id")}
     check_origin(origin)
     return origin
 
 
 def check_origin(origin):
-    fields = {"dataset_id", "input_sha256", "selected_count", "selected_indexes_sha256",
-              "selected_sentences_sha256", "run_id", "decisions_sha256", "audit_sha256"}
-    require(isinstance(origin, dict) and set(origin) == fields | {"aggregation", "aggregation_sha256"}
-            and origin.get("run_id") and origin.get("dataset_id")
-            and type(origin.get("selected_count")) is int and origin["selected_count"] >= 0
-            and all(valid_digest(origin.get(key)) for key in (
-                "input_sha256", "selected_indexes_sha256", "selected_sentences_sha256",
-                "decisions_sha256", "audit_sha256")), "Missing self-annotation source identity")
-    check_consensus(origin, allowed_fields=fields)
+    require(isinstance(origin, dict) and set(origin) == {"run_id", "dataset_id"}
+            and all(isinstance(origin.get(k), str) and origin[k].strip()
+                    for k in ("run_id", "dataset_id")),
+            "Missing self-annotation source identity")
 
 
-def check_dataset(origin, path, records):
+def check_dataset(settings, path, records):
     from common.io_utils import load_json
-    require(origin["input_sha256"] == sha256_file(path)
-            and origin["selected_indexes_sha256"] == sha256_json([r["idx"] for r in load_json(path)])
-            and origin["selected_sentences_sha256"] == sha256_json(sorted(
+    require(settings["input_sha256"] == sha256_file(path)
+            and settings["selected_indexes_sha256"] == sha256_json([r["idx"] for r in load_json(path)])
+            and settings["selected_sentences_sha256"] == sha256_json(sorted(
                 (r["idx"], r["sentence"]) for r in records)), "Example dataset or selected rows differ")
 
 
-@consensus_scope()
 def check_upstream(settings, branch):
     """Validate the evidence shared by baseline runs and sampling."""
     require(branch in ("trf", "helpfulness"), "Unknown inference branch")

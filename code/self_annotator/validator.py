@@ -42,10 +42,11 @@ def _check_evidence(paths, manifest, expected=None):
     if expected is None:
         expected = aggregate_records(read_jsonl(paths.parsed / "samples.jsonl"),
                                      manifest["settings"]["aggregation"])
-    keys = ("consensus_sha256", "aggregation_audit_sha256", "audit_sha256")
-    for key, records in zip(keys, expected, strict=True):
-        if jsonl_sha256(records) != manifest[key]:
-            raise ValueError(f"Consensus evidence differs from parsed samples: {key}")
+    names = ("aggregated/consensus.jsonl", "aggregated/aggregation_audit.jsonl",
+             "aggregated/uncertainty_audit.jsonl")
+    for name, records in zip(names, expected, strict=True):
+        if jsonl_sha256(records) != manifest["results_sha256"][name]:
+            raise ValueError(f"Consensus evidence differs from parsed samples: {name}")
     return expected
 
 
@@ -76,19 +77,17 @@ def _validate_artifacts(paths, manifest, *, expected_aggregation=None, publishin
 def _validate_projections(paths, manifest):
     """Check file digests and selection consistency independently of the vote replay."""
     settings = manifest["settings"]
+    hashes = manifest["results_sha256"]
     decisions = checked_decisions(paths.selected / "decisions.jsonl", manifest,
                                   paths.aggregated / "uncertainty_audit.jsonl")
-    check_artifact(paths.parsed / "samples.jsonl", manifest.get("parsed_sha256"))
-    consensus = paths.aggregated / "consensus.jsonl"
-    check_artifact(consensus, manifest.get("consensus_sha256"))
-    rows = sorted(read_jsonl(consensus), key=lambda row: row["idx"])
+    for name in ("parsed/samples.jsonl", "aggregated/consensus.jsonl",
+                 "aggregated/aggregation_audit.jsonl", "selected/annotations.json"):
+        check_artifact(paths.root / name, hashes[name])
+    rows = sorted(read_jsonl(paths.aggregated / "consensus.jsonl"), key=lambda row: row["idx"])
     expected_decisions = decision_records(rows, settings["dataset_id"], settings["input_sha256"])
     if sha256_json(decisions) != sha256_json(expected_decisions):
         raise ValueError("Selected decisions differ from published consensus")
-    check_artifact(paths.aggregated / "aggregation_audit.jsonl", manifest.get("aggregation_audit_sha256"))
-    path = paths.selected / "annotations.json"
-    check_artifact(path, manifest.get("annotations_sha256"))
-    annotations = load_json(path)
+    annotations = load_json(paths.selected / "annotations.json")
     expected = annotation_records(
         (row for row in decisions if row["status"] in ("accepted", "negative")),
         settings["dataset_id"], settings["input_sha256"],
@@ -96,18 +95,19 @@ def _validate_projections(paths, manifest):
     # JSON distinguishes an integer label or index from an equal Python boolean.
     if sha256_json(annotations) != sha256_json(expected):
         raise ValueError("Formal annotations differ from selected decisions")
-    summary = load_json(paths.selected / "summary.json")
+    summary_path = paths.selected / "summary.json"
+    if manifest["run_kind"] == "online":
+        check_artifact(summary_path, manifest["postprocessing"]["summary_sha256"])
+    summary = load_json(summary_path)
     summary.pop("updated_at", None)
     if sha256_json(summary) != sha256_json(summary_fields(annotations, decisions)):
         raise ValueError("Formal annotation count differs from selected summary")
-    dataset_id = settings.get("dataset_id")
     return {
         "run_id": paths.root.name,
         "status": "valid",
         "records": len(decisions),
         "formal": len(annotations),
-        "dataset_id": dataset_id,
-        "decisions_sha256": manifest["decisions_sha256"],
+        "dataset_id": settings["dataset_id"],
     }
 
 

@@ -116,7 +116,7 @@ class FusionTests(unittest.TestCase):
         atomic_write_json(root / "manifest.json", {
             **header("bidirectional"), "run_id": root.name, "provider": {"resolved": "openai"},
             "sources": {b: {"path": f"unavailable/{b}", "run_id": b} for b in branches},
-            "settings": {"interaction_rounds": 1, "limit": None,
+            "settings": {"interaction_rounds": 1, "limit": None, "interaction_workspace": "latest",
                          "branches": {b: self.settings(f"{b}_both") for b in branches}},
         })
         atomic_write_json(root / "input_snapshot.json", {"records": []})

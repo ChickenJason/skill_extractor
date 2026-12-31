@@ -138,7 +138,7 @@ def validate_query_decision(query, decision):
 def _verified_samples(path, manifest, targets):
     """Read only parsed, published annotations. Never put raw replies or failures in prompts."""
     parsed = path.parent.parent / "parsed/samples.jsonl"
-    check_artifact(parsed, manifest["parsed_sha256"])
+    check_artifact(parsed, manifest["results_sha256"]["parsed/samples.jsonl"])
     grouped = {idx: {} for idx in targets}
     for row in read_jsonl(parsed):
         idx, pos = row.get("idx"), row.get("sample_index")
@@ -238,12 +238,13 @@ def load_inputs(paths: dict[str, Path], *, ranking_rule: str = "exact_votes") ->
     from common.provenance import annotation_origin, check_dataset
     manifest, rows = annotation_source(paths["decisions"])
     origin = annotation_origin(manifest)
-    check_dataset(origin, paths["demo_input"], demos)
+    check_dataset(manifest["settings"], paths["demo_input"], demos)
     decisions = load_decisions(rows, demos, ranking_rule=ranking_rule)
     if ranking_rule != "exact_votes":
         if "uncertainty_audit" not in paths:
             raise ValueError(f"Ranking rule {ranking_rule} requires an uncertainty audit")
-        check_artifact(paths["uncertainty_audit"], origin["audit_sha256"])
+        check_artifact(paths["uncertainty_audit"],
+                       manifest["results_sha256"]["aggregated/uncertainty_audit.jsonl"])
         scores = load_span_scores(
             paths["uncertainty_audit"],
             {idx: item["raw_decision"] for idx, item in decisions.items()}, ranking_rule,

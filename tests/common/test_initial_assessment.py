@@ -247,6 +247,11 @@ def test_resume_releases_only_five_valid_positions_and_preserves_complete_rows(p
         assert (root / "attempts.jsonl").read_bytes().startswith(old[branch])
         manifest = load_json(root / "manifest.json")
         assert list(manifest["query_updates"]) == ["4"]
+        update = manifest["query_updates"]["4"]
+        assert set(update) == {"idx", "sentence", "decision", "stage1", "valid_votes",
+                               "origin", "source", "checkpoint_sha256"}
+        assert update["origin"] == {"run_id": repair.parent.parent.name, "dataset_id": "fixture"}
+        assert update["source"] == str(repair.resolve()) and update["valid_votes"] == 5
         applied = baseline_prompts(root, manifest)[3]
         assert applied["query_decision"]["status"] == status
         assert applied["prompts"]["stage1"] == read_jsonl(root / "prompts.jsonl")[3]["prompts"]["stage1"]

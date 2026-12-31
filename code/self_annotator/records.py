@@ -175,25 +175,28 @@ def check_artifact(path, digest):
         raise ValueError(f"File differs from the published run: {path.name}")
 
 
-ARTIFACTS = {
-    "aggregation_audit_sha256": "aggregated/aggregation_audit.jsonl",
-    "parsed_sha256": "parsed/samples.jsonl",
-    "consensus_sha256": "aggregated/consensus.jsonl",
-    "audit_sha256": "aggregated/uncertainty_audit.jsonl",
-    "decisions_sha256": "selected/decisions.jsonl",
-    "annotations_sha256": "selected/annotations.json",
-}
+ARTIFACTS = (
+    "parsed/samples.jsonl",
+    "aggregated/consensus.jsonl",
+    "aggregated/aggregation_audit.jsonl",
+    "aggregated/uncertainty_audit.jsonl",
+    "selected/decisions.jsonl",
+    "selected/annotations.json",
+)
 
 
 def published_hashes(paths):
-    return {key: sha256_file(paths.root / name) for key, name in ARTIFACTS.items()}
+    return {name: sha256_file(paths.root / name) for name in ARTIFACTS}
 
 
 def checked_decisions(path, manifest, audit=None):
     settings = manifest.get("settings", {})
-    if not path.is_file() or sha256_file(path) != manifest.get("decisions_sha256"):
+    hashes = manifest.get("results_sha256")
+    if (not isinstance(hashes, dict) or not path.is_file()
+            or sha256_file(path) != hashes.get("selected/decisions.jsonl")):
         raise ValueError("Decisions differ from the published self-annotation run")
-    if audit is not None and (not audit.is_file() or sha256_file(audit) != manifest.get("audit_sha256")):
+    if audit is not None and (not audit.is_file()
+                              or sha256_file(audit) != hashes.get("aggregated/uncertainty_audit.jsonl")):
         raise ValueError("Uncertainty audit differs from the published self-annotation run")
     rows = read_jsonl(path)
     if len(indexed(rows, "Selected decisions")) != settings.get("selected_count"):
@@ -213,12 +216,12 @@ def checked_decisions(path, manifest, audit=None):
 def _checked_cache(manifest):
     cache = manifest.get("postprocessing")
     require(isinstance(cache, dict) and
-            set(cache) == {"vote_basis", "aggregation_sha256", "responses", "files", "result"} and
+            set(cache) == {"vote_basis", "responses", "summary_sha256"} and
             cache.get("vote_basis") == VOTE_BASIS and
-            cache.get("aggregation_sha256") == manifest["settings"]["aggregation_sha256"] and
-            manifest.get("cache_sha256") == sha256_json(cache) and
-            isinstance(cache.get("files"), dict) and isinstance(cache.get("responses"), dict) and
-            isinstance(cache.get("result"), dict), "Invalid postprocessing cache")
+            isinstance(cache["responses"], dict) and
+            all(isinstance(key, str) and valid_digest(digest)
+                for key, digest in cache["responses"].items()) and
+            valid_digest(cache["summary_sha256"]), "Invalid postprocessing cache")
     return cache
 
 
@@ -228,28 +231,21 @@ def check_resume_manifest(manifest):
     else:
         require_run(manifest, "self_annotation")
         # A retry may carry the previous cache. First publication has none yet.
-        if "postprocessing" in manifest or "cache_sha256" in manifest:
+        if "postprocessing" in manifest:
             _checked_cache(manifest)
     return manifest
 
 
 def verify_publication(manifest):
     require_run(manifest, "self_annotation")
-    settings = manifest["settings"]
+    hashes = manifest.get("results_sha256")
     require(manifest.get("publication_status") == "published" and
-            all(valid_digest(manifest.get(k)) for k in ARTIFACTS),
+            isinstance(hashes, dict) and hashes.keys() == set(ARTIFACTS) and
+            all(valid_digest(digest) for digest in hashes.values()),
             "Missing published self-annotation evidence")
     if manifest["run_kind"] == "offline_reaggregation":
         return
     cache = _checked_cache(manifest)
-    files = cache["files"]
-    required = {**ARTIFACTS, "raw_sha256": "raw/responses.jsonl",
-                "attempts_sha256": "raw/sample_attempts.jsonl"}
-    require(set(files) == {*required.values(), "selected/summary.json"} and
-            valid_digest(files["selected/summary.json"]) and
-            valid_digest(manifest.get("raw_sha256")) and valid_digest(manifest.get("attempts_sha256")) and
-            all(manifest[key] == files[name] for key, name in required.items()) and
-            len(cache["responses"]) == settings["selected_count"] and
-            cache["result"].get("run_id") == manifest["run_id"] and
-            cache["result"].get("decisions_sha256") == manifest["decisions_sha256"],
+    require(valid_digest(manifest.get("raw_sha256")) and valid_digest(manifest.get("attempts_sha256")) and
+            len(cache["responses"]) == manifest["settings"]["selected_count"],
             "Publication cache differs from manifest")

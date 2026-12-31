@@ -2,11 +2,32 @@
 
 from common.io_utils import require
 from common.skill_spans import canonical_prediction
+
 from bidirectional_interaction.prompts import BRANCHES, build_workspaces, render_messages
+from bidirectional_interaction.revision import (
+    WORKSPACES,
+    build_revision_workspaces,
+    render_task_for_workspace,
+    validate_bidirectional_revision_config,
+    validate_bidirectional_revision_pack,
+    validate_interaction_task_layout,
+)
 
 
 class QueryState:
-    def __init__(self, record, total_rounds, checkpoint=None, *, identity):
+    def __init__(self, record, total_rounds, checkpoint=None, *, identity,
+                 workspace_strategy="latest", revision_pack=None, revision_config=None):
+        require(workspace_strategy in WORKSPACES, "Unknown interaction workspace")
+        if workspace_strategy == "revision_focus":
+            validate_bidirectional_revision_pack(revision_pack)
+            validate_bidirectional_revision_config({
+                "interaction_workspace": workspace_strategy, "revision_memory": revision_config,
+            })
+        else:
+            require(revision_pack is None and revision_config is None,
+                    "Unexpected revision inputs for latest workspace")
+        self.workspace_strategy = workspace_strategy
+        self.revision_pack, self.revision_config = revision_pack, revision_config
         self.identity = identity
         self.record, self.total_rounds = record, total_rounds
         self.rounds = []
@@ -63,12 +84,38 @@ class QueryState:
         else:
             self.status = "pending"
 
-    def prepare_round(self, workspaces=None):
+    def _revision_task(self, branch, workspace):
+        return render_task_for_workspace(
+            self.record["branches"][branch]["task"], workspace, self.revision_pack,
+            sentence=self.record["sentence"], config=self.revision_config)
+
+    def preflight(self) -> None:
+        """Check reusable inputs before recovery writes, without reading earlier rounds."""
+        if (self.workspace_strategy != "revision_focus" or not self.record["eligible"]
+                or self.status == "complete"):
+            return
+        for branch in BRANCHES:
+            validate_interaction_task_layout(self.record["branches"][branch]["task"])
+        if self.rounds:
+            current = self.rounds[-1]
+            for branch in BRANCHES:
+                if current[branch]["status"] != "complete":
+                    self._revision_task(branch, current[branch]["workspace"])
+
+    def prepare_round(self, workspaces=None) -> bool:
         """Freeze both views of the last completed pair before either model is called."""
         if self.status != "pending" or len(self.rounds) != self.completed_rounds:
             return False
         number = self.completed_rounds + 1
-        if workspaces is None:
+        if workspaces is not None:
+            if self.workspace_strategy == "revision_focus":
+                for branch in BRANCHES:
+                    self._revision_task(branch, workspaces[branch])
+        elif self.workspace_strategy == "revision_focus":
+            workspaces = build_revision_workspaces(
+                self.record["sentence"], number, self.total_rounds, self.record["branches"],
+                self.rounds, self.revision_pack, config=self.revision_config)
+        else:
             source = self.rounds[-1] if self.rounds else self.record["branches"]
             workspaces = build_workspaces(self.record["sentence"], number, self.total_rounds, source)
         step = {"round": number, "source_round": number - 1}
@@ -81,9 +128,13 @@ class QueryState:
         self.rounds.append(step)
         return True
 
-    def messages(self, branch):
+    def messages(self, branch) -> list[dict]:
         source = self.record["branches"][branch]
-        return render_messages(source["prefix"], self.rounds[-1][branch]["workspace"], source["task"])
+        workspace = self.rounds[-1][branch]["workspace"]
+        task = source["task"]
+        if self.workspace_strategy == "revision_focus":
+            task = self._revision_task(branch, workspace)
+        return render_messages(source["prefix"], workspace, task)
 
     def accept(self, branch, result):
         slot = self.rounds[-1][branch]

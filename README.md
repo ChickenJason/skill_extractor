@@ -39,7 +39,8 @@
 - `config_sha256` 绑定[运行身份](code/common/run_contract.py)、服务商及该模式的配置和来源。推理和交互用 `input_sha256` 核对冻结输入，不把提示词正文计入输入摘要。自标注在 `settings.input_sha256` 记录原文件摘要。正式断点和增量日志中的 `checkpoint_sha256` 绑定运行、分组和整条记录。执行耗时及并发数不影响归属。
 - `checkpoint_progress` 记录上次发布时各组的进度。恢复时先在内存中回放已完整保存的增量记录，允许进度领先清单。若回放后仍有已完成的句子、采样位置或阶段丢失，程序会在修复文件和请求模型前停止。先检查同一运行的完整备份，无法恢复时请用新 Run ID。
 - 下游直接读取基线保存的提示词，不比对其文本或当前模板。修改模板不会自动更新已保存的提示词。若希望整批数据使用同一套新模板，请新建运行。
-- 交互、反思和采样按基线清单的 `results_sha256` 校验实际读取的预测、状态和过程文件。该摘要表不登记 `prompts.jsonl`。自标注按产物分别记录文件摘要，离线检索快照用 `identity` 绑定稳定清单及内容摘要。
+- 交互、反思和采样按基线清单的 `results_sha256` 校验实际读取的预测、状态和过程文件。该摘要表不登记 `prompts.jsonl`。离线检索快照用 `identity` 绑定稳定清单及内容摘要。
+- 自标注清单顶层的 `results_sha256` 以运行目录下的相对路径为键，记录 6 份确定性发布产物的文件摘要。直接读取自标注产物时，程序对照清单核验文件摘要和数据集身份。跨阶段传递的自标注来源标识仅含 `run_id` 和 `dataset_id`。
 - 对已发布的 TRF 和 Helpfulness 多次采样，`-Resume` 先从断点复算并核对汇总、预测、状态与投票审计。结果齐全且没有补采或待合并日志时，只读返回，文件修改时间保持不变。仅缺结果文件时按原摘要补齐。已有文件内容或记录顺序不符、缺少原摘要时停止，保留现场。
 - Fusion 对多次采样来源额外检查发布状态、采样设置、配置身份和三份投影摘要。合法空回答提供否定证据，技术失败提供缺失原因。双方均无证据的句子跳过裁决。
 - 离线重聚合使用新目录，保持源目录只读。自标注要求已发布的在线来源。多次采样还可读取已停写、本轮所有位置均已提交的 `running` 在线来源。两者都由 `run_kind="online"` 区分在线运行，派生运行写 `run_kind="offline_reaggregation"`，不能补采。仅离线多次采样清单带 `reaggregation_source`，自标注另存 `raw/source_reference.json`。
@@ -70,7 +71,9 @@ TRF 使用 `-Variant multi_sample -Samples N`，Helpfulness 默认执行多次�
 
 [Helpfulness 交互](docs/helpfulness_interaction.md) 的 `scripts/helpfulness_interaction/run.ps1 -RunId <新ID> -HelpfulnessRun <来源目录>` 默认独立执行 5 次基线预测，温度 0.7，使用公共共识和完整答案投票，采样来源须为当前格式的 Helpfulness 基线。加上 `-Variant self_reflection -ReflectionRounds R` 可启动反思。每轮重新评估全部固定示例，分数与理由写入工作区。TRF 在相同位置推断目标句的 TRF 线索，并在 Stage 3 保留专用跨度边界说明。
 
-[TRF 与 Helpfulness 双向交互](code/bidirectional_interaction/README.md) 使用独立入口 `scripts/bidirectional_interaction/run.ps1`。指定 `-TrfRun` 和 `-HelpfulnessRun` 两个基线目录，`-InteractionRounds K` 设置交互轮数，默认 1。每轮两位专家各标注一次，沿用本方基线对话中的分析方法，参考对方上一轮的答案，判断自己的标注是否需要修改。双方共用[交互任务 T](code/bidirectional_interaction/prompt_template/task.txt)，同一句的 T 仅专家名称不同，无需达成一致。直接复用共识的句子共 6 条消息，经过共享裁决的句子共 8 条。双方在调用前同时冻结工作区，完成 K 轮后分别输出最终预测。`-Preview` 可离线检查，`usage.jsonl` 和 `manifest.json` 记录按样本、分支和轮次统计的用量与缓存命中情况。参见[流程图和两轮示例](docs/interaction_flowcharts.md#双向交互示例)。
+[TRF 与 Helpfulness 双向交互](code/bidirectional_interaction/README.md) 使用独立入口 `scripts/bidirectional_interaction/run.ps1`。指定 `-TrfRun` 和 `-HelpfulnessRun` 两个基线目录，`-InteractionRounds K` 设置交互轮数，默认 1。每轮两位专家各标注一次，沿用本方基线对话中的分析方法，参考对方上一轮的答案，判断自己的标注是否需要修改。双方共用[基础交互任务 T](code/bidirectional_interaction/prompt_template/task.txt)，同一句的基础任务仅专家名称不同，无需达成一致。直接复用共识的句子共 6 条消息，经过共享裁决的句子共 8 条。双方在调用前同时冻结工作区，完成 K 轮后分别输出最终预测。`-Preview` 可离线检查，`usage.jsonl` 和 `manifest.json` 记录按样本、分支和轮次统计的用量与缓存命中情况。参见[流程图和两轮示例](docs/interaction_flowcharts.md#双向交互示例)。
+
+`-InteractionWorkspace`（`--interaction-workspace`）默认 `latest`，清单必须显式记录 `settings.interaction_workspace`。`latest` 的 `settings` 仅含 `interaction_workspace`、`interaction_rounds`、`limit`、`branches`，`input_snapshot.json` 顶层仅含 `records`。选 `revision_focus` 时，清单另存 `settings.revision_memory`，快照另存 `revision_prompt_pack`，默认策略禁止这两项。每次请求可复核最近两次轮间的标注变化，最多 6 条、其中往返最多 4 条，工作区与任务合计最多增加 **1280 个 UTF-8 字节**，不增加调用。`-Resume` 沿用原策略，切换须换用新 Run ID。
 
 双向交互加上 [`-Workers 4`](code/bidirectional_interaction/README.md#并发请求) 后，所有句子的 TRF 和 Helpfulness 共用 4 个请求名额。同轮双方可以并发，每句只需等自己的两份结果都成功保存即可进入下一轮。每侧返回后追加一条[增量断点](code/bidirectional_interaction/README.md#文件与恢复)，结束时合并为完整快照。中途复制运行目录时请保留 `checkpoint_updates.jsonl`。可用 `-Resume -Workers 2` 降低并发数继续运行。
 

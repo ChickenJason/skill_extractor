@@ -84,8 +84,9 @@ GPT 配置同时启用 `model.structured_output=true` 和 `model.strict_schema=t
 - `raw/sample_attempts.jsonl` 按每次请求结果追加，记录运行、轮次、原始位置 `sample_index=0..4` 和尝试序号。持久化后才更新内存。成功位置固定，请求成功但解析失败时也保留原记录。恢复只补请求失败和未提交的位置。
 - `collecting` 阶段按本轮目标回放。若全部提交后才中断，恢复时直接后处理，即使最后一条是失败记录。未换行的完整末条通过校验后保留，未写完的片段只能在验证可信前缀后处理。已换行坏记录、回退或重复提交会终止恢复。
 - `postprocessing` 阶段将每句五个位置按编号合并成 `raw/responses.jsonl`。增量处理只重算变化的句子。后处理若中断，通过原始证据重建，无需模型。最后提交 `published` 清单及文件摘要。
-- 已发布运行先核对身份、日志、快照、缓存和各文件摘要。派生文件缺失时按依赖重建并比对原摘要。已存在但内容损坏、缓存缺失或字段集合不符时拒绝恢复。完整且没有待补位置时直接返回。
-- `manifest.json` 用 `annotations_sha256` 校验正式标注。只读验证会先核对解析结果、共识和决策，再从 `decisions.jsonl` 的 `accepted` 和 `negative` 记录重建预期标注，逐条比对字段类型、内容和顺序。即使文件长度和修改时间相同，替换后的标注也不能命中缓存。
+- 已发布的在线运行先核对身份、日志、快照、缓存和文件摘要。后处理缓存 `postprocessing` 仅含 `vote_basis`、`responses` 和 `summary_sha256`。已有文件摘要不符、缓存缺失或字段集合不符时拒绝恢复。
+- 没有待补采位置且 9 份文件的摘要均匹配时，续跑直接从 `selected/summary.json` 读取正式标注数，不重新解析、聚合或写入文件。仅缺派生文件时，只重算受影响的阶段并核对确定性产物的原摘要。
+- `manifest.json` 用 `results_sha256["selected/annotations.json"]` 校验正式标注。只读验证会先核对解析结果、共识和决策，再从 `decisions.jsonl` 的 `accepted` 和 `negative` 记录重建预期标注，逐条比对字段类型、内容和顺序。即使文件长度和修改时间相同，替换后的标注也不能命中缓存。
 - [公共检索](../../docs/demo_retrieval.md)和 TRF 提取只接受字段、来源和摘要均通过校验的已发布决策。独立验证用 `validator.py`，不修改运行目录。
 
 ## 输入、输出与离线验证
@@ -103,11 +104,12 @@ GPT 配置同时启用 `model.structured_output=true` 和 `model.strict_schema=t
 - `parsed/samples.jsonl` 记录每次采样的请求状态、解析结果、恢复方法和失败原因。
 - `aggregated/consensus.jsonl` 保存原句、最终标注、整句状态、投票摘要及决策原因。每个最终跨度带有字符区间、精确票数和接受方式。
 - `aggregated/aggregation_audit.jsonl` 按 `idx` 关联共识，记录投票门槛、无效采样、跨度过滤、家族匹配、候选排序与冲突检查。仅在实际赋权时记录正回答的权重和配对证据。`exact_labels` 中每项只含 `label_id`、`text`、`start`、`end`、`sample_indexes`、`exact_votes` 和 `is_accepted`。最后一项表示是否由精确票直接锁定。
-- `aggregated/uncertainty_audit.jsonl` 只保存 `idx`、有效采样编号 `valid_sample_indexes` 和各次有效采样的跨度标识集合 `sample_label_ids`。`span_f1` 和 `span_jaccard` 按 `idx` 关联决策后评分。文件摘要对应清单中的 `audit_sha256`。
+- `aggregated/uncertainty_audit.jsonl` 只保存 `idx`、有效采样编号 `valid_sample_indexes` 和各次有效采样的跨度标识集合 `sample_label_ids`。`span_f1` 和 `span_jaccard` 按 `idx` 关联决策后评分。文件摘要记在 `results_sha256["aggregated/uncertainty_audit.jsonl"]`。
 - `selected/annotations.json` 只含 `accepted` 和 `negative`，`spans` 为字符串列表。
 - `selected/decisions.jsonl` 保留四类决策、投票结果、接受的字符区间和判定原因。`unsolved` 与 `abstained` 的 `has_skill` 为 `null`，`spans` 为空。
-- `selected/summary.json` 汇总四类决策、正式正负例数和技能跨度数。校验器用 `formal_annotations` 核对正式标注条数。
-- `manifest.json` 的 `mode` 为 `self_annotation`，按 `run_kind` 校验清单和 `settings` 的精确字段集合。在线运行写 `run_kind="online"`。`config_sha256` 绑定运行种类、服务商和配置，`settings.input_sha256` 标识输入，`aggregation_sha256` 由规范化的 `{"aggregation": …}` 计算。各产物使用独立摘要。
+- `selected/summary.json` 汇总四类决策、正式正负例数和技能跨度数。校验器用 `formal_annotations` 核对正式标注条数。汇总含动态时间戳 `updated_at`，不计入 `results_sha256`。
+- `manifest.json` 的 `mode` 为 `self_annotation`，按 `run_kind` 校验清单和 `settings` 的精确字段集合。`config_sha256` 绑定运行种类、服务商和配置，`settings.input_sha256` 标识输入，`settings.aggregation_sha256` 由规范化的 `{"aggregation": …}` 计算。
+- 清单顶层的 `results_sha256` 按相对路径记录 6 份确定性发布产物的文件摘要，涵盖解析样本、共识、两份审计、完整决策和正式标注。在线运行写 `run_kind="online"`，另用 `raw_sha256`、`attempts_sha256` 和 `postprocessing.summary_sha256` 分别核对按句快照、尝试日志和筛选汇总。
 
 以下校验不调用模型：
 
@@ -141,4 +143,4 @@ python .\code\self_annotator\validator.py `
 派生运行写入 `output/self_annotator/replay-qwen/`，保留来源的数据集标识、输入摘要和记录数。`raw/source_reference.json` 记录来源路径与摘要，原始响应和提示词快照仍在来源目录中。若要再次重聚合，仍需指定原始目录。字段不符的清单和派生目录均不能作为来源。
 
 
-已发布的派生运行缺少聚合或筛选文件时，可用 `.\scripts\self_annotator\run.ps1 -RunId replay-qwen -RepairDerived`（Python 参数 `--repair-derived`）。程序在本地核对来源引用及 `parsed/samples.jsonl`，只补缺失文件并验证原发布摘要。必要证据损坏会报错，不打开原在线目录。独立验证和修复每次都会从本地解析文件逐句重新聚合一次，不依赖发布时的内存结果。
+已发布的派生运行缺少聚合或筛选文件时，可用 `.\scripts\self_annotator\run.ps1 -RunId replay-qwen -RepairDerived`（Python 参数 `--repair-derived`）。程序在本地核对来源引用及 `parsed/samples.jsonl`，只补缺失文件，并按原摘要核对确定性产物。即使重建 `selected/summary.json`，原清单也保持不变。必要证据损坏会报错，不打开原在线目录。独立验证和修复每次都会从本地解析文件逐句重新聚合一次，不依赖发布时的内存结果。

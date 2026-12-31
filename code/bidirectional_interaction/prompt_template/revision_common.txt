@@ -1,0 +1,2 @@
+[Revision review]
+Review the recorded annotation changes against the original sentence. Annotations and changes from either expert may be incorrect. Make an independent judgment from textual evidence, regardless of agreement, revision order, or frequency.
